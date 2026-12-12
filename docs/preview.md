@@ -35,9 +35,15 @@ Run `ai-exporter serve --help`. The listener is IPv4 loopback only. Use one priv
 | `--codex FILE` | One session with `session_meta.payload.id`, optional `turn_context` model and running `token_count` snapshots. First total is the baseline. Ignore last usage. Reject regressions, conflicting session IDs and unresolved forks. Use the [token counting rules](metrics.md#token-consumption) for input, output, reasoning, reported and unclassified usage |
 | `--agy FILE --conversation ALIAS` | One interactive transcript. Use the same local alias for copies and a different one per conversation. Count completed MODEL PLANNER_RESPONSE steps by index. Report inclusive output with unknown model when absent. No headless or database reading yet |
 | `--port 9108 --poll-ms 1000` | Default scrape port and polling interval. Up to 32 files. No parent traversal or symlinks. A failed check sets the agent down while other files continue. Parse failures and ambiguous identities have separate counters |
-| `--otlp-http 4318`, `--otlp-grpc 4317` | Optional local collectors. Use independent destinations. HTTP uses binary protobuf at /v1/metrics. Default export interval 5000 ms, adjustable with `--export-ms`. One cumulative snapshot in flight per destination, two-second timeout, no durable queue or batch retries. Subsequent snapshots include previous increments until restart |
+| `--otlp-http 4318`, `--otlp-grpc 4317` | Optional local collectors. Use independent destinations. HTTP uses binary protobuf at /v1/metrics. Default export interval 5000 ms, adjustable with `--export-ms`. See [delivery behavior](#delivery-behavior) for retry and capacity limits |
 
 The [metrics catalog](metrics.md) defines units and labels. The [token coverage table](metrics.md#token-consumption) describes the implemented counters. Reader health, exclusions and push acknowledgments are also available. See [adapter allowlist](../src/provider.rs) for model aliases. Capability, account, quota, version, other token classes and cost coverage remain open.
+
+## Delivery behavior
+
+Each destination has a separate in-memory queue. `--queue-points` defaults to 1,024 numeric or histogram points per destination including the batch in flight. A snapshot that cannot fit is discarded as a whole. Size the limit above the largest single export. Monitor `ai_exporter_queue_size`, `ai_exporter_queue_capacity`, `ai_exporter_export_retries_total` and `ai_exporter_metrics_dropped_total` separately for HTTP and gRPC.
+
+Each attempt times out after two seconds. Transient failures get up to two more attempts at the same snapshot with exponential backoff and jitter. HTTP 429, 502, 503 and 504 can specify Retry-After in seconds or HTTP date format, capped at 60 seconds. The receiver may already have accepted a timed-out request. An exhausted ambiguous delivery has drop reason `unknown`. Partial acknowledgments count accepted and rejected points independently and end retries. Subsequent cumulative exports cover prior counter increments within this process. A process restart loses any undelivered snapshots.
 
 ## Native Claude opt-in
 

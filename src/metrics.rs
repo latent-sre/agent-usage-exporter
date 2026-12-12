@@ -24,6 +24,9 @@ pub struct Metrics {
     errors: Counter<u64>,
     dropped: Counter<u64>,
     delivered: Gauge<u64>,
+    retries: Counter<u64>,
+    queued: Gauge<u64>,
+    capacity: Gauge<u64>,
 }
 impl Metrics {
     pub fn new(m: &Meter) -> Self {
@@ -45,6 +48,9 @@ impl Metrics {
             sent: counter("ai_exporter_metrics_sent", "{point}"),
             errors: counter("ai_exporter_export_errors", "{attempt}"),
             dropped: counter("ai_exporter_metrics_dropped", "{point}"),
+            retries: counter("ai_exporter_export_retries", "{attempt}"),
+            queued: gauge("ai_exporter_queue_size", "{point}"),
+            capacity: gauge("ai_exporter_queue_capacity", "{point}"),
             delivered: gauge("ai_exporter_last_success_timestamp_seconds", "s"),
         }
     }
@@ -103,29 +109,58 @@ impl Metrics {
             self.unclassified.add(if live { n } else { 0 }, &labels);
         }
     }
-    pub fn enable_destination(&self, name: &'static str) {
-        let dest = KeyValue::new("destination", name);
-        self.sent.add(0, std::slice::from_ref(&dest));
-        for reason in ["transport", "partial"] {
+    pub fn enable_destination(&self, name: &'static str, capacity: u32) {
+        let labels = [KeyValue::new("destination", name)];
+        self.sent.add(0, &labels);
+        self.retries.add(0, &labels);
+        self.queued.record(0, &labels);
+        self.capacity.record(capacity.into(), &labels);
+        for reason in [
+            "transport",
+            "timeout",
+            "retryable",
+            "partial",
+            "protocol",
+            "rejected",
+        ] {
             self.errors
-                .add(0, &[dest.clone(), KeyValue::new("reason", reason)]);
+                .add(0, &[labels[0].clone(), KeyValue::new("reason", reason)]);
         }
-        self.dropped
-            .add(0, &[dest, KeyValue::new("reason", "rejected")]);
+        for reason in ["rejected", "queue_full", "retry_exhausted", "unknown"] {
+            self.drop_points(name, reason, 0);
+        }
     }
-    pub fn delivery(&self, name: &'static str, result: Option<(u64, u64)>) {
+    pub fn backlog(&self, name: &'static str, points: usize) {
+        self.queued
+            .record(points as u64, &[KeyValue::new("destination", name)]);
+    }
+    pub fn retry(&self, name: &'static str) {
+        self.retries.add(1, &[KeyValue::new("destination", name)]);
+    }
+    pub fn delivery_error(&self, name: &'static str, reason: &'static str) {
+        self.errors.add(
+            1,
+            &[
+                KeyValue::new("destination", name),
+                KeyValue::new("reason", reason),
+            ],
+        );
+    }
+    pub fn drop_points(&self, name: &'static str, reason: &'static str, n: u64) {
+        self.dropped.add(
+            n,
+            &[
+                KeyValue::new("destination", name),
+                KeyValue::new("reason", reason),
+            ],
+        );
+    }
+    pub fn delivery(&self, name: &'static str, sent: u64, rejected: u64) {
         let dest = KeyValue::new("destination", name);
-        let Some((sent, rejected)) = result else {
-            self.errors
-                .add(1, &[dest, KeyValue::new("reason", "transport")]);
-            return;
-        };
         self.sent.add(sent, std::slice::from_ref(&dest));
         if rejected > 0 {
-            self.errors
-                .add(1, &[dest.clone(), KeyValue::new("reason", "partial")]);
-            self.dropped
-                .add(rejected, &[dest, KeyValue::new("reason", "rejected")]);
+            self.delivery_error(name, "partial");
+            self.drop_points(name, "rejected", rejected);
         } else {
             self.delivered.record(now(), &[dest]);
         }

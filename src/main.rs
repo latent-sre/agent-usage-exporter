@@ -102,6 +102,9 @@ struct Serve {
     otlp_grpc: Option<u16>,
     #[arg(long,default_value_t=5000,value_parser=clap::value_parser!(u64).range(100..=60000))]
     export_ms: u64,
+    /// Maximum queued and in-flight OTLP points for each destination.
+    #[arg(long,default_value_t=1024,value_parser=clap::value_parser!(u32).range(32..=65536))]
+    queue_points: u32,
     /// Select native Claude token sums over loopback OTLP HTTP/protobuf.
     #[arg(long, requires = "receiver_token_file")]
     receive_http: Option<u16>,
@@ -202,7 +205,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             if port == 0 || port == addr.port() || args.otlp_http == args.otlp_grpc {
                 return Err("Select distinct OTLP and scrape ports.");
             }
-            let sink = output::Sink::new(port, grpc, observer.clone())
+            let sink = output::Sink::new(port, grpc, observer.clone(), args.queue_points as usize)
                 .map_err(|_| "Cannot configure OTLP.")?;
             builder = builder.with_reader(
                 PeriodicReader::builder(sink)
@@ -229,10 +232,10 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     }
     let _ = observer.set(Arc::downgrade(&metrics));
     if args.otlp_http.is_some() {
-        metrics.enable_destination("http")
+        metrics.enable_destination("http", args.queue_points)
     }
     if args.otlp_grpc.is_some() {
-        metrics.enable_destination("grpc")
+        metrics.enable_destination("grpc", args.queue_points)
     }
     for source in &sources {
         metrics.scan(source.agent(), 0, 0, 0, 0, 0)

@@ -1,5 +1,5 @@
-//! Each SDK periodic reader owns one in-flight cumulative snapshot.
-//! Decode acknowledgements because partial success must not count as full delivery.
+//! SDK readers enqueue immutable cumulative snapshots. A slow receiver can
+//! occupy one worker and its point budget but cannot hold another destination.
 use crate::{Result, metrics::Metrics};
 use opentelemetry_proto::tonic::{
     collector::metrics::v1::{
@@ -15,23 +15,111 @@ use opentelemetry_sdk::{
 use prost::Message;
 use std::{
     sync::{Arc, OnceLock, Weak},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
-use tonic::transport::Channel;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tonic::{Code, transport::Channel};
 
+const MAX_ACK: usize = 65536;
+const ATTEMPT_LIMIT: u32 = 3;
+const TIMEOUT: Duration = Duration::from_secs(2);
 pub type Observer = Arc<OnceLock<Weak<Metrics>>>;
-#[derive(Clone)]
+
 enum Client {
     Http(reqwest::Client, String),
     Grpc(Channel),
 }
-pub struct Sink {
-    client: Client,
-    observer: Observer,
-    runtime: tokio::runtime::Handle,
+
+enum Delivery {
+    Send(Batch, OwnedSemaphorePermit),
+    Flush(std::sync::mpsc::Sender<bool>),
 }
+
+#[derive(Clone)]
+struct Queue {
+    permits: Arc<Semaphore>,
+    capacity: usize,
+    name: &'static str,
+    observer: Observer,
+}
+
+impl Queue {
+    fn metrics(&self) -> Option<Arc<Metrics>> {
+        self.observer.get()?.upgrade()
+    }
+    fn update(&self) {
+        if let Some(m) = self.metrics() {
+            m.backlog(self.name, self.capacity - self.permits.available_permits());
+        }
+    }
+
+    async fn run(self, client: Client, mut rx: mpsc::Receiver<Delivery>) {
+        let mut success = true;
+        while let Some(item) = rx.recv().await {
+            match item {
+                Delivery::Send(batch, permits) => {
+                    let count = permits.num_permits() as u64;
+                    success = self.deliver(&client, batch, count).await;
+                    drop(permits);
+                    self.update();
+                }
+                Delivery::Flush(ack) => {
+                    let _ = ack.send(success);
+                }
+            }
+        }
+    }
+
+    async fn deliver(&self, client: &Client, batch: Batch, count: u64) -> bool {
+        for attempt in 0..ATTEMPT_LIMIT {
+            if attempt > 0
+                && let Some(m) = self.metrics()
+            {
+                m.retry(self.name)
+            }
+            let result = tokio::time::timeout(TIMEOUT, client.send(&batch))
+                .await
+                .unwrap_or(Err(Fault::Timeout));
+            let Some(m) = self.metrics() else {
+                return false;
+            };
+            match result {
+                Ok(ack) => {
+                    let rejected = ack.partial_success.map_or(0, |p| p.rejected_data_points);
+                    if let Ok(n) = u64::try_from(rejected)
+                        && n <= count
+                    {
+                        m.delivery(self.name, count - n, n);
+                        return n == 0;
+                    }
+                    m.delivery_error(self.name, "protocol");
+                    m.drop_points(self.name, "unknown", count);
+                    return false;
+                }
+                Err(fault) => {
+                    m.delivery_error(self.name, fault.reason());
+                    if let Some(delay) = fault.delay(attempt)
+                        && attempt + 1 < ATTEMPT_LIMIT
+                    {
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    m.drop_points(self.name, fault.disposition(), count);
+                    return false;
+                }
+            }
+        }
+        false
+    }
+}
+
+pub struct Sink {
+    queue: Queue,
+    tx: mpsc::Sender<Delivery>,
+}
+
 impl Sink {
-    pub fn new(port: u16, grpc: bool, observer: Observer) -> Result<Self> {
+    pub fn new(port: u16, grpc: bool, observer: Observer, capacity: usize) -> Result<Self> {
         let endpoint = format!("http://127.0.0.1:{port}");
         let client = if grpc {
             Client::Grpc(Channel::from_shared(endpoint)?.connect_lazy())
@@ -44,16 +132,148 @@ impl Sink {
                 format!("{endpoint}/v1/metrics"),
             )
         };
-        Ok(Self {
-            client,
+        let queue = Queue {
+            name: if grpc { "grpc" } else { "http" },
             observer,
-            runtime: tokio::runtime::Handle::current(),
-        })
+            permits: Arc::new(Semaphore::new(capacity)),
+            capacity,
+        };
+        // Every batch owns at least one permit. Reserve one extra slot for flush.
+        let (tx, rx) = mpsc::channel(capacity + 1);
+        tokio::spawn(queue.clone().run(client, rx));
+        Ok(Self { queue, tx })
+    }
+
+    fn drain(&self, timeout: Duration) -> OTelSdkResult {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tx
+            .try_send(Delivery::Flush(tx))
+            .map_err(|_| unavailable())?;
+        match rx.recv_timeout(timeout) {
+            Ok(true) => Ok(()),
+            _ => Err(unavailable()),
+        }
     }
 }
-const MAX_ACK: usize = 65536;
+
+fn unavailable() -> OTelSdkError {
+    OTelSdkError::InternalFailure("OTLP destination unavailable".into())
+}
+
+enum Fault {
+    Transport,
+    Timeout,
+    Retry(Option<Duration>),
+    Rejected,
+    Protocol,
+}
+
+impl Fault {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Transport => "transport",
+            Self::Timeout => "timeout",
+            Self::Retry(_) => "retryable",
+            Self::Rejected => "rejected",
+            Self::Protocol => "protocol",
+        }
+    }
+    fn disposition(&self) -> &'static str {
+        match self {
+            Self::Rejected => "rejected",
+            Self::Retry(_) => "retry_exhausted",
+            // A missing acknowledgement does not prove the receiver lost data.
+            _ => "unknown",
+        }
+    }
+    fn delay(&self, attempt: u32) -> Option<Duration> {
+        match self {
+            Self::Retry(Some(delay)) => Some(*delay),
+            Self::Retry(None) | Self::Transport | Self::Timeout => {
+                let jitter = getrandom::u64().unwrap_or_default() % 50;
+                Some(Duration::from_millis((100 << attempt) + jitter))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn retry_after(header: &str) -> Option<Duration> {
+    header
+        .parse::<u64>()
+        .map(Duration::from_secs)
+        .ok()
+        .or_else(|| {
+            httpdate::parse_http_date(header)
+                .ok()
+                .map(|v| v.duration_since(SystemTime::now()).unwrap_or_default())
+        })
+        .map(|delay| delay.min(Duration::from_secs(60)))
+}
+
 impl Client {
-    async fn send(&self, batch: Batch) -> Result<(u64, u64)> {
+    async fn send(&self, batch: &Batch) -> std::result::Result<Ack, Fault> {
+        match self {
+            Self::Grpc(channel) => MetricsServiceClient::new(channel.clone())
+                .max_decoding_message_size(MAX_ACK)
+                .export(batch.clone())
+                .await
+                .map(|r| r.into_inner())
+                .map_err(|e| match e.code() {
+                    Code::Cancelled
+                    | Code::DeadlineExceeded
+                    | Code::Aborted
+                    | Code::OutOfRange
+                    | Code::Unavailable
+                    | Code::DataLoss => Fault::Retry(None),
+                    _ => Fault::Rejected,
+                }),
+            Self::Http(client, url) => {
+                let mut response = client
+                    .post(url)
+                    .header("content-type", "application/x-protobuf")
+                    .body(batch.encode_to_vec())
+                    .send()
+                    .await
+                    .map_err(|_| Fault::Transport)?;
+                match response.status().as_u16() {
+                    200 => {}
+                    429 | 502 | 503 | 504 => {
+                        return Err(Fault::Retry(
+                            response
+                                .headers()
+                                .get("retry-after")
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(retry_after),
+                        ));
+                    }
+                    _ => return Err(Fault::Rejected),
+                }
+                if response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|s| s.to_str().ok())
+                    .and_then(|s| s.split(';').next())
+                    != Some("application/x-protobuf")
+                {
+                    return Err(Fault::Protocol);
+                }
+                let mut data = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(|_| Fault::Transport)? {
+                    if data.len() + chunk.len() > MAX_ACK {
+                        return Err(Fault::Protocol);
+                    }
+                    data.extend_from_slice(&chunk)
+                }
+                Ack::decode(data.as_slice()).map_err(|_| Fault::Protocol)
+            }
+        }
+    }
+}
+
+impl PushMetricExporter for Sink {
+    async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
+        let batch = Batch::from(metrics);
         let points = batch
             .resource_metrics
             .iter()
@@ -62,85 +282,37 @@ impl Client {
             .map(|m| match &m.data {
                 Some(Data::Sum(s)) => s.data_points.len(),
                 Some(Data::Gauge(g)) => g.data_points.len(),
-                _ => 0,
+                Some(Data::Histogram(h)) => h.data_points.len(),
+                Some(Data::ExponentialHistogram(h)) => h.data_points.len(),
+                Some(Data::Summary(s)) => s.data_points.len(),
+                None => 0,
             })
-            .sum::<usize>() as u64;
-        let ack = match self {
-            Self::Grpc(channel) => MetricsServiceClient::new(channel.clone())
-                .max_decoding_message_size(MAX_ACK)
-                .export(batch)
-                .await?
-                .into_inner(),
-            Self::Http(client, url) => {
-                let mut response = client
-                    .post(url)
-                    .header("content-type", "application/x-protobuf")
-                    .body(batch.encode_to_vec())
-                    .send()
-                    .await?;
-                if response.status() != 200
-                    || response
-                        .headers()
-                        .get("content-type")
-                        .and_then(|s| s.to_str().ok())
-                        .and_then(|s| s.split(';').next())
-                        != Some("application/x-protobuf")
-                {
-                    return Err("invalid acknowledgement".into());
-                }
-                let mut data = Vec::new();
-                while let Some(chunk) = response.chunk().await? {
-                    if data.len() + chunk.len() > MAX_ACK {
-                        return Err("large acknowledgement".into());
-                    }
-                    data.extend_from_slice(&chunk)
-                }
-                Ack::decode(data.as_slice())?
-            }
-        };
-        let rejected = u64::try_from(ack.partial_success.map_or(0, |p| p.rejected_data_points))?;
-        Ok((
-            points
-                .checked_sub(rejected)
-                .ok_or("invalid rejection count")?,
-            rejected,
-        ))
-    }
-}
-
-impl PushMetricExporter for Sink {
-    async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
-        let batch = Batch::from(metrics);
-        let client = self.client.clone();
-        let result = self
-            .runtime
-            .spawn(async move {
-                tokio::time::timeout(Duration::from_secs(2), client.send(batch))
-                    .await
-                    .ok()?
-                    .ok()
-            })
-            .await
-            .ok()
-            .flatten();
-        if let Some(observer) = self.observer.get().and_then(Weak::upgrade) {
-            observer.delivery(
-                match self.client {
-                    Client::Http(..) => "http",
-                    Client::Grpc(_) => "grpc",
-                },
-                result,
-            );
+            .sum::<usize>();
+        if points == 0 {
+            return Ok(());
         }
-        result
-            .map(|_| ())
-            .ok_or_else(|| OTelSdkError::InternalFailure("OTLP delivery failed".into()))
+        let Ok(permits) = self
+            .queue
+            .permits
+            .clone()
+            .try_acquire_many_owned(u32::try_from(points).map_err(|_| unavailable())?)
+        else {
+            if let Some(m) = self.queue.metrics() {
+                m.drop_points(self.queue.name, "queue_full", points as u64)
+            }
+            return Err(unavailable());
+        };
+        self.tx
+            .try_send(Delivery::Send(batch, permits))
+            .map_err(|_| unavailable())?;
+        self.queue.update();
+        Ok(())
     }
     fn force_flush(&self) -> OTelSdkResult {
-        Ok(())
+        self.drain(Duration::from_secs(5))
     }
-    fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
-        Ok(())
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.drain(timeout)
     }
     fn temporality(&self) -> Temporality {
         Temporality::Cumulative
