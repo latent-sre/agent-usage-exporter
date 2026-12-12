@@ -6,7 +6,22 @@ Start with a workflow from the [v0.1 release plan](docs/roadmap.md) or the [v0.2
 
 ## Branches and pull requests
 
-Keep `main` releasable. Start a short-lived branch from the latest remote main for each change. Use a descriptive name such as `feat/claude-cache`, `fix/codex-replay`, `ci/static-build` or `docs/quickstart`.
+### v0.1 release work
+
+Use the existing branch `feat/token-accounting` and [draft PR #4](https://github.com/latent-sre/agent-usage-exporter/pull/4) for **all remaining v0.1 milestones**. Keep this PR open through the release. Push each verified milestone as a separate commit, update the [roadmap](docs/roadmap.md) with its evidence and address review findings on this branch. Merge new work from `origin/main` when needed. Preserve other contributors’ commits and avoid force pushes.
+
+```sh
+git fetch origin
+git switch feat/token-accounting
+git merge --ff-only origin/feat/token-accounting
+# Commit the intended changes and verify the milestone.
+./ci/verify
+git push origin HEAD:refs/heads/feat/token-accounting
+```
+
+### Other changes
+
+Keep `main` releasable. For work outside v0.1, start a short-lived branch from the latest remote main. Use a descriptive name such as `feat/claude-cache`, `fix/codex-replay`, `ci/static-build` or `docs/quickstart`.
 
 ```sh
 git fetch origin
