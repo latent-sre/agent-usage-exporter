@@ -76,6 +76,25 @@ def check():
         assert marker.encode() not in stdout + stderr
     for file in Path("state").iterdir():
         assert marker.encode() not in file.read_bytes()
+    def history(*args, ok=True):
+        result = subprocess.run(["/exporter", *args], capture_output=True)
+        assert marker.encode() not in result.stderr + result.stdout
+        assert (result.returncode == 0) == ok
+        return json.loads(result.stdout) if ok else None
+
+    row["timestamp"] = "2025-01-01T00:00:00Z"
+    path.write_text(json.dumps(row) + "\n")
+    assert history("import", "--claude", marker)["accepted"] == 1
+    cut = ["retention", "--before", "2025-01-02", "--apply"]
+    with open("pressure", "xb") as pressure:
+        os.posix_fallocate(pressure.fileno(), 0, shutil.disk_usage(".").free)
+    history(*cut, ok=False)
+    Path("pressure").unlink()
+    assert history("verify")["tokens"] == 80
+    assert history(*cut)["discarded_revisions"] == 1
+    assert history("verify")["tokens"] == 0
+    assert marker.encode() not in Path("history/ledger.sqlite").read_bytes()
+    print("Interrupted retention preserved 80 tokens. Retrying suppressed the event.")
     print("Offline disk pressure and recovery passed. One +80, no marker in scrape, process output or state.")
 
 

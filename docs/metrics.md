@@ -102,7 +102,7 @@ Keep reset time out of labels. Expire readings on the earlier of the reset bound
 
 The Codex reader counts a non-fork session metadata start once and accepts `task_complete` and `turn_complete` with stable turn IDs. Replay keys are private and session-scoped. Only numeric three-part CLI versions are admitted, at most eight distinct values per process. Capability 1 records positive evidence from a recognized observation. Feature enablement follows the configuration, and feature health describes the last check. Selecting a native mapping makes it the sole token writer for its agent. Missing or unsupported fields remain absent.
 
-Use a fixed feature list covering discovery, tokens, cache, reasoning, model, account attribution, quota, context, sessions, turns, tools, subagents, history and native OTLP. A collector can successfully process tokens while quota collection fails. A quiet but healthy reader stays up. Do not infer open sessions from the number of files.
+Use a fixed feature list covering discovery, tokens, cache, reasoning, model, account attribution, quota, context, sessions, turns, tools, subagents, history and native OTLP. A collector can successfully process tokens while quota collection fails. Live billing identity is unknown, represented by disabled `account_attribution`. A configured local quota profile does not identify a payer for live tokens. A quiet but healthy reader stays up. Do not infer open sessions from the number of files.
 
 ### Reader health and accounting quality
 
@@ -117,6 +117,7 @@ Use a fixed feature list covering discovery, tokens, cache, reasoning, model, ac
 | `ai_collector_parse_errors_total{agent="claude",reason="schema"} 1` | C | Invalid complete records by bounded error class |
 | `ai_collector_duplicates_suppressed_total{agent="claude"} 8` | C | Identified repeats removed before accounting |
 | `ai_collector_unclassified_records_total{agent="codex"} 1` | C | Records with unallocated usage |
+| `ai_collector_quota_rejections_total{agent="codex",reason="unknown_bucket"} 1` | C | Invalid or unrecognized local quota observation. Other bounded reasons are `schema`, `timestamp`, `unsupported_window`, `invalid_value`, `missing_window` and `out_of_order` |
 | `ai_collector_unknown_models_total{agent="agy"} 2` | C | Observations with missing or unmapped model |
 | `ai_collector_accounting_discrepancies_total{agent="codex"} 1` | C | Unresolved conflicts or inconsistent totals |
 | `ai_collector_scan_duration_seconds{agent="agy"} 0.04` | H | Duration of one scan |

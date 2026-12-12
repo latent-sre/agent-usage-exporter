@@ -83,7 +83,7 @@ pub(crate) struct Batch {
     pub(crate) activity: Vec<(Activity, Key, bool)>,
     pub(crate) version: Option<String>,
     pub(crate) quotas: Vec<quota::Reading>,
-    pub(crate) quota_invalid: u64,
+    quota_invalid: Vec<&'static str>,
     pub(crate) token_seen: bool,
     pub(crate) baselines: u64,
 }
@@ -231,8 +231,8 @@ impl Source {
             };
             if quota_enabled && self.agent == Agent::Codex && quota::present(line) {
                 match quota::decode(line) {
-                    Some(readings) => batch.quotas.extend(readings),
-                    None => batch.quota_invalid += 1,
+                    Ok(readings) => batch.quotas.extend(readings),
+                    Err(reason) => batch.quota_invalid.push(reason),
                 }
             }
             match c
@@ -372,12 +372,15 @@ impl Source {
                 if quota.update(reading) {
                     observed = true;
                 } else {
-                    batch.quota_invalid += 1
+                    batch.quota_invalid.push("out_of_order")
                 }
             }
-            batch.ambiguous += batch.quota_invalid;
-            if observed || batch.quota_invalid > 0 {
-                metrics.feature(self.agent, "quota", batch.quota_invalid == 0);
+            for reason in &batch.quota_invalid {
+                metrics.quota_rejected(reason)
+            }
+            batch.ambiguous += batch.quota_invalid.len() as u64;
+            if observed || !batch.quota_invalid.is_empty() {
+                metrics.feature(self.agent, "quota", batch.quota_invalid.is_empty());
                 if observed {
                     metrics.supported(self.agent, "quota")
                 }

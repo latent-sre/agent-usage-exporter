@@ -343,3 +343,34 @@ fn passive_preview_and_guarded_rollback_preserve_managed_settings() {
         );
     }
 }
+
+#[tokio::test]
+async fn doctor_rejects_an_unknown_live_schema_before_any_upgrade() {
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("input"), "").unwrap();
+    assert!(run(root, &["init", "--claude", "input"]).status.success());
+    let state = root.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let file = state.join("live.sqlite");
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(&file)
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    sqlx::raw_sql("CREATE TABLE settings(version INTEGER,secret BLOB); INSERT INTO settings VALUES(777,zeroblob(32));").execute(&mut db).await.unwrap();
+    db.close().await.unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let original = fs::read(&file).unwrap();
+    assert!(!run(root, &["doctor"]).status.success());
+    assert!(
+        !run(root, &["serve", "--config", "exporter.toml"])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&file).unwrap(), original);
+}

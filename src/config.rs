@@ -280,18 +280,11 @@ impl Serve {
                 .agent()
                 .name())
         );
-        let state = match std::fs::symlink_metadata(&self.state_dir) {
-            Ok(m)
-                if m.is_dir()
-                    && m.mode() & 0o077 == 0
-                    && m.uid() == rustix::process::getuid().as_raw() =>
-            {
-                "private"
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "new",
-            _ => {
+        let state = match crate::state::State::preview(&self.state_dir).await {
+            Ok(status) => status,
+            Err(_) => {
                 ok = false;
-                "unsafe"
+                "unsafe-or-incompatible"
             }
         };
         println!("state={state}");
