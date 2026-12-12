@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Exercise the same Git comparisons used on the checked-out PR merge.
+set -euo pipefail
+scope="$(cd "$(dirname "$0")" && pwd)/pr-scope"
+work=$(mktemp -d)
+trap 'rm -r -- "$work"' EXIT
+cd "$work"
+git init -q
+mkdir -p docs src
+echo old > src/lib.rs
+echo old > Cargo.lock
+git add .
+git -c user.name=CI -c user.email=ci@example.invalid commit -qm base
+base=$(git rev-parse HEAD)
+
+expect() {
+    git add -A
+    git -c user.name=CI -c user.email=ci@example.invalid commit -q --allow-empty -m "$1"
+    local actual
+    actual=$("$scope" "${2:-$base}")
+    if [[ "$actual" != "$1" ]]; then
+        echo "Expected $1, got $actual" >&2
+        exit 1
+    fi
+}
+
+echo intro > "docs/quick start.md"
+expect docs
+echo change >> src/lib.rs
+expect rust
+echo new > Cargo.toml
+expect full
+git rm -q Cargo.toml
+git mv Cargo.lock docs/renamed.md
+expect full
+expect full missing-base
