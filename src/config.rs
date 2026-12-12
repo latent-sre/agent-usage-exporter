@@ -1,0 +1,277 @@
+use crate::{
+    access::{self, Bearer},
+    provider::Agent,
+    reader,
+};
+use clap::Args;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+type Check<T> = std::result::Result<T, &'static str>;
+#[derive(Args, Default, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Inputs {
+    /// Claude Code session JSONL. Repeat for copied or concurrent sessions.
+    #[arg(long)]
+    claude: Vec<PathBuf>,
+    /// Codex JSONL with session metadata and running totals.
+    #[arg(long)]
+    codex: Option<PathBuf>,
+    /// Antigravity interactive transcript JSONL.
+    #[arg(long, requires = "conversation")]
+    agy: Option<PathBuf>,
+    /// Stable local conversation alias for agy step deduplication.
+    #[arg(long, requires = "agy")]
+    conversation: Option<String>,
+}
+impl Inputs {
+    pub fn paths(self) -> Vec<(Agent, PathBuf, String)> {
+        let mut paths = Vec::new();
+        for (agent, files) in [
+            (Agent::Claude, self.claude),
+            (Agent::Codex, self.codex.into_iter().collect()),
+        ] {
+            paths.extend(files.into_iter().map(|p| (agent, p, String::new())));
+        }
+        if let (Some(p), Some(id)) = (self.agy, self.conversation) {
+            paths.push((Agent::Agy, p, id))
+        }
+        paths
+    }
+}
+#[derive(Args, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Serve {
+    /// Load a private TOML file instead of using individual flags.
+    #[serde(skip)]
+    #[arg(long, exclusive = true)]
+    pub config: Option<PathBuf>,
+    #[arg(skip = 1u32)]
+    #[schemars(range(min = 1, max = 1))]
+    pub version: u32,
+    /// Private bearer token file for Prometheus.
+    #[arg(long)]
+    pub scrape_token_file: Option<PathBuf>,
+    #[command(flatten)]
+    #[serde(rename = "sources")]
+    pub inputs: Inputs,
+    /// Dedicated private directory per local profile.
+    #[arg(long, default_value = "state")]
+    pub state_dir: PathBuf,
+    /// Prometheus loopback port. Zero selects an ephemeral port.
+    #[arg(long, default_value_t = 9108)]
+    pub port: u16,
+    #[arg(long,default_value_t=1000,value_parser=clap::value_parser!(u64).range(50..=60000))]
+    #[schemars(range(min = 50, max = 60000))]
+    pub poll_ms: u64,
+    /// Local HTTP/protobuf collector port.
+    #[arg(long)]
+    pub otlp_http: Option<u16>,
+    /// Local gRPC collector port.
+    #[arg(long)]
+    pub otlp_grpc: Option<u16>,
+    #[arg(long,default_value_t=5000,value_parser=clap::value_parser!(u64).range(100..=60000))]
+    #[schemars(range(min = 100, max = 60000))]
+    pub export_ms: u64,
+    /// Maximum queued and in-flight OTLP points for each destination.
+    #[arg(long,default_value_t=1024,value_parser=clap::value_parser!(u32).range(32..=65536))]
+    #[schemars(range(min = 32, max = 65536))]
+    pub queue_points: u32,
+    /// Select native Claude token sums over loopback OTLP HTTP/protobuf.
+    #[arg(long, requires = "receiver_token_file")]
+    pub receive_http: Option<u16>,
+    /// Select native Claude token sums over loopback OTLP gRPC.
+    #[arg(long, requires = "receiver_token_file")]
+    pub receive_grpc: Option<u16>,
+    /// Private file containing the receiver bearer token.
+    #[arg(long)]
+    pub receiver_token_file: Option<PathBuf>,
+}
+
+impl Default for Serve {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            config: None,
+            inputs: Inputs::default(),
+            state_dir: "state".into(),
+            port: 9108,
+            poll_ms: 1000,
+            export_ms: 5000,
+            queue_points: 1024,
+            otlp_http: None,
+            otlp_grpc: None,
+            receive_http: None,
+            receive_grpc: None,
+            receiver_token_file: None,
+            scrape_token_file: None,
+        }
+    }
+}
+
+pub struct Access {
+    pub scrape: Option<Bearer>,
+    pub receiver: Option<Bearer>,
+}
+
+pub fn init(path: &Path, inputs: Inputs) -> Check<()> {
+    let settings = Serve {
+        inputs,
+        ..Serve::default()
+    };
+    let contents = toml::to_string_pretty(&settings).map_err(|_| "Cannot encode configuration.")?;
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|_| "Choose an unused config path in a private directory.")?;
+    out.write_all(contents.as_bytes())
+        .and_then(|()| out.sync_all())
+        .map_err(|_| "Could not write config.")?;
+    println!("Created private configuration. Check the sources and run doctor.");
+    Ok(())
+}
+
+pub fn schema() -> Check<()> {
+    let schema = schemars::schema_for!(Serve);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&schema).map_err(|_| "Cannot encode schema.")?
+    );
+    Ok(())
+}
+
+pub fn load(path: &Path) -> Check<Serve> {
+    let contents = access::private_text(path, 65536)
+        .map_err(|_| "Use a private owner-only regular config file up to 64 KiB.")?;
+    let mut s: Serve = toml::from_str(&contents)
+        .map_err(|_| "Invalid TOML configuration. Check keys against config-schema.")?;
+    let dir = path.parent().ok_or("Invalid configuration location.")?;
+    for file in s
+        .inputs
+        .claude
+        .iter_mut()
+        .chain(&mut s.inputs.codex)
+        .chain(&mut s.inputs.agy)
+        .chain(&mut s.receiver_token_file)
+        .chain(&mut s.scrape_token_file)
+        .chain(std::iter::once(&mut s.state_dir))
+    {
+        *file = dir.join(&*file);
+    }
+    Ok(s)
+}
+
+impl Serve {
+    pub fn validate(&self) -> Check<Access> {
+        if self.version != 1
+            || !(50..=60000).contains(&self.poll_ms)
+            || !(100..=60000).contains(&self.export_ms)
+            || !(32..=65536).contains(&self.queue_points)
+        {
+            return Err("Unsupported config version or out-of-range collection limits.");
+        }
+        let native = self.receive_http.is_some() || self.receive_grpc.is_some();
+        if native != self.receiver_token_file.is_some() {
+            return Err("Select receiver ports and a private receiver token together.");
+        }
+        let mut used = vec![self.port];
+        for p in [
+            self.receive_http,
+            self.receive_grpc,
+            self.otlp_http,
+            self.otlp_grpc,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if p == 0 || used.contains(&p) {
+                return Err("Use distinct nonzero OTLP ports separate from the scrape port.");
+            }
+            used.push(p)
+        }
+        if self.inputs.agy.is_some() != self.inputs.conversation.is_some()
+            || self
+                .inputs
+                .conversation
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty() || s.len() > 128)
+        {
+            return Err("Select a conversation alias with the agy source.");
+        }
+        let count = self.inputs.claude.len()
+            + usize::from(self.inputs.codex.is_some())
+            + usize::from(self.inputs.agy.is_some());
+        if count > 32 || (count == 0 && !native) {
+            return Err("Select 1 to 32 files or a native receiver.");
+        }
+        let credential = |path: &Option<PathBuf>| {
+            path.as_deref()
+                .map(Bearer::read)
+                .transpose()
+                .map_err(|_| "Check private token file ownership, permissions and length.")
+        };
+        let access = Access {
+            receiver: credential(&self.receiver_token_file)?,
+            scrape: credential(&self.scrape_token_file)?,
+        };
+        if access.receiver.is_some() && access.receiver == access.scrape {
+            return Err("Use separate scrape and receiver credentials.");
+        }
+        Ok(access)
+    }
+
+    pub async fn doctor(self) -> Check<()> {
+        let access = self.validate()?;
+        let mut ok = true;
+        println!(
+            "config valid=true scrape_auth={} native_claude={}",
+            access.scrape.is_some(),
+            access.receiver.is_some()
+        );
+        let state = match std::fs::symlink_metadata(&self.state_dir) {
+            Ok(m)
+                if m.is_dir()
+                    && m.mode() & 0o077 == 0
+                    && m.uid() == rustix::process::getuid().as_raw() =>
+            {
+                "private"
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "new",
+            _ => {
+                ok = false;
+                "unsafe"
+            }
+        };
+        println!("state={state}");
+        for (agent, path, _) in self.inputs.paths() {
+            let readable = reader::open(&path).is_ok();
+            println!("{} readable={readable}", agent.name());
+            ok &= readable;
+        }
+        for (name, port) in [("http", self.otlp_http), ("grpc", self.otlp_grpc)] {
+            if let Some(port) = port {
+                let reachable = matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(1),
+                        tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    )
+                    .await,
+                    Ok(Ok(_))
+                );
+                println!("destination={name} tcp_reachable={reachable}");
+                ok &= reachable;
+            }
+        }
+        ok.then_some(())
+            .ok_or("Check source access, state permissions and local collector availability.")
+    }
+}

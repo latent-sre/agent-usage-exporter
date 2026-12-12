@@ -2,6 +2,7 @@
 //! No raw resources or point attributes survive a request.
 use crate::{
     Result,
+    access::Bearer,
     metrics::Metrics,
     provider::{Agent, Key, Model, Usage, key},
     tokens::Tokens,
@@ -25,9 +26,6 @@ use opentelemetry_proto::tonic::{
 use prost::Message;
 use std::{
     collections::HashMap,
-    io::Read,
-    os::unix::fs::MetadataExt,
-    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -98,7 +96,7 @@ fn advance(streams: &mut HashMap<Key, Interval>, id: Key, next: Interval, starte
 
 struct Inner {
     secret: Key,
-    auth: Key,
+    auth: Bearer,
     started: u64,
     streams: Mutex<HashMap<Key, Interval>>,
     metrics: Arc<Metrics>,
@@ -113,24 +111,9 @@ struct Inner {
 struct Receiver(Arc<Inner>);
 
 impl Receiver {
-    fn new(file: &Path, secret: Key, meter: &Meter, metrics: Arc<Metrics>) -> Result<Self> {
-        let file = crate::reader::open(file)?;
-        let meta = file.metadata()?;
-        if meta.mode() & 0o077 != 0
-            || meta.uid() != rustix::process::getuid().as_raw()
-            || meta.len() > 129
-        {
-            return Err("private token file required".into());
-        }
-        let mut token = String::new();
-        file.take(130).read_to_string(&mut token)?;
-        let token = token.trim_end();
-        if !(32..=128).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err("invalid token".into());
-        }
-        let auth = key(&secret, &[format!("Bearer {token}").as_bytes()]);
+    fn new(auth: Bearer, secret: Key, meter: &Meter, metrics: Arc<Metrics>) -> Self {
         let count = |name| meter.u64_counter(name).with_unit("{point}").build();
-        Ok(Self(Arc::new(Inner {
+        Self(Arc::new(Inner {
             secret,
             auth,
             started: nanos(),
@@ -145,10 +128,10 @@ impl Receiver {
                 .with_unit("{request}")
                 .build(),
             permits: Semaphore::new(8),
-        })))
+        }))
     }
     fn authorized(&self, value: Option<&[u8]>) -> bool {
-        value.is_some_and(|bytes| blake3::Hash::from(key(&self.0.secret, &[bytes])) == self.0.auth)
+        self.0.auth.accepts(value)
     }
     fn point(&self, p: &NumberDataPoint, temporality: Temp) -> Outcome {
         if p.flags != 0 || p.attributes.len() > 32 {
@@ -330,13 +313,13 @@ impl MetricsService for Receiver {
 }
 pub async fn start(
     ports: [Option<u16>; 2],
-    token: &Path,
+    token: Bearer,
     secret: Key,
     meter: &Meter,
     metrics: Arc<Metrics>,
     tasks: &mut JoinSet<()>,
 ) -> Result<()> {
-    let receiver = Receiver::new(token, secret, meter, metrics)?;
+    let receiver = Receiver::new(token, secret, meter, metrics);
     if let Some(port) = ports[0] {
         let listener = TcpListener::bind(("127.0.0.1", port)).await?;
         let handler = receiver.clone();

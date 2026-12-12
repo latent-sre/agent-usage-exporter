@@ -4,6 +4,8 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod access;
+mod config;
 mod metrics;
 mod output;
 mod provider;
@@ -13,7 +15,8 @@ mod state;
 mod tokens;
 
 use axum::{Router, routing::get};
-use clap::{Args, Parser, Subcommand};
+use clap::{Parser, Subcommand};
+use config::{Inputs, Serve};
 use metrics::Metrics;
 use opentelemetry::metrics::MeterProvider;
 use opentelemetry_sdk::{
@@ -27,7 +30,10 @@ use state::State;
 use std::{
     path::PathBuf,
     process::ExitCode,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::net::TcpListener;
@@ -49,73 +55,23 @@ struct Cli {
 enum Command {
     /// Check explicitly selected JSONL files without reading their contents.
     Discover(Inputs),
+    /// Create a private TOML config without touching provider files.
+    Init {
+        #[arg(long, default_value = "exporter.toml")]
+        config: PathBuf,
+        #[command(flatten)]
+        inputs: Inputs,
+    },
+    /// Validate configuration, source permissions and local collector connections.
+    Doctor {
+        #[arg(long, default_value = "exporter.toml")]
+        config: PathBuf,
+    },
+    /// Print the JSON Schema for TOML configuration.
+    ConfigSchema,
     /// Collect new usage and serve loopback metrics.
-    Serve(Serve),
+    Serve(Box<Serve>),
 }
-#[derive(Args)]
-struct Inputs {
-    /// Claude Code session JSONL. Repeat for copied or concurrent sessions.
-    #[arg(long)]
-    claude: Vec<PathBuf>,
-    /// Codex JSONL with session metadata and running totals.
-    #[arg(long)]
-    codex: Option<PathBuf>,
-    /// Antigravity interactive transcript JSONL.
-    #[arg(long, requires = "conversation")]
-    agy: Option<PathBuf>,
-    /// Stable local conversation alias for agy step deduplication.
-    #[arg(long, requires = "agy")]
-    conversation: Option<String>,
-}
-impl Inputs {
-    fn paths(self) -> Vec<(Agent, PathBuf, String)> {
-        let mut paths = Vec::new();
-        for (agent, files) in [
-            (Agent::Claude, self.claude),
-            (Agent::Codex, self.codex.into_iter().collect()),
-        ] {
-            paths.extend(files.into_iter().map(|p| (agent, p, String::new())));
-        }
-        if let (Some(p), Some(id)) = (self.agy, self.conversation) {
-            paths.push((Agent::Agy, p, id))
-        }
-        paths
-    }
-}
-#[derive(Args)]
-struct Serve {
-    #[command(flatten)]
-    inputs: Inputs,
-    /// Dedicated private directory per local profile.
-    #[arg(long)]
-    state_dir: PathBuf,
-    /// Prometheus loopback port. Zero selects an ephemeral port.
-    #[arg(long, default_value_t = 9108)]
-    port: u16,
-    #[arg(long,default_value_t=1000,value_parser=clap::value_parser!(u64).range(50..=60000))]
-    poll_ms: u64,
-    /// Local HTTP/protobuf collector port.
-    #[arg(long)]
-    otlp_http: Option<u16>,
-    /// Local gRPC collector port.
-    #[arg(long)]
-    otlp_grpc: Option<u16>,
-    #[arg(long,default_value_t=5000,value_parser=clap::value_parser!(u64).range(100..=60000))]
-    export_ms: u64,
-    /// Maximum queued and in-flight OTLP points for each destination.
-    #[arg(long,default_value_t=1024,value_parser=clap::value_parser!(u32).range(32..=65536))]
-    queue_points: u32,
-    /// Select native Claude token sums over loopback OTLP HTTP/protobuf.
-    #[arg(long, requires = "receiver_token_file")]
-    receive_http: Option<u16>,
-    /// Select native Claude token sums over loopback OTLP gRPC.
-    #[arg(long, requires = "receiver_token_file")]
-    receive_grpc: Option<u16>,
-    /// Private file containing the receiver bearer token.
-    #[arg(long)]
-    receiver_token_file: Option<PathBuf>,
-}
-
 #[tokio::main(worker_threads = 2)]
 async fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
@@ -151,28 +107,18 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 .then_some(())
                 .ok_or("Select readable regular files without symlinks.");
         }
-        Command::Serve(args) => args,
+        Command::Init { config, inputs } => return config::init(&config, inputs),
+        Command::ConfigSchema => return config::schema(),
+        Command::Doctor { config } => return config::load(&config)?.doctor().await,
+        Command::Serve(args) => match &args.config {
+            Some(path) => config::load(path)?,
+            None => *args,
+        },
     };
+    let access = args.validate()?;
     let paths = args.inputs.paths();
-    if paths
-        .iter()
-        .any(|(a, _, s)| *a == Agent::Agy && s.trim().is_empty())
-    {
-        return Err("A conversation alias is required.");
-    }
     let ports = [args.receive_http, args.receive_grpc];
-    let native = ports.iter().any(Option::is_some);
-    if native != args.receiver_token_file.is_some()
-        || ports
-            .iter()
-            .flatten()
-            .any(|p| *p == 0 || Some(*p) == args.otlp_http || Some(*p) == args.otlp_grpc)
-    {
-        return Err("Use distinct receiver and export ports and a private receiver token file.");
-    }
-    if (paths.is_empty() && !native) || paths.len() > 32 {
-        return Err("Select 1 to 32 files.");
-    }
+    let native = access.receiver.is_some();
     let mut state = State::open(&args.state_dir).await.map_err(
         |_| "Cannot open private state. Check ownership, permissions, schema and writer lock.",
     )?;
@@ -218,10 +164,10 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     let meter = sdk.meter("agent-usage-exporter");
     let metrics = Arc::new(Metrics::new(&meter));
     let mut servers = tokio::task::JoinSet::new();
-    if let Some(path) = args.receiver_token_file {
+    if let Some(auth) = access.receiver {
         receiver::start(
             ports,
-            &path,
+            auth,
             state.secret,
             &meter,
             metrics.clone(),
@@ -240,19 +186,38 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     for source in &sources {
         metrics.scan(source.agent(), 0, 0, 0, 0, 0)
     }
-    let app = Router::new().route(
-        "/metrics",
-        get(move || async move {
-            let mut bytes = Vec::new();
-            TextEncoder::new()
-                .encode(&registry.gather(), &mut bytes)
-                .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
-            Ok::<_, axum::http::StatusCode>((
-                [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
-                bytes,
-            ))
-        }),
-    );
+    let ready = Arc::new(AtomicBool::default());
+    let check_ready = ready.clone();
+    let app = Router::new()
+        .route("/healthz", get(|| async { "ok\n" }))
+        .route(
+            "/readyz",
+            get(move || async move {
+                if check_ready.load(Ordering::Relaxed) {
+                    axum::http::StatusCode::OK
+                } else {
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        )
+        .route(
+            "/metrics",
+            get(move |headers: axum::http::HeaderMap| async move {
+                if access.scrape.is_some_and(|auth| {
+                    !auth.accepts(headers.get("authorization").map(|v| v.as_bytes()))
+                }) {
+                    return Err(axum::http::StatusCode::UNAUTHORIZED);
+                }
+                let mut bytes = Vec::new();
+                TextEncoder::new()
+                    .encode(&registry.gather(), &mut bytes)
+                    .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+                Ok::<_, axum::http::StatusCode>((
+                    [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
+                    bytes,
+                ))
+            }),
+        );
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| "Cannot handle shutdown.")?;
     servers.spawn(async move {
@@ -261,6 +226,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     println!("http://{addr}/metrics");
     loop {
         let mut busy = false;
+        let mut usable = true;
         for agent in [Agent::Claude, Agent::Codex, Agent::Agy] {
             let mut enabled = false;
             let mut healthy = true;
@@ -280,9 +246,11 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 }
             }
             if enabled {
+                usable &= healthy;
                 metrics.health(agent, healthy)
             }
         }
+        ready.store(usable, Ordering::Relaxed);
         tokio::select! {
         _=tokio::signal::ctrl_c()=>break,
         _=term.recv()=>break,

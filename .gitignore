@@ -1,3 +1,6 @@
 /target/
 /state/
 *.sqlite*
+
+/exporter.toml
+*.token
