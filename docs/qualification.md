@@ -56,3 +56,9 @@ The two `7c3a77f` Docker archive layers were extracted and run with only a read-
 ## Concurrent first start
 
 The first [hosted full workflow](https://github.com/latent-sre/agent-usage-exporter/actions/runs/48963242781) at `68e65ce` failed during replica synchronization. On PostgreSQL 18.7 a local reproduction with twelve simultaneous writers against a fresh database produced eleven catalog uniqueness errors. Serializing schema creation alone still allowed an index lock to deadlock against a writer. The fix takes a transaction-scoped advisory lock, checks for the schema, and runs initialization only for a new database. The first-start transaction finishes before event processing. Three independent local clusters then accepted all twelve writers. The [database regression](../ci/verify-postgres) checks for one accepted event and eleven suppressed repeats before exercising migrations, version rejection and TLS recovery.
+
+## SQLite reopen under contention
+
+The [next full run](https://github.com/latent-sre/agent-usage-exporter/actions/runs/48963784812) passed PostgreSQL and arm64, including Docker Compose. The amd64 musl test failed on the synthetic demo. A diagnostic build of `59a02fb` reproduced five SQLite busy errors in 300 runs on disk, using five concurrent demo processes restricted to two vCPUs. A tmpfs run had not exposed the issue. Each process had its own fixture and database.
+
+The importer now awaits rollback on an empty pass and waits for the SQLite worker to close before releasing the directory lock. The demo also closes both stores before cleanup. The same 300-run on-disk check passed without retries. The standard integration test retains the import, immediate reopen and delivery sequence.
