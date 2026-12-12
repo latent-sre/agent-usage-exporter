@@ -27,3 +27,5 @@ Run with `--native codex` or `--native codex --alloy` for the alternative histog
 ### Offline failure exercise
 
 On Linux with Bubblewrap, Python 3 and unprivileged network namespaces available, run `python3 examples/offline.py` after a release build. The harness exposes the binary, test script and system tools with no home directory, credentials or outside network. It fills a separate 1 MiB tmpfs, checks failure before credit, frees space and expects one +80. After killing the process it checks the scrape, diagnostics and remaining database files for the synthetic marker.
+
+Add `--headless` to replace the interactive agy fixture with a repeated final JSON result. Expect 1,000 inclusive input, 31 inclusive output and a separate reported total of 1,031 with no unclassified remainder.

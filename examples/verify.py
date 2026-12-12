@@ -281,6 +281,9 @@ otelcol.exporter.otlp "input_grpc" {{
             codex(input_tokens=1500 if idx else 500, cached_input_tokens=700 if idx else 100,
                   output_tokens=output, reasoning_output_tokens=40 if idx else 10,
                   total_tokens=(1500 if idx else 500) + output),
+            dict(event="result", result=dict(conversation_id=str(idx), status="SUCCESS",
+                 usage=dict(input_tokens=1000, output_tokens=31, total_tokens=1031,
+                            cache_read_tokens=600, thinking_tokens=10))) if args.headless else
             dict(type="PLANNER_RESPONSE", step_index=idx, status="DONE", source="MODEL",
                  output_tokens=31),
         ]
@@ -289,6 +292,7 @@ otelcol.exporter.otlp "input_grpc" {{
     sources[1].write_text("")
     config = work / "exporter.toml"
     config.touch(mode=0o600)
+    agy_source = 'agy_headless = "agy"' if args.headless else 'agy = "agy"\nconversation = "demo"'
     config.write_text(f"""version = 1
 state_dir = "state"
 codex_quota = true
@@ -302,8 +306,7 @@ export_ms = 500
 [sources]
 claude = ["claude"]
 codex = "codex"
-agy = "agy"
-conversation = "demo"
+{agy_source}
 """)
     start("exporter.log", str(args.binary.resolve()), "serve", "--config", "exporter.toml")
     wait(lambda: sum(line.startswith("ai_collector_up{") and line.endswith(" 1")
@@ -373,15 +376,29 @@ conversation = "demo"
             ("codex", "gpt-5", "output"), ("codex", "gpt-5", "reasoning"),
             ("agy", "unknown", "output_inclusive")]
     codex_key = ("codex", "gpt-5", None)
+    def usage(values, live=False):
+        expected = dict(zip(keys, values, strict=True))
+        if args.headless:
+            expected[("agy", "unknown", "input_inclusive")] = 1000 if live else 0
+        check(1, "ai_tokens", expected)
+
+    def totals(reported, unclassified, live=False):
+        extra = {("agy", "unknown", None): 1031 if live else 0} if args.headless else {}
+        check(6, "ai_reported_tokens", {codex_key: reported, **extra})
+        missing = {("agy", "unknown", None): 0} if args.headless else {}
+        if not codex_native:
+            missing[codex_key] = unclassified
+        if missing:
+            check(7, "ai_unclassified_tokens", missing)
+
     start_time = time.monotonic()
     if codex_native:
         keys[4:8] = [("codex", "gpt-5", "input_inclusive"), ("codex", "gpt-5", "output_inclusive")]
-        check(1, "ai_tokens", dict.fromkeys(keys, 0))
-        check(6, "ai_reported_tokens", {codex_key: 0})
+        usage([0]*len(keys))
+        totals(0, None)
     else:
-        check(1, "ai_tokens", dict(zip(keys, [0, 0, 0, 0, 0, 0, 1, 0, 0], strict=True)))
-        check(6, "ai_reported_tokens", {codex_key: 1})
-        check(7, "ai_unclassified_tokens", {codex_key: 0})
+        usage([0, 0, 0, 0, 0, 0, 1, 0, 0])
+        totals(1, 0)
     start_time = time.monotonic()
     append(fixture(1, 200 if codex_native else 201))
     append(fixture(1, 200 if codex_native else 201))
@@ -399,14 +416,13 @@ conversation = "demo"
     if args.native:
         native(True)
     if codex_native:
-        check(1, "ai_tokens", dict(zip(keys, [400, 600, 25, 80, 1000, 80, 31], strict=True)))
-        check(6, "ai_reported_tokens", {codex_key: 1080})
+        usage([400, 600, 25, 80, 1000, 80, 31], live=True)
+        totals(1080, None, live=True)
         check(11, "ai_included_tokens", {("codex", "gpt-5", kind): n for kind, n in
                                          [("cache_read", 600), ("cache_write", 0), ("reasoning", 30)]})
     else:
-        check(1, "ai_tokens", dict(zip(keys, [400, 600, 25, 80, 400, 600, 51, 30, 31], strict=True)))
-        check(6, "ai_reported_tokens", {codex_key: 1118})
-        check(7, "ai_unclassified_tokens", {codex_key: 37})
+        usage([400, 600, 25, 80, 400, 600, 51, 30, 31], live=True)
+        totals(1118, 37, live=True)
     check(8, "ai_quota_remaining_ratio", {
         ("codex", "primary", "local", "weekly"): 0.35,
         ("codex", "secondary", "local", "five_hour"): 0.75,
@@ -414,7 +430,7 @@ conversation = "demo"
     check(9, "ai_sessions_started", {("codex",): 1}, ("agent",))
     check(10, "ai_turns", {("codex",): 1}, ("agent",))
     amount = "1080" if codex_native else "1117 (37 unclassified)"
-    print(f"Verified Claude +1105, Codex +{amount}, agy +31", ui + "/d/agent-live", flush=True)
+    print(f"Verified Claude +1105, Codex +{amount}, agy +{1031 if args.headless else 31}", ui + "/d/agent-live", flush=True)
     if args.hold:
         input("Press Enter to stop the temporary stack. ")
 
@@ -424,6 +440,7 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, default=HERE.parent / "target/release/ai-exporter")
     parser.add_argument("--grafana-home", type=Path, required=True)
     parser.add_argument("--alloy", action="store_true")
+    parser.add_argument("--headless", action="store_true")
     parser.add_argument("--native", nargs="?", const="claude", choices=["claude", "codex"])
     parser.add_argument("--hold", action="store_true")
     args = parser.parse_args()

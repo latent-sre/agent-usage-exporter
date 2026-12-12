@@ -64,7 +64,7 @@ pub struct Source {
     agent: Agent,
     path: PathBuf,
     source: Key,
-    scope: Key,
+    scope: Option<Key>,
     cursor: Cursor,
     baseline: Option<u64>,
     started: i64,
@@ -96,6 +96,7 @@ fn guard(file: &mut File, offset: u64, secret: &Key) -> io::Result<Key> {
 }
 impl Source {
     pub async fn load(agent: Agent, path: PathBuf, scope: &str, state: &mut State) -> Result<Self> {
+        let headless = agent == Agent::Agy && scope.is_empty();
         let scope = key(&state.secret, &[agent.name().as_bytes(), scope.as_bytes()]);
         let source = key(
             &state.secret,
@@ -129,7 +130,7 @@ impl Source {
             agent,
             path,
             source,
-            scope,
+            scope: (!headless).then_some(scope),
             cursor,
             baseline: None,
             started: crate::now() as i64,
@@ -218,7 +219,10 @@ impl Source {
                     None => batch.quota_invalid += 1,
                 }
             }
-            match c.context.parse(self.agent, secret, &self.scope, line) {
+            match c
+                .context
+                .parse(self.agent, secret, self.scope.as_ref(), line)
+            {
                 Ok(Record::Ignore) => {}
                 Ok(Record::Turn { id, time }) => {
                     batch.activity.push((Activity::Turn, id, eligible(time)))
