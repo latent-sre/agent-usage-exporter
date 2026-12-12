@@ -6,7 +6,22 @@ Start with a workflow from the [v0.1 release plan](docs/roadmap.md) or the [v0.2
 
 ## Branches and pull requests
 
-Keep `main` releasable. Start a short-lived branch from the latest remote main for each change. Use a descriptive name such as `feat/claude-cache`, `fix/codex-replay`, `ci/static-build` or `docs/quickstart`.
+### v0.1 release work
+
+Use the existing branch `feat/token-accounting` and [draft PR #4](https://github.com/latent-sre/agent-usage-exporter/pull/4) for **all remaining v0.1 milestones**. Keep this PR open through the release. Push each verified milestone as a separate commit, update the [roadmap](docs/roadmap.md) with its evidence and address review findings on this branch. Merge new work from `origin/main` when needed. Preserve other contributors’ commits and avoid force pushes.
+
+```sh
+git fetch origin
+git switch feat/token-accounting
+git merge --ff-only origin/feat/token-accounting
+# Commit the intended changes and verify the milestone.
+./ci/verify
+git push origin HEAD:refs/heads/feat/token-accounting
+```
+
+### Other changes
+
+Keep `main` releasable. For work outside v0.1, start a short-lived branch from the latest remote main. Use a descriptive name such as `feat/claude-cache`, `fix/codex-replay`, `ci/static-build` or `docs/quickstart`.
 
 ```sh
 git fetch origin
@@ -43,15 +58,19 @@ The [dependency policy](deny.toml) covers the application and its locked depende
 
 The [GitHub Actions workflow](.github/workflows/verify.yml) runs on PRs targeting `main`, pushes to `main`, version tags matching `v*`, manual dispatch and a weekly schedule. It uses GitHub-hosted Linux amd64 runners and the [pinned Rust toolchain](rust-toolchain.toml). The workflow has read-only repository access. It needs no provider credentials or registry login.
 
-Every PR reports the required `Verify and package` check. Pushing another commit to the same PR cancels the superseded run. The [scope check](ci/pr-scope) compares the proposed merge with its base, including both sides of renames.
+Draft PRs report `Draft checks`. Marking a PR ready for review starts the required `Verify and package` job. A new push to the same PR cancels its superseded run. The [scope check](ci/pr-scope) compares the **whole PR** with its base, including both sides of renames.
 
-| Changes | Checks |
+| Event | Checks |
 |---|---|
-| Only Markdown at the root or under `docs/`, the example README or PR template | `git diff --check` for whitespace errors and conflict markers |
-| Rust files under `src/` or `tests/`, optionally with those docs | Lint, dependency and license checks, formatting, Clippy, Rust documentation and tests |
-| Other changes, including build files, CI, dependencies, toolchains, or an unavailable base | Full verification, packaging, image smoke test and build metadata |
+| Draft changing only supported Markdown, the example dashboard or verification script | [Dashboard JSON, Python syntax and repository links](ci/check-content), plus whitespace and conflict markers |
+| Other draft changes | Content checks, lint, dependency and license checks, formatting, Clippy, Rust documentation and tests |
+| Ready for review, updates to a ready PR, missing base, main, version tag, manual or scheduled run | All developer checks, static Linux packaging, Docker smoke test and build metadata |
 
-All non-PR events run the full workflow. Cargo caches dependency downloads by operating system, architecture, toolchain and application lockfile. Each run compiles from source.
+Run `./ci/check-content` offline to check the dashboard structure, Python syntax and inline local Markdown links, including simple heading anchors. It never runs example programs or follows external links. Use the [stack check](examples/README.md) for live panel behavior.
+
+For a full build while the PR stays in draft, select **Actions → Exporter → Run workflow**, choose the topic branch and run it. For v0.1, the CLI equivalent is `gh workflow run verify.yml --ref feat/token-accounting`. The manual job leaves the merge check to the ready PR and uploads no artifacts.
+
+CI caches Cargo downloads and compiled dependencies. Draft and full builds use separate compiled caches keyed by runner platform, toolchain, manifests, lockfile, Cargo configuration and CI inputs. CI removes the application from newly compiled caches before saving. Weekly verification skips the compiled cache.
 
 1. [Linting](ci/lint) and [Rust verification](ci/verify) run the developer checks above.
 2. [Packaging](ci/package-linux-amd64) repeats the tests in release mode for musl. It builds a single-layer Docker archive from that executable using umoci and Skopeo, then verifies the platform, unprivileged user, entrypoint, revision and binary bytes. The hosted job loads the archive in Docker and runs the version command with a read-only filesystem and networking disabled.

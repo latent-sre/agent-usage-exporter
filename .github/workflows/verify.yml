@@ -1,6 +1,7 @@
 name: Exporter
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     branches: [main]
   push:
     branches: [main]
@@ -19,12 +20,17 @@ permissions:
 
 jobs:
   verify:
-    # Branch protection uses this exact check name.
-    name: Verify and package
+    # A passing draft must never satisfy the required full check.
+    name: >-
+      ${{ github.event_name == 'workflow_dispatch' && 'Manual full build' ||
+      github.event_name == 'pull_request' && github.event.pull_request.draft && 'Draft checks' ||
+      'Verify and package' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,21 +41,23 @@ jobs:
         id: scope
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft || false }}
         run: |
-          mode=full
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            mode=$(./ci/pr-scope "$BASE_SHA")
-          fi
-          case "$mode" in
-            docs) git diff --check "$BASE_SHA" HEAD ;;
-            rust|full) ;;
-            *) exit 1 ;;
-          esac
+          mode=$(./ci/pr-scope "$BASE_SHA" "$DRAFT")
           echo "Checks: $mode"
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
+      - name: Check dashboard, Python examples and documentation links
+        run: ./ci/check-content
+
+      - name: Check whitespace and conflict markers
+        if: steps.scope.outputs.mode == 'light'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: git diff --check "$BASE_SHA" HEAD
+
       - name: Cache Cargo dependency downloads
-        if: steps.scope.outputs.mode != 'docs'
+        if: steps.scope.outputs.mode != 'light'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -58,8 +66,23 @@ jobs:
             ~/.cargo/git/db
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
 
+      # Keep draft and release builds separate. The weekly build starts cold.
+      - name: Cache compiled Rust dependencies
+        id: compiled
+        if: steps.scope.outputs.mode != 'light' && github.event_name != 'schedule'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/debug
+            target/release
+            target/x86_64-unknown-linux-musl/release
+          key: >-
+            deps-ubuntu24-${{ runner.arch }}-${{ steps.scope.outputs.mode }}-${{
+            hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**',
+            'build.rs', 'ci/**', '.github/workflows/verify.yml') }}
+
       - name: Install checksum-pinned developer tools
-        if: steps.scope.outputs.mode != 'docs'
+        if: steps.scope.outputs.mode != 'light'
         env:
           MODE: ${{ steps.scope.outputs.mode }}
         run: |
@@ -67,11 +90,11 @@ jobs:
           echo "$RUNNER_TEMP/exporter-tools" >> "$GITHUB_PATH"
 
       - name: Lint workflows and shell scripts, check dependencies and licenses
-        if: steps.scope.outputs.mode != 'docs'
+        if: steps.scope.outputs.mode != 'light'
         run: ./ci/lint
 
       - name: Check formatting, lint and replay synthetic usage
-        if: steps.scope.outputs.mode != 'docs'
+        if: steps.scope.outputs.mode != 'light'
         run: ./ci/verify
 
       - name: Install Linux packaging tools
@@ -111,3 +134,14 @@ jobs:
             target/delivery/provenance.json
           if-no-files-found: error
           retention-days: 14
+
+      # actions/cache saves after successful steps. Keep only dependencies.
+      - name: Remove application outputs before saving compiled dependencies
+        if: steps.compiled.outcome == 'success' && steps.compiled.outputs.cache-hit != 'true'
+        env:
+          MODE: ${{ steps.scope.outputs.mode }}
+        run: |
+          cargo clean --locked --package agent-usage-exporter
+          if [[ "$MODE" == full ]]; then
+            cargo clean --locked --package agent-usage-exporter --target x86_64-unknown-linux-musl --release
+          fi

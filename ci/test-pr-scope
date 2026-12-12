@@ -6,7 +6,7 @@ work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
 cd "$work"
 git init -q
-mkdir -p docs src
+mkdir -p docs src examples
 echo old > src/lib.rs
 echo old > Cargo.lock
 git add .
@@ -14,23 +14,33 @@ git -c user.name=CI -c user.email=ci@example.invalid commit -qm base
 base=$(git rev-parse HEAD)
 
 expect() {
-    git add -A
-    git -c user.name=CI -c user.email=ci@example.invalid commit -q --allow-empty -m "$1"
     local actual
-    actual=$("$scope" "${2:-$base}")
+    actual=$("$scope" "${2:-$base}" "${3:-true}")
     if [[ "$actual" != "$1" ]]; then
         echo "Expected $1, got $actual" >&2
         exit 1
     fi
 }
 
+commit_change() {
+    git add -A
+    git -c user.name=CI -c user.email=ci@example.invalid commit -qm change
+}
+
 echo intro > "docs/quick start.md"
-expect docs
-echo change >> src/lib.rs
-expect rust
-echo new > Cargo.toml
-expect full
-git rm -q Cargo.toml
+commit_change
+expect light
+expect full "$base" false
+echo '{}' > examples/dashboard.json
+echo '# example' > examples/verify.py
+commit_change
+expect light
 git mv Cargo.lock docs/renamed.md
-expect full
+commit_change
+expect rust
+echo change >> src/lib.rs
+echo new > Cargo.toml
+commit_change
+expect rust
+expect full "$base" false
 expect full missing-base

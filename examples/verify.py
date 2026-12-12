@@ -164,17 +164,20 @@ service:
 """)
         start("sender.log", "otelcol", "--config=sender.yml", DEMO_TOKEN=token)
 
-    def native(value):
-        attrs = [dict(key=k, value=dict(stringValue=v)) for k, v in
-                 [("session.id", "synthetic"), ("type", "output"), ("model", "demo")]]
-        point = dict(attributes=attrs, asInt=str(value), startTimeUnixNano=str(origin),
-                     timeUnixNano=str(time.time_ns()))
+    def native(live):
+        points = []
+        end = str(time.time_ns())
+        for kind, delta in [("output", 80), ("input", 400), ("cacheRead", 600), ("cacheCreation", 25)]:
+            attrs = [dict(key=k, value=dict(stringValue=v)) for k, v in
+                     [("session.id", "synthetic"), ("type", kind), ("model", "demo")]]
+            points.append(dict(attributes=attrs, asInt=str(120 + (delta if live else 0)),
+                               startTimeUnixNano=str(origin), timeUnixNano=end))
         metric = dict(name="claude_code.token.usage", unit="tokens",
-                      sum=dict(isMonotonic=True, aggregationTemporality=2, dataPoints=[point]))
+                      sum=dict(isMonotonic=True, aggregationTemporality=2, dataPoints=points))
         batch = dict(resourceMetrics=[dict(scopeMetrics=[dict(metrics=[metric])])])
         wait(lambda: read(f"http://{LOCAL}:{ingest}/v1/metrics", batch), "sender")
-        target = 2 if value == 120 else 4
-        wait(lambda: f'ai_exporter_metrics_received_total{{source="otlp"}} {target}' in read(metrics),
+        target = 16 if live else 8
+        wait(lambda: f'ai_exporter_metrics_received_total{{source="otlp"}} {target}' in read(metrics).splitlines(),
              "matched native input on both transports")
 
     start("prom.log", "prometheus", "--config.file=prom.yml",
@@ -197,12 +200,18 @@ service:
             with path.open("a") as out:
                 print(json.dumps(row), file=out)
 
-    def fixture(idx, total):
+    def codex(**counts):
+        return dict(type="event_msg", payload=dict(type="token_count", info=dict(
+            total_token_usage=counts)))
+
+    def fixture(idx, output):
         return [
             dict(type="assistant", requestId=f"r{idx}", message=dict(
-                id=f"m{idx}", model="demo", usage=dict(output_tokens=80))),
-            dict(type="event_msg", payload=dict(type="token_count", info=dict(
-                total_token_usage=dict(output_tokens=total, reasoning_output_tokens=0)))),
+                id=f"m{idx}", model="demo", usage=dict(output_tokens=80, input_tokens=400,
+                cache_read_input_tokens=600, cache_creation_input_tokens=25))),
+            codex(input_tokens=1500 if idx else 500, cached_input_tokens=700 if idx else 100,
+                  output_tokens=output, reasoning_output_tokens=40 if idx else 10,
+                  total_tokens=(1500 if idx else 500) + output),
             dict(type="PLANNER_RESPONSE", step_index=idx, status="DONE", source="MODEL",
                  output_tokens=31),
         ]
@@ -218,21 +227,27 @@ service:
                      for line in read(metrics).splitlines()) == 3, "sources")
     origin = time.time_ns()
     if args.native:
-        native(120)
+        native(False)
     # Warm up a previously absent Codex series, then measure the next 80.
     append(fixture(0, 121))
     dashboard = wait(lambda: json.loads(read(ui + "/api/dashboards/uid/agent-live"))["dashboard"],
                      "provisioned dashboard")
-    query = dashboard["panels"][0]["targets"][0]["expr"]
+    queries = {p["id"]: p["targets"][0]["expr"] for p in dashboard["panels"]}
 
-    def check(expected):
+    def check(panel_id, family, expected):
+        query = queries[panel_id]
+
         def raw():
-            data = read(metrics).splitlines()
-            return all(f'ai_tokens_total{{agent="{a}",model="{m}",type="{t}"}} {n}' in data
-                       for (a, m, t), n in expected.items())
+            lines = read(metrics).splitlines()
+            actual = {line for line in lines if line.startswith(family + "_total{")}
+            samples = set()
+            for (agent, model, kind), n in expected.items():
+                suffix = f',type="{kind}"' if kind else ""
+                samples.add(f'{family}_total{{agent="{agent}",model="{model}"{suffix}}} {n}')
+            return actual == samples
 
         def labels(item):
-            return tuple(item[k] for k in ("agent", "model", "type"))
+            return item["agent"], item["model"], item.get("type")
 
         def stored():
             result = json.loads(read(backend + "/api/v1/query?" + urllib.parse.urlencode(
@@ -253,25 +268,36 @@ service:
             batch = json.loads(lines[-1])
             return {labels({a["key"]: a["value"]["stringValue"] for a in p["attributes"]}):
                     int(p["asInt"]) for r in batch["resourceMetrics"] for s in r["scopeMetrics"]
-                    for m in s["metrics"] if m["name"] == "ai_tokens"
+                    for m in s["metrics"] if m["name"] == family
                     for p in m["sum"]["dataPoints"]} == expected
 
         for name, fn in [("raw", raw), ("Prometheus", stored), ("Grafana", panel),
                          ("HTTP", lambda: collector("http")), ("gRPC", lambda: collector("grpc"))]:
-            wait(fn, name)
-            print(name, "matched", round(time.monotonic() - start_time, 2), "s", flush=True)
+            wait(fn, family + " at " + name)
+            print(family, name, "matched", round(time.monotonic() - start_time, 2), "s", flush=True)
 
-    keys = [("claude", "demo", "output"), ("codex", "gpt-5", "output"),
-            ("codex", "gpt-5", "reasoning"), ("agy", "unknown", "output_inclusive")]
+    keys = [("claude", "demo", "input"), ("claude", "demo", "cache_read"),
+            ("claude", "demo", "cache_write"), ("claude", "demo", "output"),
+            ("codex", "gpt-5", "input"), ("codex", "gpt-5", "cache_read"),
+            ("codex", "gpt-5", "output"), ("codex", "gpt-5", "reasoning"),
+            ("agy", "unknown", "output_inclusive")]
+    codex_key = ("codex", "gpt-5", None)
     start_time = time.monotonic()
-    check(dict(zip(keys, [0, 1, 0, 0], strict=True)))
+    check(1, "ai_tokens", dict(zip(keys, [0, 0, 0, 0, 0, 0, 1, 0, 0], strict=True)))
+    check(6, "ai_reported_tokens", {codex_key: 1})
+    check(7, "ai_unclassified_tokens", {codex_key: 0})
     start_time = time.monotonic()
     append(fixture(1, 201))
     append(fixture(1, 201))
+    with sources[1].open("a") as out:
+        for _ in range(2):
+            print(json.dumps(codex(total_tokens=1738)), file=out)
     if args.native:
-        native(200)
-    check(dict(zip(keys, [80, 81, 0, 31], strict=True)))
-    print("Verified deltas 80, 80, 0, 31", ui + "/d/agent-live", flush=True)
+        native(True)
+    check(1, "ai_tokens", dict(zip(keys, [400, 600, 25, 80, 400, 600, 51, 30, 31], strict=True)))
+    check(6, "ai_reported_tokens", {codex_key: 1118})
+    check(7, "ai_unclassified_tokens", {codex_key: 37})
+    print("Verified Claude +1105, Codex +1117 (37 unclassified), agy +31", ui + "/d/agent-live", flush=True)
     if args.hold:
         input("Press Enter to stop the temporary stack. ")
 

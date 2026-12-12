@@ -13,6 +13,7 @@ axum = { version = "0.8", default-features = false, features = ["tokio", "http1"
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"
+httpdate = "1"
 opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["metrics"] }
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["metrics", "gen-tonic"] }

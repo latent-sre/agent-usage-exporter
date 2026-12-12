@@ -174,23 +174,77 @@ impl MetricsService for Grpc {
         Ok(Response::new(Ack::default()))
     }
 }
-async fn tokens(rx: &mut mpsc::Receiver<Batch>, expected: &[(&str, &str, &str, i64)]) {
-    timeout(Duration::from_secs(6),async{
- while let Some(batch)=rx.recv().await{
- assert!(!batch.encode_to_vec().windows(7).any(|s|s==b"PRIVATE"));
- let Some(metric)=batch.resource_metrics.iter().flat_map(|r|&r.scope_metrics).flat_map(|s|&s.metrics).find(|m|m.name=="ai_tokens")else{continue};
- let Some(Data::Sum(sum))=&metric.data else{panic!()};
- assert_eq!(metric.unit,"{token}");
- assert!(sum.is_monotonic);
- assert_eq!(sum.aggregation_temporality(),AggregationTemporality::Cumulative);
- if sum.data_points.len()!=expected.len(){continue}
- if expected.iter().all(|&(agent,model,kind,n)|sum.data_points.iter().any(|point|{
- point.start_time_unix_nano>0 && point.time_unix_nano>=point.start_time_unix_nano && point.value==Some(Value::AsInt(n)) && point.attributes.len()==3 &&
- [("agent",agent),("model",model),("type",kind)].iter().all(|&(k,v)|point.attributes.iter().any(|attr|attr.key==k && matches!(attr.value.as_ref().and_then(|v|v.value.as_ref()),Some(StringValue(s)) if s==v)))
- })){return}
- }
- panic!("closed")
- }).await.expect("expected OTLP points");
+// A missing type belongs to a separate two-label family. Require an exact
+// snapshot across families so an extra inclusive or stale series fails too.
+type Sample<'a> = (&'a str, &'a str, &'a str, &'a str, i64);
+async fn tokens(rx: &mut mpsc::Receiver<Batch>, expected: &[Sample<'_>]) {
+    timeout(Duration::from_secs(6), async {
+        while let Some(batch) = rx.recv().await {
+            assert!(!batch.encode_to_vec().windows(7).any(|s| s == b"PRIVATE"));
+            let mut actual = Vec::new();
+            for metric in batch
+                .resource_metrics
+                .iter()
+                .flat_map(|r| &r.scope_metrics)
+                .flat_map(|s| &s.metrics)
+                .filter(|m| {
+                    matches!(
+                        m.name.as_str(),
+                        "ai_tokens" | "ai_reported_tokens" | "ai_unclassified_tokens"
+                    )
+                })
+            {
+                let Some(Data::Sum(sum)) = &metric.data else {
+                    panic!()
+                };
+                assert_eq!(metric.unit, "{token}");
+                assert!(sum.is_monotonic);
+                assert_eq!(
+                    sum.aggregation_temporality(),
+                    AggregationTemporality::Cumulative
+                );
+                for p in &sum.data_points {
+                    assert!(
+                        p.start_time_unix_nano > 0 && p.time_unix_nano >= p.start_time_unix_nano
+                    );
+                    let Some(Value::AsInt(n)) = p.value else {
+                        panic!()
+                    };
+                    let attr = |key| {
+                        let kv = p.attributes.iter().find(|kv| kv.key == key).unwrap();
+                        let Some(StringValue(v)) = kv.value.as_ref().and_then(|v| v.value.as_ref())
+                        else {
+                            panic!()
+                        };
+                        v.as_str()
+                    };
+                    let kind = if metric.name == "ai_tokens" {
+                        assert_eq!(p.attributes.len(), 3);
+                        attr("type")
+                    } else {
+                        assert_eq!(p.attributes.len(), 2);
+                        ""
+                    };
+                    actual.push((metric.name.as_str(), attr("agent"), attr("model"), kind, n));
+                }
+            }
+            if actual.len() == expected.len()
+                && expected.iter().all(|sample| actual.contains(sample))
+            {
+                return;
+            }
+        }
+        panic!("closed")
+    })
+    .await
+    .expect("expected OTLP points");
+}
+
+fn snapshot(counts: serde_json::Value) -> String {
+    let row = serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{
+        "total_token_usage":counts, "last_token_usage":{"output_tokens":999}
+    }}});
+    format!("{row}\n")
 }
 fn codex(n: u64, reason: u64) -> String {
     format!(
@@ -243,7 +297,7 @@ async fn three_agents_over_both_protocols() {
             r#"{"type":"session_meta","payload":{"id":"PRIVATE"}}
 {"type":"turn_context","payload":{"model":"gpt-5"}}
 "#,
-            codex(120, 10)
+            snapshot(serde_json::json!({"input_tokens":500,"cached_input_tokens":100,"output_tokens":120,"reasoning_output_tokens":10,"total_tokens":620}))
         ),
     )
     .unwrap();
@@ -276,41 +330,54 @@ async fn three_agents_over_both_protocols() {
         ])
         .await;
     for rx in [&mut hr, &mut gr] {
-        tokens(rx, &[("claude", "demo", "output", 0)]).await;
+        tokens(rx, &[("ai_tokens", "claude", "demo", "output", 0)]).await;
     }
-    append(&c, &row("live", 80));
-    append(
-        &x,
-        &format!(
-            "{}{}{}{}",
-            codex(200, 40),
-            codex(200, 40),
-            codex(120, 10),
-            codex(200, 40)
-        ),
+    let claude = row("live",80).replace(r#""output_tokens":80"#, r#""input_tokens":400,"cache_read_input_tokens":600,"cache_creation_input_tokens":25,"cache_creation":{"ephemeral_5m_input_tokens":25},"output_tokens":80"#);
+    append(&c, &claude.repeat(2));
+    // +1000 input (including +600 cached), +80 output (including +30
+    // reasoning). Then +37 with no classification. Replay both snapshots.
+    let detail = snapshot(
+        serde_json::json!({"input_tokens":1500,"cached_input_tokens":700,"output_tokens":200,"reasoning_output_tokens":40,"total_tokens":1700}),
     );
+    let total_only = snapshot(serde_json::json!({"total_tokens":1737}));
+    append(&x, &format!("{detail}{detail}{total_only}{total_only}"));
     let step = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":100,"cache_read_tokens":400,"output_tokens":31}
 "#;
     append(&a, &step.repeat(2));
     let expected = [
-        ("claude", "demo", "output", 80),
-        ("codex", "gpt-5", "output", 50),
-        ("codex", "gpt-5", "reasoning", 30),
-        ("agy", "unknown", "output_inclusive", 31),
+        ("ai_tokens", "claude", "demo", "output", 80),
+        ("ai_tokens", "claude", "demo", "input", 400),
+        ("ai_tokens", "claude", "demo", "cache_read", 600),
+        ("ai_tokens", "claude", "demo", "cache_write", 25),
+        ("ai_tokens", "codex", "gpt-5", "input", 400),
+        ("ai_tokens", "codex", "gpt-5", "cache_read", 600),
+        ("ai_tokens", "codex", "gpt-5", "output", 50),
+        ("ai_tokens", "codex", "gpt-5", "reasoning", 30),
+        ("ai_tokens", "agy", "unknown", "output_inclusive", 31),
+        ("ai_reported_tokens", "codex", "gpt-5", "", 1117),
+        ("ai_unclassified_tokens", "codex", "gpt-5", "", 37),
     ];
     let body = server
         .expect(&[
             EIGHTY,
+            r#"ai_tokens_total{agent="claude",model="demo",type="input"} 400"#,
+            r#"ai_tokens_total{agent="claude",model="demo",type="cache_read"} 600"#,
+            r#"ai_tokens_total{agent="claude",model="demo",type="cache_write"} 25"#,
             r#"ai_tokens_total{agent="agy",model="unknown",type="output_inclusive"} 31"#,
+            r#"ai_tokens_total{agent="codex",model="gpt-5",type="input"} 400"#,
+            r#"ai_tokens_total{agent="codex",model="gpt-5",type="cache_read"} 600"#,
             r#"ai_tokens_total{agent="codex",model="gpt-5",type="output"} 50"#,
             r#"ai_tokens_total{agent="codex",model="gpt-5",type="reasoning"} 30"#,
+            r#"ai_reported_tokens_total{agent="codex",model="gpt-5"} 1117"#,
+            r#"ai_unclassified_tokens_total{agent="codex",model="gpt-5"} 37"#,
+            r#"ai_collector_unclassified_records_total{agent="codex"} 1"#,
         ])
         .await;
     assert_eq!(
         body.lines()
             .filter(|s| s.starts_with("ai_tokens_total{"))
             .count(),
-        4
+        9
     );
     for rx in [&mut hr, &mut gr] {
         tokens(rx, &expected).await
@@ -324,7 +391,7 @@ async fn three_agents_over_both_protocols() {
     http_task.abort();
     append(&c, &row("another", 80));
     let mut next = expected;
-    next[0].3 = 160;
+    next[0].4 = 160;
     tokens(&mut gr, &next).await;
     server
         .expect(&[r#"ai_exporter_export_errors_total{destination="http",reason="transport"} >0"#])
@@ -624,6 +691,29 @@ async fn native_writer_authenticated_replay_and_overlap() {
         .await;
     assert!(send(delta(2, 3)).await.partial_success.is_none());
     assert!(send(delta(2, 3)).await.partial_success.is_none());
+    for (kind, n) in [("input", 400), ("cacheRead", 600), ("cacheCreation", 25)] {
+        let mut batch = native(start, start + 1, n, AggregationTemporality::Delta);
+        let Some(Data::Sum(sum)) = &mut batch.resource_metrics[0].scope_metrics[0].metrics[0].data
+        else {
+            panic!()
+        };
+        let attr = sum.data_points[0]
+            .attributes
+            .iter_mut()
+            .find(|a| a.key == "type")
+            .unwrap();
+        attr.value.as_mut().unwrap().value = Some(StringValue(kind.into()));
+        for _ in 0..2 {
+            assert!(send(batch.clone()).await.partial_success.is_none());
+        }
+    }
+    server
+        .expect(&[
+            r#"ai_tokens_total{agent="claude",model="demo",type="input"} 400"#,
+            r#"ai_tokens_total{agent="claude",model="demo",type="cache_read"} 600"#,
+            r#"ai_tokens_total{agent="claude",model="demo",type="cache_write"} 25"#,
+        ])
+        .await;
     let mut echo = delta(3, 4);
     echo.resource_metrics[0].scope_metrics[0].metrics[0].name = "ai_tokens".into();
     assert!(send(echo).await.partial_success.is_some());
@@ -718,4 +808,190 @@ async fn rejected_checkpoint_rolls_back_identity_and_live_credit() {
             r#"ai_collector_duplicates_suppressed_total{agent="claude"} 0"#,
         ])
         .await;
+}
+
+#[tokio::test]
+async fn codex_total_only_gap_survives_restart_and_regression() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    let args = ["--codex", "session"];
+    let up = r#"ai_collector_up{agent="codex"} 1"#;
+    let counts = |input, output, total| {
+        snapshot(
+            serde_json::json!({"input_tokens":input,"output_tokens":output,"total_tokens":total}),
+        )
+    };
+    fs::write(
+        &path,
+        format!(
+            "{}{}",
+            r#"{"type":"session_meta","payload":{"id":"gap"}}
+"#,
+            counts(1000, 80, 1080)
+        ),
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &args);
+    server.expect(&[up]).await;
+    let gap = snapshot(serde_json::json!({"total_tokens":1117}));
+    append(&path, &gap);
+    let body = server
+        .expect(&[r#"ai_unclassified_tokens_total{agent="codex",model="unknown"} 37"#])
+        .await;
+    assert!(!body.contains("ai_tokens_total{"));
+    drop(server);
+    let server = Server::start(dir.path(), &args);
+    server.expect(&[up]).await;
+    // A total-only gap must not let an older output value become the new baseline.
+    append(&path, &counts(1100, 20, 1120));
+    append(&path, &counts(1050, 100, 1150));
+    let body = server
+        .expect(&[
+            r#"ai_collector_accounting_discrepancies_total{agent="codex"} 1"#,
+            r#"ai_reported_tokens_total{agent="codex",model="unknown"} 33"#,
+            r#"ai_unclassified_tokens_total{agent="codex",model="unknown"} 33"#,
+        ])
+        .await;
+    assert!(!body.contains("ai_tokens_total{"));
+    // Input-only activity is valid even though output is unchanged.
+    append(&path, &counts(1150, 100, 1250));
+    let body = server
+        .expect(&[
+            r#"ai_tokens_total{agent="codex",model="unknown",type="input_inclusive"} 100"#,
+            r#"ai_tokens_total{agent="codex",model="unknown",type="output_inclusive"} 0"#,
+            r#"ai_reported_tokens_total{agent="codex",model="unknown"} 133"#,
+            r#"ai_unclassified_tokens_total{agent="codex",model="unknown"} 33"#,
+        ])
+        .await;
+    assert!(!body.contains("type=\"cache_read\""));
+}
+
+#[tokio::test]
+async fn codex_rejects_impossible_deltas_and_preserves_zero() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    let counts = |input, cached, total| {
+        snapshot(
+            serde_json::json!({"input_tokens":input,"cached_input_tokens":cached,"output_tokens":80,"total_tokens":total}),
+        )
+    };
+    fs::write(
+        &path,
+        format!(
+            "{}{}",
+            r#"{"type":"session_meta","payload":{"id":"conflict"}}
+"#,
+            counts(100, 0, 200)
+        ),
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &["--codex", "session"]);
+    server
+        .expect(&[r#"ai_collector_up{agent="codex"} 1"#])
+        .await;
+    // Both snapshots look plausible in isolation. The first has 15 cached in
+    // 10 new inputs. The second has 20 new inputs in just 10 reported tokens.
+    append(&path, &counts(110, 15, 210));
+    append(&path, &counts(120, 0, 210));
+    append(&path, &counts(130, 0, 235));
+    server
+        .expect(&[
+            r#"ai_collector_accounting_discrepancies_total{agent="codex"} 2"#,
+            r#"ai_tokens_total{agent="codex",model="unknown",type="input"} 30"#,
+            r#"ai_tokens_total{agent="codex",model="unknown",type="cache_read"} 0"#,
+            r#"ai_reported_tokens_total{agent="codex",model="unknown"} 35"#,
+            r#"ai_unclassified_tokens_total{agent="codex",model="unknown"} 5"#,
+        ])
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_destination_retries_identical_snapshot_and_bounds_queue() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let (tx, mut rx) = mpsc::channel(64);
+    let count = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/v1/metrics",
+        post(move |body: Bytes| async move {
+            let attempt = count.fetch_add(1, Ordering::SeqCst);
+            tx.send((Instant::now(), body)).await.unwrap();
+            if attempt == 0 {
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    [("retry-after", "1")],
+                    vec![],
+                )
+            } else if attempt == 2 {
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    [("content-type", "application/x-protobuf")],
+                    vec![],
+                )
+            } else {
+                (
+                    axum::http::StatusCode::OK,
+                    [("content-type", "application/x-protobuf")],
+                    Ack::default().encode_to_vec(),
+                )
+            }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("source");
+    fs::write(&path, row("old", 10)).unwrap();
+    let server = Server::start(
+        dir.path(),
+        &[
+            "--claude",
+            "source",
+            "--otlp-http",
+            &port,
+            "--export-ms",
+            "100",
+            "--queue-points",
+            "64",
+        ],
+    );
+    let (started, first) = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    append(&path, &row("live", 80));
+    server
+        .expect(&[
+            EIGHTY,
+            r#"ai_exporter_queue_capacity{destination="http"} 64"#,
+            r#"ai_exporter_queue_size{destination="http"} >0"#,
+            r#"ai_exporter_metrics_dropped_total{destination="http",reason="queue_full"} >0"#,
+        ])
+        .await;
+    let (retried, second) = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(retried.duration_since(started) >= Duration::from_millis(950));
+    assert_eq!(
+        Batch::decode(first).unwrap(),
+        Batch::decode(second).unwrap()
+    );
+    // An invalid request is terminal. The following queued snapshot is different.
+    let (_, third) = rx.recv().await.unwrap();
+    let (_, fourth) = rx.recv().await.unwrap();
+    assert_ne!(third, fourth);
+    server
+        .expect(&[
+            EIGHTY,
+            r#"ai_exporter_export_retries_total{destination="http"} 1"#,
+            r#"ai_exporter_metrics_dropped_total{destination="http",reason="rejected"} >0"#,
+            r#"ai_exporter_metrics_sent_total{destination="http"} >0"#,
+            r#"ai_exporter_last_success_timestamp_seconds{destination="http"} >0"#,
+        ])
+        .await;
+    task.abort();
 }
