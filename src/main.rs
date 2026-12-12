@@ -187,6 +187,12 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     let sdk = builder.build();
     let metrics = Arc::new(Metrics::new(&sdk.meter("agent-usage-exporter")));
     let _ = observer.set(Arc::downgrade(&metrics));
+    if args.otlp_http.is_some() {
+        metrics.enable_destination("http")
+    }
+    if args.otlp_grpc.is_some() {
+        metrics.enable_destination("grpc")
+    }
     for source in &sources {
         metrics.scan(source.agent(), 0, 0, 0, 0, 0)
     }

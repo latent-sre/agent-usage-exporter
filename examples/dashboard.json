@@ -1,0 +1,49 @@
+{
+  "uid": "agent-live",
+  "title": "Agent usage · live collection",
+  "schemaVersion": 41,
+  "refresh": "5s",
+  "time": {"from": "now-5m", "to": "now"},
+  "panels": [
+    {
+      "id": 1, "type": "stat", "title": "Live tokens since exporter start",
+      "description": "Counters reset on restart. Inclusive output may contain reasoning. Missing observations stay absent.",
+      "gridPos": {"x": 0, "y": 0, "w": 16, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_tokens_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{model}} · {{type}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name", "colorMode": "value"},
+      "fieldConfig": {"defaults": {"color": {"mode": "fixed", "fixedColor": "light-blue"}, "decimals": 0}}
+    },
+    {
+      "id": 2, "type": "stat", "title": "Reader health",
+      "gridPos": {"x": 16, "y": 0, "w": 8, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_collector_up", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"mappings": [{"type": "value", "options": {"0": {"text": "Check source", "color": "red"}, "1": {"text": "Up", "color": "green"}}}]}}
+    },
+    {
+      "id": 3, "type": "timeseries", "title": "Output tokens per minute · five-minute average",
+      "description": "Estimated from scrape samples. Includes reasoning once when reported, including within inclusive output.",
+      "gridPos": {"x": 0, "y": 6, "w": 16, "h": 9},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "sum by (agent, model) (rate(ai_tokens_total{type=~\"output|output_inclusive|reasoning\"}[5m])) * 60", "legendFormat": "{{agent}} · {{model}}"}],
+      "fieldConfig": {"defaults": {"min": 0, "custom": {"fillOpacity": 12, "lineWidth": 2}}}
+    },
+    {
+      "id": 4, "type": "stat", "title": "Time since successful scan",
+      "gridPos": {"x": 16, "y": 6, "w": 8, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "time() - ai_collector_last_success_timestamp_seconds", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "s", "decimals": 0}}
+    },
+    {
+      "id": 5, "type": "stat", "title": "Failed or partially rejected pushes",
+      "gridPos": {"x": 16, "y": 11, "w": 8, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "sum by (destination) (ai_exporter_export_errors_total)", "instant": true, "range": false, "legendFormat": "{{destination}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"}
+    }
+  ]
+}

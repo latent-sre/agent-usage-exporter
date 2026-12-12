@@ -4,7 +4,7 @@
 
 ## First export walkthrough
 
-**Planned acceptance test.** Run locally with isolated test destinations. The first implementation should emit one series, `ai_tokens_total{agent="claude",model="demo",type="output"}`, with a bounded agent and model value. Make it easy to distinguish no activity from a failed source. A successful scrape alone cannot establish that the CLI is being read.
+**Acceptance test.** The [disposable example](../examples/README.md) exercises the synthetic file path. See [tested progress](roadmap.md) for remaining gates. Run locally with isolated test destinations. The first implementation should emit one series, `ai_tokens_total{agent="claude",model="demo",type="output"}`, with a bounded agent and model value. Make it easy to distinguish no activity from a failed source. A successful scrape alone cannot establish that the CLI is being read.
 
 1. **Baseline.** Begin with a synthetic file containing old usage. Start the exporter with that file as its only input. Confirm a successful collection and zero live credit for existing records. If the series appears only after its first event, append a separate warm-up event. Capture the baseline scrape before measuring the next change.
 2. **Append.** Write half of a new record, then finish it with 80 output tokens. Expect no change until complete, then a delta of 80. Repeat the same identifiable request, rotate the file and restart the process. Expect no additional credit. A fresh request with the same token count must still add 80.

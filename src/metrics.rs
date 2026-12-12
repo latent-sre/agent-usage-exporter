@@ -97,6 +97,16 @@ impl Metrics {
             add("reasoning", n)
         }
     }
+    pub fn enable_destination(&self, name: &'static str) {
+        let dest = KeyValue::new("destination", name);
+        self.sent.add(0, std::slice::from_ref(&dest));
+        for reason in ["transport", "partial"] {
+            self.errors
+                .add(0, &[dest.clone(), KeyValue::new("reason", reason)]);
+        }
+        self.dropped
+            .add(0, &[dest, KeyValue::new("reason", "rejected")]);
+    }
     pub fn delivery(&self, name: &'static str, result: Option<(u64, u64)>) {
         let dest = KeyValue::new("destination", name);
         let Some((sent, rejected)) = result else {
