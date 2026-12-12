@@ -1,5 +1,6 @@
 """Disposable loopback test. Requires the release binary and four local tools."""
 import argparse
+import datetime
 import json
 import os
 import secrets
@@ -52,7 +53,7 @@ def ports(count):
 
 
 def run(work, processes, args):
-    scrape, prom, graf, alloy, http, grpc, ingest, rh, rg = ports(9)
+    scrape, prom, graf, alloy, http, grpc, ingest, rh, rg, relay_h, relay_g = ports(11)
     backend = f"http://{LOCAL}:{prom}"
     ui = f"http://{LOCAL}:{graf}"
     metrics = f"http://{LOCAL}:{scrape}/metrics"
@@ -134,7 +135,30 @@ service:
       receivers: [otlp/grpc]
       exporters: [file/grpc]
 """)
+    alloy_env = {}
     receiver = ""
+    if args.alloy:
+        with (work / "config.alloy").open("a") as out:
+            out.write(f"""
+otelcol.receiver.otlp "out_http" {{
+  http {{ endpoint = "{LOCAL}:{relay_h}" }}
+  output {{ metrics = [otelcol.exporter.otlphttp.to_http.input] }}
+}}
+otelcol.receiver.otlp "out_grpc" {{
+  grpc {{ endpoint = "{LOCAL}:{relay_g}" }}
+  output {{ metrics = [otelcol.exporter.otlp.to_grpc.input] }}
+}}
+otelcol.exporter.otlphttp "to_http" {{
+  client {{ endpoint = "http://{LOCAL}:{http}" }}
+}}
+otelcol.exporter.otlp "to_grpc" {{
+  client {{
+    endpoint = "{LOCAL}:{grpc}"
+    tls {{ insecure = true }}
+  }}
+}}
+""")
+        http, grpc = relay_h, relay_g
     if args.native:
         # Feed the same intervals down both transports to test replay suppression.
         token = secrets.token_hex(32)
@@ -169,7 +193,32 @@ service:
       receivers: [otlp]
       exporters: [otlp_http, otlp_grpc]
 """)
-        start("sender.log", "otelcol", "--config=sender.yml", DEMO_TOKEN=token)
+        if args.alloy:
+            alloy_env["DEMO_TOKEN"] = token
+            with (work / "config.alloy").open("a") as out:
+                out.write(f"""
+otelcol.receiver.otlp "native" {{
+  http {{ endpoint = "{LOCAL}:{ingest}" }}
+  output {{ metrics = [otelcol.exporter.otlphttp.input_http.input, otelcol.exporter.otlp.input_grpc.input] }}
+}}
+otelcol.exporter.otlphttp "input_http" {{
+  client {{
+    endpoint = "http://{LOCAL}:{rh}"
+    compression = "none"
+    headers = {{"Authorization" = "Bearer " + sys.env("DEMO_TOKEN")}}
+  }}
+}}
+otelcol.exporter.otlp "input_grpc" {{
+  client {{
+    endpoint = "{LOCAL}:{rg}"
+    compression = "none"
+    headers = {{"Authorization" = "Bearer " + sys.env("DEMO_TOKEN")}}
+    tls {{ insecure = true }}
+  }}
+}}
+""")
+        else:
+            start("sender.log", "otelcol", "--config=sender.yml", DEMO_TOKEN=token)
 
     def native(live):
         points = []
@@ -191,7 +240,7 @@ service:
           f"--web.listen-address={LOCAL}:{prom}", "--web.enable-remote-write-receiver")
     start("collector.log", "otelcol", "--config=collector.yml")
     start("alloy.log", "alloy", "run", "--disable-reporting",
-          f"--server.http.listen-addr={LOCAL}:{alloy}", "config.alloy")
+          f"--server.http.listen-addr={LOCAL}:{alloy}", "config.alloy", **alloy_env)
     start("grafana.log", "grafana", "server", "--homepath", str(args.grafana_home.resolve()),
           GF_SERVER_HTTP_ADDR=LOCAL, GF_SERVER_HTTP_PORT=str(graf),
           GF_PATHS_DATA=str(work / "data-gf"), GF_PATHS_LOGS=str(work / "logs"),
@@ -223,13 +272,13 @@ service:
                  output_tokens=31),
         ]
 
-    sources[1].write_text('{"type":"session_meta","payload":{"id":"demo"}}\n'
-                          '{"type":"turn_context","payload":{"model":"gpt-5"}}\n')
     append(fixture(0, 120))
+    sources[1].write_text("")
     config = work / "exporter.toml"
     config.touch(mode=0o600)
     config.write_text(f"""version = 1
 state_dir = "state"
+codex_quota = true
 port = {scrape}
 scrape_token_file = "scrape-token"
 otlp_http = {http}
@@ -249,31 +298,37 @@ conversation = "demo"
     origin = time.time_ns()
     if args.native:
         native(False)
+    with sources[1].open("a") as out:
+        print(json.dumps(dict(type="session_meta", payload=dict(id="demo", cli_version="0.177.3"))), file=out)
+        print(json.dumps(dict(type="turn_context", payload=dict(model="gpt-5"))), file=out)
+        print(json.dumps(fixture(0, 120)[1]), file=out)
     # Warm up a previously absent Codex series, then measure the next 80.
     append(fixture(0, 121))
     dashboard = wait(lambda: json.loads(read(ui + "/api/dashboards/uid/agent-live"))["dashboard"],
                      "provisioned dashboard")
     queries = {p["id"]: p["targets"][0]["expr"] for p in dashboard["panels"]}
 
-    def check(panel_id, family, expected):
+    def check(panel_id, family, expected, dimensions=("agent", "model", "type"), gauge=False):
         query = queries[panel_id]
+        prom_name = family if gauge else family + "_total"
 
         def raw():
             lines = read(metrics, token=scrape_token).splitlines()
-            actual = {line for line in lines if line.startswith(family + "_total{")}
+            actual = {line for line in lines if line.startswith(prom_name + "{")}
             samples = set()
-            for (agent, model, kind), n in expected.items():
-                suffix = f',type="{kind}"' if kind else ""
-                samples.add(f'{family}_total{{agent="{agent}",model="{model}"{suffix}}} {n}')
+            for key, n in expected.items():
+                tags = ",".join(f'{k}="{v}"' for k, v in zip(dimensions, key, strict=True)
+                                if v is not None)
+                samples.add(f"{prom_name}{{{tags}}} {n}")
             return actual == samples
 
         def labels(item):
-            return item["agent"], item["model"], item.get("type")
+            return tuple(item.get(k) for k in dimensions)
 
         def stored():
             result = json.loads(read(backend + "/api/v1/query?" + urllib.parse.urlencode(
                 {"query": query})))["data"]["result"]
-            return {labels(r["metric"]): int(r["value"][1]) for r in result} == expected
+            return {labels(r["metric"]): float(r["value"][1]) for r in result} == expected
 
         def panel():
             response = read(ui + "/api/ds/query", dict(
@@ -288,9 +343,10 @@ conversation = "demo"
             lines = (work / (transport + ".jsonl")).read_text().splitlines()
             batch = json.loads(lines[-1])
             return {labels({a["key"]: a["value"]["stringValue"] for a in p["attributes"]}):
-                    int(p["asInt"]) for r in batch["resourceMetrics"] for s in r["scopeMetrics"]
+                    float(p.get("asInt", p.get("asDouble", 0)))
+                    for r in batch["resourceMetrics"] for s in r["scopeMetrics"]
                     for m in s["metrics"] if m["name"] == family
-                    for p in m["sum"]["dataPoints"]} == expected
+                    for p in m["gauge" if gauge else "sum"]["dataPoints"]} == expected
 
         for name, fn in [("raw", raw), ("Prometheus", stored), ("Grafana", panel),
                          ("HTTP", lambda: collector("http")), ("gRPC", lambda: collector("grpc"))]:
@@ -310,14 +366,27 @@ conversation = "demo"
     start_time = time.monotonic()
     append(fixture(1, 201))
     append(fixture(1, 201))
+    reset = int(time.time()) + 3600
+    quota = dict(type="event_msg", timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                 payload=dict(type="token_count", rate_limits=dict(
+                     limit_id="codex", primary=dict(used_percent=65, window_minutes=10080, resets_at=reset),
+                     secondary=dict(used_percent=25, window_minutes=300, resets_at=reset))))
     with sources[1].open("a") as out:
         for _ in range(2):
             print(json.dumps(codex(total_tokens=1738)), file=out)
+            print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete", turn_id="demo"))), file=out)
+            print(json.dumps(quota), file=out)
     if args.native:
         native(True)
     check(1, "ai_tokens", dict(zip(keys, [400, 600, 25, 80, 400, 600, 51, 30, 31], strict=True)))
     check(6, "ai_reported_tokens", {codex_key: 1118})
     check(7, "ai_unclassified_tokens", {codex_key: 37})
+    check(8, "ai_quota_remaining_ratio", {
+        ("codex", "primary", "local", "weekly"): 0.35,
+        ("codex", "secondary", "local", "five_hour"): 0.75,
+    }, ("agent", "bucket", "scope", "window"), gauge=True)
+    check(9, "ai_sessions_started", {("codex",): 1}, ("agent",))
+    check(10, "ai_turns", {("codex",): 1}, ("agent",))
     print("Verified Claude +1105, Codex +1117 (37 unclassified), agy +31", ui + "/d/agent-live", flush=True)
     if args.hold:
         input("Press Enter to stop the temporary stack. ")
@@ -327,6 +396,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, default=HERE.parent / "target/release/ai-exporter")
     parser.add_argument("--grafana-home", type=Path, required=True)
+    parser.add_argument("--alloy", action="store_true")
     parser.add_argument("--native", action="store_true")
     parser.add_argument("--hold", action="store_true")
     args = parser.parse_args()

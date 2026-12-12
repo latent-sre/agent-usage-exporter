@@ -1,13 +1,29 @@
 use crate::{
     now,
     provider::{Agent, Model, Usage},
+    quota::Quota,
 };
 use opentelemetry::{
     KeyValue,
     metrics::{Counter, Gauge, Meter},
 };
 
+pub enum Activity {
+    Session,
+    Turn,
+}
+
 pub struct Metrics {
+    pub quota: Option<Quota>,
+    enabled: Gauge<u64>,
+    capability: Gauge<u64>,
+    feature_up: Gauge<u64>,
+    tracked: Gauge<u64>,
+    discovered: Gauge<u64>,
+    sessions: Counter<u64>,
+    turns: Counter<u64>,
+    agent_build: Gauge<u64>,
+    versions: std::sync::Mutex<Vec<String>>,
     tokens: Counter<u64>,
     reported: Counter<u64>,
     unclassified: Counter<u64>,
@@ -29,10 +45,23 @@ pub struct Metrics {
     capacity: Gauge<u64>,
 }
 impl Metrics {
-    pub fn new(m: &Meter) -> Self {
+    pub fn new(m: &Meter, quota_ttl: Option<u64>) -> Self {
         let counter = |name, unit| m.u64_counter(name).with_unit(unit).build();
         let gauge = |name, unit| m.u64_gauge(name).with_unit(unit).build();
+        gauge("ai_exporter_start_time_seconds", "s").record(now(), &[]);
+        gauge("ai_exporter_build_info", "1")
+            .record(1, &[KeyValue::new("version", env!("CARGO_PKG_VERSION"))]);
         Self {
+            quota: quota_ttl.map(|ttl| Quota::register(m, ttl)),
+            enabled: gauge("ai_collector_feature_enabled", "1"),
+            capability: gauge("ai_collector_capability", "1"),
+            feature_up: gauge("ai_collector_feature_up", "1"),
+            tracked: gauge("ai_collector_files_tracked", "{file}"),
+            discovered: gauge("ai_collector_files_discovered", "{file}"),
+            sessions: counter("ai_sessions_started", "{session}"),
+            turns: counter("ai_turns", "{turn}"),
+            agent_build: gauge("ai_agent_build_info", "1"),
+            versions: std::sync::Mutex::default(),
             tokens: counter("ai_tokens", "{token}"),
             reported: counter("ai_reported_tokens", "{token}"),
             unclassified: counter("ai_unclassified_tokens", "{token}"),
@@ -54,8 +83,89 @@ impl Metrics {
             delivered: gauge("ai_exporter_last_success_timestamp_seconds", "s"),
         }
     }
-    pub fn health(&self, agent: Agent, up: bool) {
+    pub fn enable_source(&self, agent: Agent, native: bool) {
         let labels = [KeyValue::new("agent", agent.name())];
+        let enabled = |feature: &'static str, on| {
+            self.enabled.record(
+                u64::from(on),
+                &[labels[0].clone(), KeyValue::new("feature", feature)],
+            )
+        };
+        enabled("tokens", true);
+        enabled("quota", agent == Agent::Codex && self.quota.is_some());
+        enabled("sessions", agent == Agent::Codex);
+        enabled("turns", agent == Agent::Codex);
+        enabled("native_otlp", native && agent == Agent::Claude);
+        if agent == Agent::Codex {
+            self.sessions.add(0, &labels);
+            self.turns.add(0, &labels);
+        }
+    }
+    pub fn feature(&self, agent: Agent, name: &'static str, up: bool) {
+        self.feature_up.record(
+            u64::from(up),
+            &[
+                KeyValue::new("agent", agent.name()),
+                KeyValue::new("feature", name),
+            ],
+        );
+    }
+    pub fn supported(&self, agent: Agent, name: &'static str) {
+        self.capability.record(
+            1,
+            &[
+                KeyValue::new("agent", agent.name()),
+                KeyValue::new("feature", name),
+            ],
+        );
+    }
+    pub fn activity(&self, agent: Agent, event: Activity) {
+        let labels = [KeyValue::new("agent", agent.name())];
+        let (counter, name) = match event {
+            Activity::Session => (&self.sessions, "sessions"),
+            Activity::Turn => (&self.turns, "turns"),
+        };
+        counter.add(1, &labels);
+        self.supported(agent, name);
+        self.feature(agent, name, true);
+    }
+    pub fn version(&self, agent: Agent, version: &str) {
+        if let Ok(mut seen) = self.versions.lock()
+            && seen.len() < 8
+            && !seen.iter().any(|s| s == version)
+        {
+            seen.push(version.to_owned());
+            self.agent_build.record(
+                1,
+                &[
+                    KeyValue::new("agent", agent.name()),
+                    KeyValue::new("version", version.to_owned()),
+                ],
+            );
+        }
+    }
+    pub fn health(
+        &self,
+        agent: Agent,
+        up: bool,
+        valid: bool,
+        discovered: u64,
+        tracked: u64,
+        native: bool,
+    ) {
+        let labels = [KeyValue::new("agent", agent.name())];
+        self.tracked.record(tracked, &labels);
+        self.discovered.record(discovered, &labels);
+        if !(native && agent == Agent::Claude) {
+            self.feature(agent, "tokens", up && valid)
+        }
+        if !up && agent == Agent::Codex {
+            self.feature(agent, "sessions", false);
+            self.feature(agent, "turns", false);
+            if self.quota.is_some() {
+                self.feature(agent, "quota", false)
+            }
+        }
         self.up.record(up as u64, &labels);
         if up {
             self.success.record(now(), &labels)

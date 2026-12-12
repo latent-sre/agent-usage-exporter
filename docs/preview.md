@@ -37,7 +37,7 @@ Run `ai-exporter serve --help`. The listener is IPv4 loopback only. Use one priv
 | `--port 9108 --poll-ms 1000` | Default scrape port and polling interval. Up to 32 files. No parent traversal or symlinks. A failed check sets the agent down while other files continue. Parse failures and ambiguous identities have separate counters |
 | `--otlp-http 4318`, `--otlp-grpc 4317` | Optional local collectors. Use independent destinations. HTTP uses binary protobuf at /v1/metrics. Default export interval 5000 ms, adjustable with `--export-ms`. See [delivery behavior](#delivery-behavior) for retry and capacity limits |
 
-The [metrics catalog](metrics.md) defines units and labels. The [token coverage table](metrics.md#token-consumption) describes the implemented counters. Reader health, exclusions and push acknowledgments are also available. See [adapter allowlist](../src/provider.rs) for model aliases. Capability, account, quota, version, other token classes and cost coverage remain open.
+The [metrics catalog](metrics.md) defines units and labels. The [token coverage table](metrics.md#token-consumption) describes the implemented counters. Reader health, exclusions and push acknowledgments are also available. See [adapter allowlist](../src/provider.rs) for model aliases. The [activity and quota contract](metrics.md#quotas) describes the additional Codex fields. Automatic account attribution remains open.
 
 ## Private configuration and diagnostics
 
@@ -69,6 +69,12 @@ claude = ["session.jsonl"]
 ```
 
 `doctor` performs a read-only source and state permission check and probes configured loopback destinations over TCP. Only delivery metrics verify a collector acknowledgment. `/healthz` checks HTTP liveness and `/readyz` returns 503 while a selected file is unavailable or behind. Both endpoints omit source details. Set `scrape_token_file` or `--scrape-token-file` for Bearer authentication on `/metrics`. Configure Alloy with a matching `bearer_token_file`. Apply the receiver token file rules below and use separate credentials. The [stack test](../examples/README.md) creates disposable credentials for every run.
+
+## Activity and quota
+
+For a Codex file belonging to one known profile, set `codex_quota = true` or pass `--codex-quota`. This opts into the local account scope. The exporter reads passive snapshots only. Omit the setting when multiple accounts share the file. `quota_ttl` defaults to 300 seconds. Stale observations retain their timestamp and availability flag while their ratio and exhaustion state disappear. No provider commands run.
+
+Use the [activity and capability metrics](metrics.md#agent-activity-versions-and-capabilities) to distinguish observed support from configuration. A malformed quota can fail a quota check while verified token collection continues. A zero activity count with an up reader indicates no recorded starts or completions since baseline. It says nothing about how many agents remain open.
 
 ## Delivery behavior
 

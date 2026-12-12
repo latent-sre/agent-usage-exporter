@@ -1,8 +1,9 @@
 //! Append-only JSONL. Commit the cursor and request identities before publishing.
 use crate::{
     Result,
-    metrics::Metrics,
+    metrics::{Activity, Metrics},
     provider::{Agent, Context, Failure, Key, Record, Usage, key},
+    quota,
     state::State,
 };
 use rustix::fs::{CWD, Mode, OFlags, openat};
@@ -61,6 +62,7 @@ pub struct Source {
     cursor: Cursor,
     baseline: Option<u64>,
     started: i64,
+    token_valid: bool,
     partial: Option<(u64, u64, u64, i64, i64)>,
 }
 #[derive(Default)]
@@ -72,6 +74,11 @@ struct Batch {
     duplicates: u64,
     usage: Vec<(Usage, bool)>,
     new_session: bool,
+    activity: Vec<(Activity, Key, bool)>,
+    version: Option<String>,
+    quotas: Vec<quota::Reading>,
+    quota_invalid: u64,
+    token_seen: bool,
 }
 
 fn guard(file: &mut File, offset: u64, secret: &Key) -> io::Result<Key> {
@@ -121,14 +128,28 @@ impl Source {
             baseline: None,
             started: crate::now() as i64,
             partial: None,
+            token_valid: true,
         })
+    }
+    pub fn valid(&self) -> bool {
+        self.token_valid
+    }
+    pub fn tracked(&self) -> bool {
+        self.cursor.inode != 0
+    }
+    pub fn version(&self) -> Option<&str> {
+        self.cursor
+            .context
+            .version
+            .as_deref()
+            .filter(|s| crate::provider::valid_version(s))
     }
     pub fn agent(&self) -> Agent {
         self.agent
     }
     // A new file generation is a coverage boundary. Never assume a replacement
     // contains only fresh records, even if its length exceeds the previous one.
-    fn read(&mut self, secret: &Key) -> Result<(Cursor, Batch, bool)> {
+    fn read(&mut self, secret: &Key, quota_enabled: bool) -> Result<(Cursor, Batch, bool)> {
         let mut file = open(&self.path)?;
         let m = file.metadata()?;
         let mut c = self.cursor.clone();
@@ -182,9 +203,30 @@ impl Source {
                 batch.huge += 1;
                 continue;
             }
+            let eligible = |time: Option<i64>| {
+                live && time.is_none_or(|t| t >= self.started && t <= crate::now() as i64 + 60)
+            };
+            if quota_enabled && self.agent == Agent::Codex && quota::present(line) {
+                match quota::decode(line) {
+                    Some(readings) => batch.quotas.extend(readings),
+                    None => batch.quota_invalid += 1,
+                }
+            }
             match c.context.parse(self.agent, secret, &self.scope, line) {
                 Ok(Record::Ignore) => {}
-                Ok(Record::SessionStart) => {
+                Ok(Record::Turn { id, time }) => {
+                    batch.activity.push((Activity::Turn, id, eligible(time)))
+                }
+                Ok(Record::Baseline) => batch.token_seen = true,
+                Ok(Record::SessionStart {
+                    time,
+                    start,
+                    version,
+                }) => {
+                    if let Some(id) = start {
+                        batch.activity.push((Activity::Session, id, eligible(time)))
+                    }
+                    batch.version = version;
                     // Resume the session before decoding any running totals.
                     batch.new_session = true;
                     break;
@@ -193,10 +235,9 @@ impl Source {
                 Ok(Record::Repeat) => batch.duplicates += 1,
                 Err(Failure::Ambiguous) => batch.ambiguous += 1,
                 Ok(Record::Usage(u)) => {
-                    let eligible = live
-                        && u.time
-                            .is_none_or(|t| t >= self.started && t <= crate::now() as i64 + 60);
-                    batch.usage.push((u, eligible))
+                    batch.token_seen = true;
+                    let credit = eligible(u.time);
+                    batch.usage.push((u, credit))
                 }
             }
         }
@@ -214,7 +255,8 @@ impl Source {
         metrics: &Metrics,
         writer: bool,
     ) -> Result<bool> {
-        let (mut c, mut batch, ready) = tokio::task::block_in_place(|| self.read(&state.secret))?;
+        let (mut c, mut batch, ready) =
+            tokio::task::block_in_place(|| self.read(&state.secret, metrics.quota.is_some()))?;
         if c.offset == self.cursor.offset
             && c.inode == self.cursor.inode
             && c.device == self.cursor.device
@@ -240,6 +282,19 @@ impl Source {
             }
         }
         let mut accepted = Vec::new();
+        let mut activity = Vec::new();
+        for (kind, id, live) in batch.activity {
+            let result = sqlx::query("INSERT INTO seen VALUES(?,?) ON CONFLICT(id) DO NOTHING")
+                .bind(id.to_vec())
+                .bind(Vec::<u8>::new())
+                .execute(&mut *tx)
+                .await?;
+            if result.rows_affected() == 0 {
+                batch.duplicates += 1
+            } else if live {
+                activity.push(kind)
+            }
+        }
         for (usage, live) in batch.usage {
             let evidence = usage.tokens.evidence(&state.secret, usage.model.name());
             let insert = sqlx::query("INSERT INTO seen VALUES(?,?) ON CONFLICT(id) DO NOTHING")
@@ -268,6 +323,37 @@ impl Source {
             .await?;
         tx.commit().await?;
         self.cursor = c;
+        if batch.invalid > 0 || batch.huge > 0 {
+            self.token_valid = false;
+        } else if batch.token_seen {
+            self.token_valid = true;
+        }
+        if batch.token_seen {
+            metrics.supported(self.agent, "tokens")
+        }
+        for kind in activity {
+            metrics.activity(self.agent, kind)
+        }
+        if let Some(version) = batch.version {
+            metrics.version(self.agent, &version)
+        }
+        if let Some(quota) = &metrics.quota {
+            let mut observed = false;
+            for reading in batch.quotas {
+                if quota.update(reading) {
+                    observed = true;
+                } else {
+                    batch.quota_invalid += 1
+                }
+            }
+            batch.ambiguous += batch.quota_invalid;
+            if observed || batch.quota_invalid > 0 {
+                metrics.feature(self.agent, "quota", batch.quota_invalid == 0);
+                if observed {
+                    metrics.supported(self.agent, "quota")
+                }
+            }
+        }
         metrics.scan(
             self.agent,
             batch.rows,

@@ -58,6 +58,8 @@ A Codex `total_tokens` delta independently increments `ai_reported_tokens_total`
 
 ### Quotas
 
+The optional [Codex snapshot reader](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs) accepts the `codex` pool and the synthetic compatibility aliases `codex_spark` and `codex-spark`. It maps primary and secondary slots to `primary`, `secondary`, `spark_primary` and `spark_secondary`. The supported durations are 60, 300, 1,440 and 10,080 minutes. Input must include a timestamp, a known pool, a valid reset and a nonnegative used percentage. Usage of 100% or above means zero remaining. Older observations and regressed resets cannot override an accepted reading. Freshness expires at the earlier of reset and TTL. Unknown pools and unsupported windows do not become labels. The live readings are in memory and resume on a new observation.
+
 Every series uses the same identity. `scope` is a configured non-identifying alias, `bucket` distinguishes independent limits, and `window` is a bounded duration alias based on provider evidence. Use `local` for a single local scope. Omit ambiguous account-specific readings. Keep a shared quota once per account and bucket, even with multiple reporting machines. Never sum percentages across replicas.
 
 | Example | Kind | Source and meaning |
@@ -84,6 +86,8 @@ Keep reset time out of labels. Expire readings on the earlier of the reset bound
 | `ai_sessions_started_total{agent="claude"} 3` | C | Live start events with stable session identity |
 | `ai_sessions_active{agent="agy"} 2` | G | Currently open sessions with reliable lifecycle evidence |
 | `ai_turns_total{agent="codex"} 9` | C | Completed turns. One turn can contain several model requests |
+
+The Codex reader counts a non-fork session metadata start once and accepts `task_complete` and `turn_complete` with stable turn IDs. Replay keys are private and session-scoped. Only numeric three-part CLI versions are admitted, at most eight distinct values per process. Capability 1 records positive evidence from a recognized observation. Feature enablement follows the configuration, and feature health describes the last check. Native telemetry in a shared profile is the Claude token writer. Missing or unsupported fields remain absent.
 
 Use a fixed feature list covering discovery, tokens, cache, reasoning, model, account attribution, quota, context, sessions, turns, tools, subagents, history and native OTLP. A collector can successfully process tokens while quota collection fails. A quiet but healthy reader stays up. Do not infer open sessions from the number of files.
 
