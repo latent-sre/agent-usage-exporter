@@ -62,6 +62,9 @@ pub(crate) struct Cursor {
     offset: u64,
     guard: Key,
     skip: bool,
+    // Older cursors that stopped mid-row conservatively report an oversize error.
+    #[serde(default)]
+    skip_content: bool,
     pub(crate) context: Context,
 }
 pub struct Source {
@@ -241,6 +244,9 @@ impl Source {
             let live = c.offset >= boundary;
             c.offset += line.len() as u64;
             consumed += line.len();
+            if !c.skip && line.len() > LIMIT {
+                c.skip_content = crate::provider::oversized_content(self.agent, line);
+            }
             if !complete {
                 c.skip = true;
                 break;
@@ -248,7 +254,9 @@ impl Source {
             batch.rows += 1;
             if c.skip || line.len() > LIMIT {
                 c.skip = false;
-                batch.huge += 1;
+                if !std::mem::take(&mut c.skip_content) {
+                    batch.huge += 1;
+                }
                 continue;
             }
             let eligible = |time: Option<i64>| {
