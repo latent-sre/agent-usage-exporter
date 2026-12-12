@@ -25,11 +25,25 @@ hook=$(git rev-parse --git-path hooks/pre-push)
 test ! -e "$hook" && install -m 755 .githooks/pre-push "$hook"
 ```
 
+### Developer checks
+
+Run `./ci/verify` with the pinned Rust toolchain. It checks formatting, Clippy across all targets, rustdoc including private items, and the synthetic tests. The exporter forbids unsafe code and rejects debug macros and unfinished implementations. Non-test builds also reject explicit `panic!`, `unwrap()` and `expect()` through Clippy. Return a safe error or report lost coverage when a provider sends unexpected data.
+
+Run `./ci/lint` for the same workflow, shell and dependency checks as GitHub. It requires ShellCheck, actionlint, cargo-machete, cargo-deny and cargo-audit. On Linux amd64 with ShellCheck installed, use a new directory for the [checksum-pinned tools](ci/install-tools). This also installs Syft for packaging.
+
+```sh
+tools=$(mktemp -d)
+./ci/install-tools "$tools/bin"
+PATH="$tools/bin:$PATH" ./ci/lint
+```
+
+The [dependency policy](deny.toml) covers the application and its locked dependencies. Review a new license or registry before changing the allowlist. The unpublished root crate has no selected distribution license yet. The independent trial packages retain their own dependency checks. Cargo Audit fetches the current RustSec advisory database.
+
 ### Verification and private delivery
 
 The [GitHub Actions workflow](.github/workflows/verify.yml) runs on PRs targeting `main`, pushes to `main`, version tags matching `v*`, manual dispatch and a weekly schedule. It uses GitHub-hosted Linux amd64 runners and the [pinned Rust toolchain](rust-toolchain.toml). The workflow has read-only repository access. It needs no provider credentials or registry login.
 
-1. Cargo Audit checks the application lockfile against RustSec. [Verification](ci/verify) checks formatting, Clippy and the locked synthetic suite.
+1. [Linting](ci/lint) and [Rust verification](ci/verify) run the developer checks above.
 2. [Packaging](ci/package-linux-amd64) repeats the tests in release mode for musl. It builds a single-layer Docker archive from that executable using umoci and Skopeo, then verifies the platform, unprivileged user, entrypoint, revision and binary bytes. The hosted job loads the archive in Docker and runs the version command with a read-only filesystem and networking disabled.
 3. [Build metadata](ci/build-metadata) uses Syft to inventory the application lockfile, including development and platform-specific dependencies. It excludes the separate trial graphs. The unsigned provenance file identifies the source revision, workflow run, compiler, target and artifact digests.
 4. Successful pushes to `main` and version tags retain a private Actions artifact named `ai-exporter-linux-amd64-<commit>` for 14 days. Extract it into an empty directory and run `sha256sum -c SHA256SUMS`. Compare `REVISION` with the intended commit. Use `docker load -i ai-exporter-linux-amd64.docker.tar` for the image or unpack the native tarball to preserve executable permissions. These are development builds. Publishing or deploying requires separate authorization.
