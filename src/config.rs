@@ -71,6 +71,8 @@ pub struct Serve {
     #[command(flatten)]
     #[serde(rename = "sources")]
     pub inputs: Inputs,
+    #[command(flatten)]
+    pub watch: crate::watch::Roots,
     /// Dedicated private directory per local profile.
     #[arg(long, default_value = "state")]
     pub state_dir: PathBuf,
@@ -121,6 +123,7 @@ impl Default for Serve {
             config: None,
             prices: None,
             inputs: Inputs::default(),
+            watch: Default::default(),
             state_dir: "state".into(),
             port: 9108,
             poll_ms: 1000,
@@ -189,6 +192,9 @@ fn resolve(path: &Path, contents: &str) -> Check<Serve> {
         .chain(&mut s.inputs.codex)
         .chain(&mut s.inputs.agy)
         .chain(&mut s.inputs.agy_headless)
+        .chain(&mut s.watch.claude_root)
+        .chain(&mut s.watch.codex_root)
+        .chain(&mut s.watch.agy_root)
         .chain(&mut s.prices)
         .chain(&mut s.receiver_token_file)
         .chain(&mut s.scrape_token_file)
@@ -201,8 +207,8 @@ fn resolve(path: &Path, contents: &str) -> Check<Serve> {
 
 impl Serve {
     pub fn validate(&self) -> Check<Access> {
-        if self.codex_quota && self.inputs.codex.is_none() {
-            return Err("Select a Codex file before enabling local quota.");
+        if self.codex_quota && self.inputs.codex.is_none() && self.watch.codex_root.is_none() {
+            return Err("Select a Codex file or root before enabling local quota.");
         }
         if self.version != 1
             || !(1..=86400).contains(&self.quota_ttl)
@@ -248,8 +254,15 @@ impl Serve {
         let count = self.inputs.claude.len()
             + usize::from(self.inputs.codex.is_some())
             + usize::from(self.inputs.agy.is_some() || self.inputs.agy_headless.is_some());
-        if count > 32 || (count == 0 && !native) {
-            return Err("Select 1 to 32 files or a native receiver.");
+        if self.watch.claude_root.is_some() && !self.inputs.claude.is_empty()
+            || self.watch.codex_root.is_some() && self.inputs.codex.is_some()
+            || self.watch.agy_root.is_some()
+                && (self.inputs.agy.is_some() || self.inputs.agy_headless.is_some())
+        {
+            return Err("Choose files or one watch root per provider.");
+        }
+        if count > 32 || (count == 0 && !native && self.watch.selected().next().is_none()) {
+            return Err("Select a watch root, up to 32 files or a native receiver.");
         }
         let credential = |path: &Option<PathBuf>| {
             path.as_deref()
@@ -288,6 +301,23 @@ impl Serve {
             }
         };
         println!("state={state}");
+        for (agent, path) in self.watch.selected() {
+            match crate::watch::enumerate(agent, path) {
+                Ok(files) => {
+                    let readable = files.iter().all(|(_, path, _)| reader::open(path).is_ok());
+                    println!(
+                        "{} root readable={readable} files={}",
+                        agent.name(),
+                        files.len()
+                    );
+                    ok &= readable;
+                }
+                Err(_) => {
+                    println!("{} root readable=false", agent.name());
+                    ok = false;
+                }
+            }
+        }
         for (agent, path, _) in self.inputs.paths() {
             let readable = reader::open(&path).is_ok();
             println!("{} readable={readable}", agent.name());

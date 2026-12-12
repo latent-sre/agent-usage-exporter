@@ -17,11 +17,7 @@ use crate::{
 pub use report::{Api, Report};
 use serde::{Deserialize, Serialize};
 use sqlx::{AnyConnection, Connection};
-use std::{
-    ffi::OsStr,
-    os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
-};
+use std::path::PathBuf;
 use store::Applied;
 pub use store::Storage;
 
@@ -80,37 +76,7 @@ pub struct Import {
     task: Option<String>,
 }
 
-type Paths = Vec<(Agent, PathBuf, String)>;
-fn walk(
-    agent: Agent,
-    dir: &Path,
-    depth: u32,
-    paths: &mut Paths,
-    remaining: &mut usize,
-) -> Result<()> {
-    use rustix::fs::{Dir, FileType};
-    if depth > 24 {
-        return Err("nesting too deep".into());
-    }
-    for entry in Dir::read_from(reader::directory(dir)?)? {
-        let entry = entry?;
-        let name = entry.file_name().to_bytes();
-        if matches!(name, b"." | b"..") {
-            continue;
-        }
-        *remaining = remaining.checked_sub(1).ok_or("too many entries")?;
-        let path = dir.join(OsStr::from_bytes(name));
-        match entry.file_type() {
-            FileType::Directory => walk(agent, &path, depth + 1, paths, remaining)?,
-            FileType::RegularFile if name.ends_with(b".jsonl") => {
-                paths.push((agent, path, String::new()))
-            }
-            FileType::Unknown => return Err("unknown file type".into()),
-            _ => {}
-        }
-    }
-    Ok(())
-}
+use crate::watch::{Paths, walk};
 
 // Keep only bounded reason totals. Historic checkpoints without this field
 // are still readable and previous rows are marked as lacking detail.
