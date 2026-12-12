@@ -1,0 +1,121 @@
+# User workflows and interfaces
+
+These are **proposed contracts** for implementation and review. The examples are synthetic and have not been executed. The repository name is provisional. Use `ai-exporter` as a placeholder for the binary.
+
+## Try it without a provider account
+
+```sh
+ai-exporter demo
+```
+
+Expect a disposable synthetic dataset covering 30 days, multiple models, two machines, one shared quota, a reset, a retry and a delayed sync. The demo must ignore real provider directories and use separate state. An optional Compose example should include Prometheus and Grafana with a PostgreSQL profile.
+
+## Inspect this machine
+
+```sh
+ai-exporter discover
+ai-exporter scan --format json
+ai-exporter init
+ai-exporter import --since 2026-01-01
+ai-exporter verify
+ai-exporter report --today
+ai-exporter explain usage --today
+```
+
+Discovery should show installed versions, source availability and capabilities without changing provider settings. A one-shot scan should work without a daemon. Initialization previews private configuration and defaults to SQLite. Import uses event times and reports unique, repeated, uncertain and unsupported records. A second import of unchanged files must add zero events.
+
+Reports should include the reporting zone, interval, local or shared scope, units, missing coverage and last successful collection. A user should be able to drill down from a token discrepancy to a safe reason such as inherited history or an unknown pricing tier.
+
+## Add live collection
+
+```sh
+ai-exporter configure claude --dry-run
+ai-exporter configure codex --dry-run
+ai-exporter doctor
+ai-exporter serve
+```
+
+Preview the exact provider-specific changes with sensitive values omitted. Applying changes requires an explicit action and must preserve unrelated settings, managed policy and existing status lines. Provide rollback for changes owned by this application. Do not edit credentials. A failed collector must leave other healthy providers usable.
+
+### Proposed TOML
+
+For an offline installation, select the local store.
+
+```toml
+[storage]
+mode = "sqlite"
+```
+
+For SQL-only operation use `mode = "postgres"` with the PostgreSQL section below and omit SQLite and sync. This example shows a machine with explicit hybrid storage and local metrics reception.
+
+```toml
+[storage]
+mode = "hybrid"
+
+[sqlite]
+path = "state/usage.db"
+
+[postgres]
+url_env = "AI_EXPORTER_DATABASE_URL"
+
+[sync]
+interval = "30s"
+batch_size = 500
+
+[collectors.claude]
+mode = "hybrid"
+
+[collectors.codex]
+mode = "hybrid"
+
+[collectors.antigravity]
+mode = "passive"
+
+[receivers.otlp]
+enabled = true
+http_listen = "127.0.0.1:4318"
+grpc_listen = "127.0.0.1:4317"
+
+[exporters.prometheus]
+enabled = true
+listen = "127.0.0.1:9108"
+
+[exporters.otlp]
+enabled = false
+
+[attribution]
+project = false
+git_repository = false
+username = false
+
+[projects]
+"~/work/example" = "example"
+```
+
+Storage and collector modes are independent. For a collector, `passive` reads local records, `otel` accepts native telemetry, `hybrid` applies both with [source precedence](accounting.md), and `auto` discovers available inputs without modifying a provider. Project aliases only apply after opt-in. Validate unknown keys, unavailable backends, unsafe binds and missing secret references before listening.
+
+## Operate and recover
+
+| Proposed command family | Expected behavior |
+| --- | --- |
+| `status`, `models`, `quota`, `doctor` | Show support by version, coverage, timestamps, destination health and safe remediation |
+| `report --month --format csv`, `export` | Produce stable machine-readable summaries with units. Provide JSON and CSV. Protect spreadsheet consumers against formula interpretation |
+| `replay`, `reconcile`, `verify` | Recompute selected sources, compare replicas and verify totals with explicit exclusions |
+| `migrate --from sqlite --to postgres --dry-run` | Preview schema compatibility, pending deliveries and counts before any switch |
+| `backup`, `restore --verify-only` | Produce or check a consistent snapshot without overwriting the live store |
+| `retention status`, `maintenance compact` | Explain deletion boundaries and recover space safely |
+
+## Read-only HTTP API
+
+Publish an OpenAPI contract before freezing the interface. Keep query access private by default. Restrict remote clients to authorized accounts, enforce request limits, paginate long intervals and return structured errors without filesystem details. Never expose a SQL console, raw transcripts or configuration mutations.
+
+| Route | Proposed answer |
+| --- | --- |
+| `GET /api/v1/usage`, `GET /api/v1/usage/daily` | Totals grouped by allowed dimensions for a bounded interval and time zone |
+| `GET /api/v1/models`, `GET /api/v1/providers` | Catalog and capabilities by version |
+| `GET /api/v1/quotas`, `GET /api/v1/costs` | Per-window observations and separately labeled estimates and charges |
+| `GET /api/v1/health`, `GET /api/v1/collectors`, `GET /api/v1/sync` | Safe operational state and coverage |
+| `GET /healthz`, `GET /readyz` | Liveness and readiness for the selected durability mode |
+| `GET /metrics` | Prometheus exposition with bounded labels |
+
+A hybrid installation can remain locally ready while reporting delayed fleet synchronization. A direct PostgreSQL writer without a durable destination must signal impaired readiness. All measurement responses distinguish unknown values from observed zero.

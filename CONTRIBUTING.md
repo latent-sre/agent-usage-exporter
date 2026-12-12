@@ -1,0 +1,17 @@
+# Contributing during design
+
+Start with a workflow from the [release plan](docs/roadmap.md). Describe who needs it, what the source actually exposes and how to tell whether the result is correct. Capture the smallest synthetic example that distinguishes a correct implementation from a plausible wrong one.
+
+## Adding a provider
+
+1. Link the provider documentation and state the exact version, platform, entry point and signal tested. Separate documented behavior from local observations.
+2. Specify discovery roots, permission needs, opt-ins, identity keys, archive behavior and whether categories overlap. Include quota scope, reset semantics and what is unknowable.
+3. Supply **invented fixtures** with expected values independent of the parser. Cover partial records, revisions, duplicates across files, restarts and missing fields. Use no private source records, even in a private fork.
+4. Map to the [accounting contract](docs/accounting.md). Add no database-specific logic in adapters. Demonstrate the same totals and exclusions across storage modes and live versus replay paths.
+5. Include a [privacy regression](SECURITY.md), a supported-version entry and an example of a safe diagnosis when the format changes.
+
+## Documentation and review
+
+Keep planned capabilities labeled. Link to a decision or contract instead of copying it. Record any compatibility break, migration, test command, expected result and actual result. For diagrams include a readable text explanation. Check relative links, Markdown rendering and parseable examples.
+
+There is no build or test harness yet. The first implementation should add reproducible offline fixture tests and document how to run them. See [open decisions](docs/decisions.md) before importing third-party code or granting distribution rights.

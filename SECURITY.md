@@ -1,0 +1,31 @@
+# Privacy and security requirements
+
+This is a design-stage project. These protections must be verified before shipping. Until a private reporting channel is established, send sensitive findings directly to the repository owner through an existing private channel. Never attach a live transcript, database, credential or unredacted diagnostic to an issue.
+
+## Trust boundaries
+
+| Boundary | Exposure | Required behavior |
+| --- | --- | --- |
+| Provider files → adapter | Prompts, code, credentials and arbitrary content | Limit readers to configured usage roots and the OS user's existing access. Avoid broad home-directory mounts and symlink escapes. Treat input as data |
+| OTLP → receiver | Untrusted fields, identity, malformed messages and oversized requests | Make listeners opt-in. Validate client identity and payload bounds. Drop arbitrary attributes and content before persistence or logging |
+| Local records → shared database | Cross-account correlation and activity history | Sync only explicitly selected, normalized facts. Verify TLS, use restricted credentials and isolate reporting permissions |
+| Metrics, HTTP, CLI and support bundles → users | Sensitive labels, stack traces and excessive detail | Limit fields and response size. Redact errors. Separate diagnostic detail from public liveness |
+| Config and release artifacts → installations | Secret leakage and supply-chain risk | Reference secrets through protected runtime configuration. Keep them out of command lines, examples, fixtures, Git, crash dumps and logs |
+
+## Defaults
+
+- No external analytics, mandatory login, automatic cloud uploads or online pricing fetch. A local install must work offline. Any optional quota query that contacts a provider must be disclosed and separately enabled.
+- No prompt, response, command, tool argument, environment dump, transcript body, source code, raw email, account ID, repository URL or absolute user path in exported data. Do not persist raw payloads for replay.
+- Use a positive list of typed fields and bounded labels. Opaque correlation keys are private accounting data. Avoid unsalted hashes of guessable names. Design cross-host identifier scope and rotation before enabling shared reconciliation.
+- Prefer passive usage files and supported provider interfaces. Never scrape OAuth token stores. Preserve existing provider settings and interactive status lines.
+- Bind locally by default. Protect local sockets against other users on a shared machine. Require scoped authentication and transport encryption for remote endpoints. Reject unsafe configurations at startup. Apply equivalent restrictions to HTTP and gRPC.
+- Protect the local database, WAL, pending deliveries and backups with private file permissions. Use short-lived or externally managed secrets where available. Ensure deletion policies cover recovered backups and reconnecting peers.
+- Do not permit unrestricted SQL or arbitrary path lookups through the API. Keep diagnostic commands separate from changes to provider settings.
+
+## Release tests
+
+Inject unique synthetic markers into nested attributes, labels, payloads, filenames and errors. Inspect the resulting databases, queues, logs, diagnostic bundles, HTTP responses, Prometheus samples and decoded OTLP output. No marker may reach an unauthorized destination, including on rejected requests and crashes.
+
+Test unauthorized and cross-account requests, forged labels, malformed compression, excessive series, symlink traversal, certificate failure, a full local disk and remote endpoint failure. Verify the synthetic demo produces no unexpected egress. Record tested limits and residual risk.
+
+Before public release the owner must publish a private vulnerability reporting method and supported versions.
