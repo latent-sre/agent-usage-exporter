@@ -6,12 +6,12 @@ This is a plan. Check boxes only after recording the tested revision, environmen
 
 ## 1. Get one real measurement through both outputs
 
-**Evidence so far.** The [Rust trial](../trials/compatibility/README.md) parses three synthetic CLI formats and checks their counters via a loopback Prometheus scrape, OTLP HTTP and OTLP gRPC. The next step is an incremental read-only source with a durable baseline, followed by a backend query and Grafana readback. Keep the real-source checks open until those observations agree.
+**Evidence so far.** The [Rust trial](../trials/compatibility/README.md) parses three synthetic CLI formats and checks their counters via a loopback Prometheus scrape, OTLP HTTP and OTLP gRPC. The [native Claude probe](../trials/parser-comparison/README.md) now handles complete lines and repeated identities in memory. The next step is a durable baseline, followed by a backend query and Grafana readback. Keep the real-source checks open until those observations agree.
 
-- [ ] Start the Rust binary with one explicitly selected, read-only source and a synthetic fixture. Use a bounded reader, approved measurements and labels, local checkpoint state and a loopback scrape endpoint. Run the synthetic replay in CI from the first change. Establish a baseline before accepting live increments. Pass the [privacy checks](../SECURITY.md) with synthetic inputs before using real records.
+- [ ] Start the Rust binary with our own incremental Claude reader, one explicitly selected read-only source and a synthetic fixture. Use a bounded reader, approved measurements and labels, local checkpoint state and a loopback scrape endpoint. Run the synthetic replay in CI from the first change. Establish a baseline before accepting live increments. Pass the [privacy checks](../SECURITY.md) with synthetic inputs before using real records.
 - [ ] Follow the [first export walkthrough](telemetry.md) from a new Claude Code turn through the Prometheus scrape, Alloy, a backend query and a provisioned Grafana panel. Match its output-token delta against the source.
 - [ ] Send the same normalized measurement to an independent OTLP receiver. Inspect the decoded points. Repeat with native OTLP input and the file reader enabled together. Show one increment per destination.
-- [ ] Repeat the path for Codex and agy with their own input semantics. Use synthetic records in CI and verify each supported CLI locally with private data kept on the operator's machine. Record gaps in native signal support.
+- [ ] Repeat the path for Codex and agy with their own input semantics. Evaluate Tokscale per provider under the [reader selection criteria](decisions.md) before committing to additional custom parsers. Use synthetic records in CI and verify each supported CLI locally with private data kept on the operator's machine. Record gaps in native signal support.
 
 ## 2. Make export reliable and diagnosable
 

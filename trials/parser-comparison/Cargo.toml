@@ -1,0 +1,43 @@
+[package]
+name = "tokscale-comparison"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+storage = ["dep:sqlx"]
+
+[[test]]
+name = "compatibility"
+path = "tests/compatibility.rs"
+
+[dependencies]
+tokscale-core = { git = "https://github.com/junhoyeo/tokscale", rev = "292f84c4881560a3a77c492b2409b45fa56ac4a1" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
+toml = "1"
+tower = { version = "0.5", features = ["limit", "timeout"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+walkdir = "2"
+
+opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["metrics"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["metrics", "http-proto", "reqwest-blocking-client", "grpc-tonic"] }
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["metrics", "gen-tonic"] }
+opentelemetry-prometheus = { version = "0.33.1", default-features = false }
+prometheus = { version = "0.14", default-features = false }
+prost = "0.14"
+tonic = "0.14"
+tokio-stream = { version = "0.1", features = ["net"] }
+
+sqlx = { version = "0.9.1", optional = true, default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "tls-rustls-ring"] }
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false }
+tempfile = "3"

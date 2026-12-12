@@ -2,7 +2,7 @@
 
 A proposed local-first Rust application for understanding what AI coding agents consume, how much subscription capacity remains, and how reliable those numbers are.
 
-**Status — dependency trial.** The [Rust compatibility tests](trials/compatibility/README.md) export synthetic usage through Prometheus and both OTLP transports. The product is still in design. There is no deployable exporter, container image or dashboard yet. Commands, settings, endpoints and metric names below are proposed interfaces. The project is private while the owner decides on licensing and a public name.
+**Status — dependency trial.** The [Rust compatibility tests](trials/compatibility/README.md) export synthetic usage through Prometheus and both OTLP transports. The [parser comparison](trials/parser-comparison/README.md) supports starting with a native Rust reader for live Claude usage. The product is still in design. There is no deployable exporter, container image or dashboard yet. Commands, settings, endpoints and metric names below are proposed interfaces. The project is private while the owner decides on licensing and a public name.
 
 ## First milestone — see real usage in Grafana
 
