@@ -1,0 +1,5 @@
+[build]
+# Apply path remapping to dependencies as well as the exporter. Including
+# the scope in Cargo's flags also invalidates older unremapped build caches.
+rustc-wrapper = "ci/rustc-private"
+rustflags = ["--remap-path-scope=object"]

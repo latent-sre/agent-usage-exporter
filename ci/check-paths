@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Fail closed without printing the matching bytes or directory names.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+python3 - "${1:?Expected a release executable}" <<'PY'
+import os
+import re
+import sys
+from pathlib import Path
+
+binary = Path(sys.argv[1]).read_bytes()
+if not binary:
+    raise SystemExit("Empty executable")
+roots = [Path.cwd(), Path.home()]
+for key in ("CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR", "GITHUB_WORKSPACE", "RUNNER_TEMP"):
+    if os.getenv(key):
+        roots.append(Path(os.environ[key]).absolute())
+for root in roots:
+    for path in (root, root.resolve()):
+        if path != Path("/") and os.fsencode(path) + b"/" in binary:
+            raise SystemExit("Executable contains a local build path")
+if re.search(rb"/(?:home|Users|run/user)/[^/\x00]+/|/root/\.(?:cargo|rustup)/|[A-Za-z]:\\Users\\", binary):
+    raise SystemExit("Executable contains a home directory path")
+print("Executable path check passed")
+PY

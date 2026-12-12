@@ -8,7 +8,7 @@ Start with a workflow from the [v0.1 release plan](docs/roadmap.md) or the [v0.2
 
 ### v0.1 release work
 
-Use the existing branch `release/v0.1` and [draft PR #5](https://github.com/latent-sre/agent-usage-exporter/pull/5) for **all remaining v0.1 milestones**. Keep this PR open through the release. Commit verified milestones locally, update the [roadmap](docs/roadmap.md) with its evidence and address review findings on this branch. Merge new work from `origin/main` when needed. Preserve other contributors’ commits and avoid force pushes. Push the accumulated commits once the private v0.1 candidate is complete.
+Use the existing branch `release/v0.1` and [PR #5](https://github.com/latent-sre/agent-usage-exporter/pull/5) for **all remaining v0.1 milestones**. Keep this PR open through the release. Commit verified milestones locally, update the [roadmap](docs/roadmap.md) with its evidence and address review findings on this branch. Merge new work from `origin/main` when needed. Preserve other contributors’ commits and avoid force pushes. Push the accumulated commits once the private v0.1 candidate is complete.
 
 ```sh
 git fetch origin
@@ -73,7 +73,7 @@ For a full build while the PR stays in draft, select **Actions → Exporter → 
 CI caches Cargo downloads and compiled dependencies. Draft and full builds use separate compiled caches keyed by runner platform, toolchain, manifests, lockfile, Cargo configuration and CI inputs. CI removes the application from newly compiled caches before saving. Weekly verification skips the compiled cache.
 
 1. [Linting](ci/lint) and [Rust verification](ci/verify) run the developer checks above. Full amd64 jobs also exercise direct and hybrid stores in [an isolated PostgreSQL cluster](ci/verify-postgres). The native arm64 packaging job runs for non-draft PRs and the full build triggers.
-2. [Packaging](ci/package-linux) repeats the tests in release mode for musl. It builds a single-layer Docker archive from that executable using umoci and Skopeo, then verifies the platform, unprivileged user, entrypoint, revision and binary bytes. The hosted job loads the archive in Docker and runs the version command with a read-only filesystem and networking disabled.
+2. [Packaging](ci/package-linux) repeats the tests in release mode for musl. It [checks for embedded local paths](SECURITY.md#build-path-privacy) and compares the native archive against the tested executable. It builds a single-layer Docker archive from that executable using umoci and Skopeo, then verifies the platform, unprivileged user, entrypoint, revision and binary bytes. The hosted job loads the archive in Docker and runs the version command with a read-only filesystem and networking disabled.
 3. [Build metadata](ci/build-metadata) uses Syft to inventory the application lockfile, including development and platform-specific dependencies. It excludes the separate trial graphs. The unsigned provenance file identifies the source revision, workflow run, compiler, target and artifact digests.
 4. Successful pushes to `main` and version tags retain private Actions artifacts named `ai-exporter-linux-<arch>-<commit>` for amd64 and arm64 for 14 days. Extract it into an empty directory and run `sha256sum -c SHA256SUMS`. Compare `REVISION` with the intended commit. Use `docker load -i ai-exporter-linux-amd64.docker.tar` for the image or unpack the native tarball to preserve executable permissions. These are development builds. Publishing or deploying requires separate authorization.
 

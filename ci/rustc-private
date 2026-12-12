@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Cargo starts rustc in each crate's directory. Use the checkout containing
+# this wrapper for the project mapping, including when launched elsewhere.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+# rustc uses the last matching prefix. Keep specific mappings last.
+exec "$@" \
+    "--remap-path-prefix=${HOME:?}=/build" \
+    "--remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/toolchain" \
+    "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
+    "--remap-path-prefix=$root=/source" \
+    "--remap-path-prefix=${CARGO_TARGET_DIR:-$root/target}=/target"
