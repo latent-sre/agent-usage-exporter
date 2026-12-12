@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Download pinned Linux amd64 developer tools into a new, disposable directory.
 set -euo pipefail
-dest=${1:?Usage: ci/install-tools NEW_DIRECTORY}
+dest=${1:?Usage: ci/install-tools NEW_DIRECTORY [rust|full]}
 test "$(uname -s -m)" = "Linux x86_64"
 mkdir -m 700 -- "$dest"
 work=$(mktemp -d)
@@ -32,6 +32,10 @@ tool cargo-machete \
 tool actionlint \
     rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
     8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+# Ordinary Rust PRs do not produce an inventory.
+if [[ ${2:-full} == rust ]]; then
+    exit 0
+fi
 tool syft \
     anchore/syft/releases/download/v1.57.2/syft_1.57.2_linux_amd64.tar.gz \
     ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
