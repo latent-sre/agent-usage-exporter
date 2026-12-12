@@ -528,6 +528,28 @@ fn scoped_bidirectional_migration_and_pending_replay() {
         run(root, &store, &["report", "--fleet"])["total"]["tokens"],
         3080
     );
+
+    // Another installation adds aliases to the same usage. Accept its
+    // delivery receipt without replacing the first installation's evidence.
+    store[7] = "b";
+    store[10] = "replica";
+    run(
+        root,
+        &store,
+        &[
+            "import",
+            "--claude",
+            "outside",
+            "--project",
+            "changed",
+            "--task",
+            "new",
+        ],
+    );
+    assert_eq!(run(root, &store, &["sync"])["acknowledged"], 1);
+    let fleet = run(root, &store, &["report", "--fleet"]);
+    assert_eq!(fleet["conflicts"], 0);
+    assert_eq!(fleet["total"]["tokens"], 3080);
 }
 
 #[test]
@@ -832,4 +854,107 @@ fn repeated_codex_snapshot_establishes_an_attribution_boundary() {
     assert_eq!(run(root, &[], &import)["outside_window"], 0);
     assert_eq!(run(root, &[], &import)["rows"], 0);
     assert_eq!(run(root, &[], &["report"])["total"]["tokens"], 80);
+}
+
+async fn damaged_projection(statement: &'static str) {
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("source"), row("a", START, 80)).unwrap();
+    run(root, &[], &["import", "--claude", "source"]);
+    assert_eq!(run(root, &[], &["verify"])["tokens"], 1080);
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(root.join("history/ledger.sqlite")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sqlx::query(statement)
+            .execute(&mut db)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    db.close().await.unwrap();
+    assert!(!command(root, &[], &["verify"]).status.success());
+    assert!(
+        !command(root, &[], &["backup", "--to", "copy"])
+            .status
+            .success()
+    );
+    assert!(!root.join("copy/ledger.sqlite").exists());
+}
+
+#[tokio::test]
+async fn rejects_projection_without_a_revision() {
+    damaged_projection("DELETE FROM aue_revisions").await;
+}
+
+#[tokio::test]
+async fn rejects_projection_timestamp_drift() {
+    damaged_projection("UPDATE aue_events SET happened=happened+86400").await;
+    damaged_projection("UPDATE aue_events SET happened=NULL").await;
+}
+
+#[test]
+fn copied_request_preserves_first_project_and_task() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fixture(root);
+    run(
+        root,
+        &[],
+        &[
+            "import",
+            "--claude",
+            "PRIVATE/request.jsonl",
+            "--project",
+            "first",
+            "--task",
+            "job",
+        ],
+    );
+    let first = run(root, &[], &["explain"]);
+    let before = run(root, &[], &["verify"]);
+    let copy = run(
+        root,
+        &[],
+        &["import", "--claude", "PRIVATE/subagents/copy.jsonl"],
+    );
+    assert_eq!(copy["repeats"], 1);
+    assert_eq!(run(root, &[], &["verify"]), before);
+    let after = run(root, &[], &["explain"]);
+    assert_eq!(after["sample"], first["sample"]);
+    assert_eq!(after["total"]["tokens"], 1080);
+    fs::write(root.join("changed"), row("R", START, 81)).unwrap();
+    let changed = run(
+        root,
+        &[],
+        &["import", "--claude", "changed", "--project", "second"],
+    );
+    assert_eq!(changed["conflicts"], 1);
+    assert_eq!(run(root, &[], &["report"])["total"]["tokens"], 0);
+}
+
+#[test]
+fn older_codex_copy_cannot_change_the_breakdown_at_midnight() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let header = json!({"type":"session_meta","payload":{"id":"boundary"}});
+    let token = |t, counts: Value| json!({"timestamp":t,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":counts}}});
+    let boundary = "2026-03-09T00:00:00Z";
+    let first = token(boundary, json!({"output_tokens":100,"total_tokens":100}));
+    let old = token("2026-03-08T23:59:59Z", json!({"total_tokens":100}));
+    let next = token(
+        "2026-03-09T00:01:00Z",
+        json!({"output_tokens":180,"total_tokens":180}),
+    );
+    for (file, reading) in [("first", first), ("older", old), ("next", next)] {
+        fs::write(root.join(file), format!("{header}\n{reading}\n")).unwrap();
+        run(root, &[], &["import", "--codex", file, "--since", boundary]);
+    }
+    let report = run(root, &[], &["report"]);
+    assert_eq!(report["total"]["tokens"], 80);
+    assert_eq!(report["total"]["quantities"]["output_inclusive"], 80);
 }

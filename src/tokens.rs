@@ -130,6 +130,14 @@ impl Baseline {
     }
 
     pub fn advance(&mut self, next: Totals, observed: Option<i64>) -> Result<Tokens, Failure> {
+        // A replay can change the available fields without reducing any
+        // comparable count. Reject it before updating either baseline.
+        if observed
+            .zip(self.observed)
+            .is_some_and(|(new, old)| new < old)
+        {
+            return Err(Failure::Ambiguous);
+        }
         let watermark = |previous: Option<u64>, current: Option<u64>| {
             if current.zip(previous).is_some_and(|(n, old)| n < old) {
                 Err(Failure::Ambiguous)

@@ -454,7 +454,7 @@ impl Source {
             }
             batch.ambiguous += batch.quota_invalid.len() as u64;
             if observed || !batch.quota_invalid.is_empty() {
-                metrics.feature(self.agent, "quota", batch.quota_invalid.is_empty());
+                metrics.quota_check(batch.quota_invalid.is_empty());
                 if observed {
                     metrics.supported(self.agent, "quota")
                 }

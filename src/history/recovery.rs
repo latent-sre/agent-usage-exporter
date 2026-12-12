@@ -90,21 +90,38 @@ async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<M
             result.revisions += 1;
         }
     }
+    // Scan every projection, including those whose only revision disappeared.
+    type Projection = (
+        String,
+        i64,
+        String,
+        String,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+    );
     let mut cursor = String::new();
     loop {
-        let rows:Vec<(String,i64,String,String,i64,i64)>=sqlx::query_as(
-            "SELECT e.event_id,e.revision,e.digest,e.payload,e.conflicted,e.deleted FROM aue_events e
-             JOIN aue_revisions r ON e.scope=r.scope AND e.event_id=r.event_id AND e.revision=r.revision AND e.digest=r.digest
+        let rows: Vec<Projection> = sqlx::query_as(
+            "SELECT e.event_id,e.revision,e.digest,e.payload,e.conflicted,e.deleted,e.happened,r.revision
+             FROM aue_events e LEFT JOIN aue_revisions r ON e.scope=r.scope AND e.event_id=r.event_id AND e.revision=r.revision AND e.digest=r.digest
              WHERE e.scope=$1 AND e.event_id>$2 ORDER BY e.event_id LIMIT 256")
             .bind(scope).bind(&cursor).fetch_all(&mut *tx).await?;
         if rows.is_empty() {
             break;
         }
-        for (id, rev, digest, payload, conflict, deleted) in rows {
+        for (id, rev, digest, payload, conflict, deleted, happened, linked) in rows {
+            if linked.is_none() {
+                return Err("missing projection revision".into());
+            }
             cursor.clone_from(&id);
             checksum.update(digest.as_bytes());
             checksum.update(&conflict.to_le_bytes());
             let fact = check_fact(secret, &(id, rev, digest, payload))?;
+            if happened != fact.at {
+                return Err("projection timestamp mismatch".into());
+            }
             if fact.deleted != (deleted != 0) {
                 return Err("deletion mismatch".into());
             }

@@ -13,7 +13,17 @@ pub enum Activity {
     Turn,
 }
 
+// Reader availability temporarily masks these checks. It must not replace
+// the last observation, especially a quota validation failure.
+#[derive(Default)]
+struct CodexChecks {
+    sessions: bool,
+    turns: bool,
+    quota: Option<bool>,
+}
+
 pub struct Metrics {
+    codex: std::sync::Mutex<CodexChecks>,
     pub quota: Option<Quota>,
     enabled: Gauge<u64>,
     quota_rejections: Counter<u64>,
@@ -58,6 +68,7 @@ impl Metrics {
         gauge("ai_exporter_build_info", "1")
             .record(1, &[KeyValue::new("version", env!("CARGO_PKG_VERSION"))]);
         Self {
+            codex: std::sync::Mutex::default(),
             quota: quota_ttl.map(|ttl| Quota::register(m, ttl)),
             quota_rejections: counter("ai_collector_quota_rejections", "{observation}"),
             enabled: gauge("ai_collector_feature_enabled", "1"),
@@ -157,7 +168,17 @@ impl Metrics {
         };
         counter.add(1, &labels);
         self.supported(agent, name);
-        self.feature(agent, name, true);
+        if let Ok(mut checks) = self.codex.lock() {
+            match event {
+                Activity::Session => checks.sessions = true,
+                Activity::Turn => checks.turns = true,
+            }
+        }
+    }
+    pub fn quota_check(&self, valid: bool) {
+        if let Ok(mut checks) = self.codex.lock() {
+            checks.quota = Some(valid);
+        }
     }
     pub fn version(&self, agent: Agent, version: &str) {
         if let Ok(mut seen) = self.versions.lock()
@@ -189,11 +210,17 @@ impl Metrics {
         if !native {
             self.feature(agent, "tokens", up && valid)
         }
-        if !up && agent == Agent::Codex {
-            self.feature(agent, "sessions", false);
-            self.feature(agent, "turns", false);
-            if self.quota.is_some() {
-                self.feature(agent, "quota", false)
+        if agent == Agent::Codex
+            && let Ok(checks) = self.codex.lock()
+        {
+            if checks.sessions {
+                self.feature(agent, "sessions", up);
+            }
+            if checks.turns {
+                self.feature(agent, "turns", up);
+            }
+            if let Some(valid) = checks.quota {
+                self.feature(agent, "quota", up && valid);
             }
         }
         self.up.record(up as u64, &labels);

@@ -1601,3 +1601,53 @@ async fn oversized_codex_content_does_not_mask_usage_failures() {
         ])
         .await;
 }
+
+#[tokio::test]
+async fn idle_codex_features_recover_without_hiding_a_bad_quota() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    let away = dir.path().join("away");
+    fs::write(&path, "").unwrap();
+    let server = Server::start(dir.path(), &["--codex", "session", "--codex-quota"]);
+    let up = r#"ai_collector_up{agent="codex"} 1"#;
+    let sessions = r#"ai_collector_feature_up{agent="codex",feature="sessions"} 1"#;
+    let turns = r#"ai_collector_feature_up{agent="codex",feature="turns"} 1"#;
+    let valid = r#"ai_collector_feature_up{agent="codex",feature="quota"} 1"#;
+    let invalid = r#"ai_collector_feature_up{agent="codex",feature="quota"} 0"#;
+    server.expect(&[up]).await;
+    let t = time::OffsetDateTime::now_utc().unix_timestamp();
+    append(
+        &path,
+        r#"{"type":"session_meta","payload":{"id":"PRIVATE"}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"PRIVATE"}}
+"#,
+    );
+    append(&path, &limits(t, "codex", 20, 5, t + 120));
+    server.expect(&[up, sessions, turns, valid]).await;
+    for quota in [valid, invalid] {
+        if quota == invalid {
+            append(&path, &limits(t, "PRIVATE", 20, 5, t + 120));
+            server.expect(&[up, invalid]).await;
+        }
+        fs::rename(&path, &away).unwrap();
+        server
+            .expect(&[
+                r#"ai_collector_up{agent="codex"} 0"#,
+                r#"ai_collector_feature_up{agent="codex",feature="sessions"} 0"#,
+                r#"ai_collector_feature_up{agent="codex",feature="turns"} 0"#,
+                invalid,
+            ])
+            .await;
+        fs::rename(&away, &path).unwrap();
+        server
+            .expect(&[
+                up,
+                sessions,
+                turns,
+                quota,
+                r#"ai_sessions_started_total{agent="codex"} 1"#,
+                r#"ai_turns_total{agent="codex"} 1"#,
+            ])
+            .await;
+    }
+}
