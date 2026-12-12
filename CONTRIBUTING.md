@@ -16,7 +16,7 @@ git switch --no-track -c fix/codex-replay origin/main
 git push -u origin HEAD
 ```
 
-Open a Forgejo pull request against `main`. Describe operator impact and verification in the [PR template](.forgejo/pull_request_template.md). Resolve review findings, update the branch if the base changes, and wait for the current revision to pass. Prefer squash merge for a single change. Keep independently useful milestones as separate commits. Delete the topic branch after merge. Use a new PR for follow-up work or a revert.
+Open a GitHub pull request against `main`. Describe operator impact and verification in the [PR template](.github/pull_request_template.md). Resolve review findings, update the branch if the base changes, and wait for the current revision to pass. Prefer squash merge for a single change. Keep independently useful milestones as separate commits. Delete the topic branch after merge. Use a new PR for follow-up work or a revert.
 
 To catch accidental direct pushes locally, optionally copy the [pre-push check](.githooks/pre-push) into an unused hooks directory. Check `git config --get core.hooksPath` and existing hooks first. For a standard clone without a custom hook, use the following commands.
 
@@ -27,17 +27,18 @@ test ! -e "$hook" && install -m 755 .githooks/pre-push "$hook"
 
 ### Verification and private delivery
 
-The [Forgejo workflow](.forgejo/workflows/verify.yml) runs on pull requests targeting `main`, pushes to `main` and manual dispatch. It uses a Linux amd64 Docker-compatible runner with the `docker` label, a pinned Node job image for the checkout and artifact actions, and the [repository Rust toolchain](rust-toolchain.toml). The job needs outbound access for tools, packages, actions and crates. It requires no provider account, registry write credentials or Docker socket in the job.
+The [GitHub Actions workflow](.github/workflows/verify.yml) runs on PRs targeting `main`, pushes to `main`, version tags matching `v*`, manual dispatch and a weekly schedule. It uses GitHub-hosted Linux amd64 runners and the [pinned Rust toolchain](rust-toolchain.toml). The workflow has read-only repository access. It needs no provider credentials or registry login.
 
-1. [Verification](ci/verify) checks formatting, Clippy and the locked synthetic suite.
-2. [Packaging](ci/package-linux-amd64) repeats the tests in release mode for musl. It builds a single-layer Docker archive offline from that executable using umoci and Skopeo, then verifies the platform, unprivileged user, entrypoint, revision and binary bytes. To reproduce on Linux amd64, install rustup, a C toolchain, musl-tools, Python 3, umoci and Skopeo and run `./ci/package-linux-amd64`.
-3. Only a successful push to `main` retains a private Actions artifact named `ai-exporter-linux-amd64-<commit>` for 14 days. Extract it into an empty directory and run `sha256sum -c SHA256SUMS` there. Check `REVISION` against the intended commit. The native tarball preserves executable permissions. The image archive is suitable for `docker load -i ai-exporter-linux-amd64.docker.tar`. These builds are unsigned development previews. Publishing a release or deploying a service requires separate authorization.
+1. Cargo Audit checks the application lockfile against RustSec. [Verification](ci/verify) checks formatting, Clippy and the locked synthetic suite.
+2. [Packaging](ci/package-linux-amd64) repeats the tests in release mode for musl. It builds a single-layer Docker archive from that executable using umoci and Skopeo, then verifies the platform, unprivileged user, entrypoint, revision and binary bytes. The hosted job loads the archive in Docker and runs the version command with a read-only filesystem and networking disabled.
+3. [Build metadata](ci/build-metadata) uses Syft to inventory the application lockfile, including development and platform-specific dependencies. It excludes the separate trial graphs. The unsigned provenance file identifies the source revision, workflow run, compiler, target and artifact digests.
+4. Successful pushes to `main` and version tags retain a private Actions artifact named `ai-exporter-linux-amd64-<commit>` for 14 days. Extract it into an empty directory and run `sha256sum -c SHA256SUMS`. Compare `REVISION` with the intended commit. Use `docker load -i ai-exporter-linux-amd64.docker.tar` for the image or unpack the native tarball to preserve executable permissions. These are development builds. Publishing or deploying requires separate authorization.
+
+To reproduce locally on Linux amd64, install rustup, a C toolchain, musl-tools, Python 3.11+, umoci, Skopeo and Syft. Run `./ci/verify`, `./ci/package-linux-amd64` and `./ci/build-metadata` on a clean checkout of the same revision. [Dependabot](.github/dependabot.yml) checks the application Cargo project, GitHub Actions and Docker weekly. Keep changes to historical trials intentional.
 
 ### Maintainer setup
 
-Enable Actions and confirm an isolated runner is available under repository settings. Protect `main` against direct and forced pushes, including administrator pushes. Keep branch deletion disabled. Require an up-to-date branch and resolve blocking reviews. For a solo-maintained project, permit a maintainer to merge a passing PR without a second approver.
-
-Require the actual successful PR check from the Forgejo status picker **after** it has run. A missing runner or a guessed check name can block every PR. Preserve the workflow filename, workflow name and job ID while protection refers to them. When changing a required check, run its replacement first and update the rule before removing the old job.
+The main branch requires pull requests with resolved discussions. A solo maintainer can merge a passing PR without a second approver. Keep the `Verify and package` check name stable. Before retiring a required check, run its replacement on a PR and update the branch rule. Keep action references pinned to full commit hashes.
 
 ## Adding a provider
 
