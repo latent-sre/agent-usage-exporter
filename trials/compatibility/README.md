@@ -4,7 +4,7 @@ An unpublished test package sharing [wire assertions](../common/mod.rs) with the
 
 ## Reproduce
 
-Use a clean shell with no provider, proxy or OpenTelemetry overrides. Run as an ordinary user on Linux with rustup and a C/C++ build toolchain. The directory pins Rust 1.100.1 with rustfmt and Clippy. Cargo needs the registry on the first fetch. Tests use fabricated records, temporary files and ephemeral loopback ports.
+Use a clean shell with no provider, proxy or OpenTelemetry overrides. Run as an ordinary user on Linux with rustup and a C/C++ build toolchain. The [repository toolchain](../../rust-toolchain.toml) pins stable Rust with rustfmt and Clippy. Cargo needs the registry on the first fetch. Tests use fabricated records, temporary files and ephemeral loopback ports.
 
 ```sh
 cd trials/compatibility

@@ -29,7 +29,7 @@ Only Python is required to read the archived results.
 python3 compare.py --summary results/*.jsonl
 ```
 
-Build both independent graphs and run a small comparison. Use a shared target directory for the example executables. The two packages have separate locks because the parsers require incompatible native SQLite bindings.
+Build both independent graphs and run a small comparison. Use a shared target directory for the example executables. Both packages use the [repository toolchain](../../rust-toolchain.toml). The two packages have separate locks because the parsers require incompatible native SQLite bindings. The agy fixture uses rusqlite 0.32 to match Tokscale. A trial with rusqlite 0.44 failed Cargo resolution because it requires libsqlite3-sys 0.41 while the pinned Tokscale requires 0.30 through rusqlite. Recheck when Tokscale updates its SQLite dependency.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target"
