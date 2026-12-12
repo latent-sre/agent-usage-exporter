@@ -62,6 +62,9 @@ pub struct Serve {
     #[arg(skip = 1u32)]
     #[schemars(range(min = 1, max = 1))]
     pub version: u32,
+    /// Private offline USD rate table. No prices are fetched.
+    #[arg(long)]
+    pub prices: Option<PathBuf>,
     /// Private bearer token file for Prometheus.
     #[arg(long)]
     pub scrape_token_file: Option<PathBuf>,
@@ -116,6 +119,7 @@ impl Default for Serve {
         Self {
             version: 1,
             config: None,
+            prices: None,
             inputs: Inputs::default(),
             state_dir: "state".into(),
             port: 9108,
@@ -136,6 +140,7 @@ impl Default for Serve {
 }
 
 pub struct Access {
+    pub prices: Option<crate::prices::Book>,
     pub scrape: Option<Bearer>,
     pub receiver: Option<Bearer>,
 }
@@ -181,6 +186,7 @@ pub fn load(path: &Path) -> Check<Serve> {
         .chain(&mut s.inputs.codex)
         .chain(&mut s.inputs.agy)
         .chain(&mut s.inputs.agy_headless)
+        .chain(&mut s.prices)
         .chain(&mut s.receiver_token_file)
         .chain(&mut s.scrape_token_file)
         .chain(std::iter::once(&mut s.state_dir))
@@ -249,6 +255,7 @@ impl Serve {
                 .map_err(|_| "Check private token file ownership, permissions and length.")
         };
         let access = Access {
+            prices: crate::prices::Book::load(self.prices.as_deref())?,
             receiver: credential(&self.receiver_token_file)?,
             scrape: credential(&self.scrape_token_file)?,
         };

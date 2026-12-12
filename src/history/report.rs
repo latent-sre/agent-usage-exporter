@@ -11,6 +11,9 @@ enum Format {
 pub struct Report {
     #[command(flatten)]
     storage: Storage,
+    /// Optional private offline price file.
+    #[arg(long)]
+    prices: Option<PathBuf>,
     /// Calendar date in the selected zone, inclusive.
     #[arg(long)]
     since: Option<Date>,
@@ -32,10 +35,12 @@ pub struct Report {
 struct Group {
     events: u64,
     tokens: u64,
+    estimated_nano_usd: Option<u64>,
+    unpriced_tokens: u64,
     quantities: BTreeMap<&'static str, u64>,
 }
 impl Group {
-    fn add(&mut self, t: &Tokens) -> Result<()> {
+    fn add(&mut self, t: &Tokens, rate: Option<&crate::prices::Rate>) -> Result<()> {
         self.events += 1;
         let mut counted = 0u64;
         for (name, n) in t
@@ -49,7 +54,20 @@ impl Group {
                 }
                 *self.quantities.entry(name).or_default() += n;
                 if name != "reported" {
-                    counted += n
+                    counted += n;
+                    if let Some(cost) = rate.and_then(|r| r.estimate(name, n)) {
+                        self.estimated_nano_usd = Some(
+                            self.estimated_nano_usd
+                                .unwrap_or(0)
+                                .checked_add(cost)
+                                .ok_or("estimate overflow")?,
+                        );
+                    } else {
+                        self.unpriced_tokens = self
+                            .unpriced_tokens
+                            .checked_add(n)
+                            .ok_or("token overflow")?;
+                    }
                 }
             }
         }
@@ -62,6 +80,7 @@ impl Group {
 }
 impl Report {
     pub async fn run(self, explain: bool) -> Result<()> {
+        let prices = crate::prices::Book::load(self.prices.as_deref())?;
         let zone = TimeZone::get(&self.zone)?;
         let today = Timestamp::now().to_zoned_datetime(zone.clone()).date();
         let (start, end) = if self.today {
@@ -135,11 +154,14 @@ impl Report {
                 if groups.len() > 50_000 {
                     return Err("narrow the interval".into());
                 }
+                let rate = prices
+                    .as_ref()
+                    .and_then(|b| b.rate(fact.agent, fact.model, fact.at));
                 groups
                     .entry((day, fact.agent.name(), fact.model.name()))
                     .or_default()
-                    .add(&fact.tokens)?;
-                total.add(&fact.tokens)?;
+                    .add(&fact.tokens, rate)?;
+                total.add(&fact.tokens, rate)?;
             }
         }
         let coverage:(i64,i64,i64,i64,i64,i64)=sqlx::query_as(
@@ -157,7 +179,7 @@ impl Report {
                 let rows:Vec<_>=groups.into_iter().map(|((date,agent,model),v)|serde_json::json!({"date":date,"agent":agent,"model":model,"usage":v})).collect();
                 println!(
                     "{}",
-                    serde_json::json!({"unit":"token","zone":self.zone,"since":start.map(|v|v.to_string()),"until":end.map(|v|v.to_string()),
+                    serde_json::json!({"unit":"token","pricing_version":prices.as_ref().map(|b|b.version),"zone":self.zone,"since":start.map(|v|v.to_string()),"until":end.map(|v|v.to_string()),
                     "attribution":if self.storage.account.is_some(){"configured"}else{"unknown"},
                     "scope":if self.fleet||self.storage.postgres_file.is_some()&&!self.storage.hybrid{"shared"}else{"local"},
                     "total":total,"groups":rows,"unknown_time":unknown_time,"excluded_undated":bounded,"conflicts":conflicts,"deleted":deleted,

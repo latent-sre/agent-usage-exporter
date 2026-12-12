@@ -1,0 +1,38 @@
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'ai_collector_up{agent="claude"}'
+        values: '1+0x9'
+      - series: 'ai_collector_up{agent="codex"}'
+        values: '1 0 0 0 1+0x5'
+      - series: 'ai_quota_available{agent="codex",bucket="primary"}'
+        values: '1 0 0 0 0 0 0 1 1 1'
+      - series: 'ai_exporter_metrics_dropped_total{destination="grpc",reason="queue_full"}'
+        values: '0 0 1+0x7'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: AgentReaderUnavailable
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: AgentReaderUnavailable
+        exp_alerts:
+          - exp_labels: {agent: codex, severity: warning}
+            exp_annotations: {summary: Check selected source permissions and checkpoint space}
+      - eval_time: 6m
+        alertname: AgentReaderUnavailable
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: AgentQuotaStale
+        exp_alerts:
+          - exp_labels: {agent: codex, bucket: primary, severity: info}
+            exp_annotations: {summary: Capacity is unknown until another quota observation arrives}
+      - eval_time: 8m
+        alertname: AgentQuotaStale
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: AgentExportDropped
+        exp_alerts:
+          - exp_labels: {destination: grpc, reason: queue_full, severity: warning}
+            exp_annotations: {summary: Check the affected OTLP destination and delivery queue}

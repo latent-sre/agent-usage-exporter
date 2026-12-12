@@ -51,7 +51,7 @@ The [stack replay](../examples/README.md) at `4d88258` on 2026-12-12, Linux x86-
 - [ ] Pass the [outage and recovery scenarios](storage.md). Check for missing acknowledged events, duplicate retries and stalled queues after restarting each component.
 - [ ] Demonstrate migration in both directions, offline catch-up, scope-aware deletion, consistent backups, scratch restoration and retention under disk pressure.
 - [x] Verify delayed revisions and logical deletion for protocol v1 at `ca32314`. Lost acknowledgments replayed two duplicate receipts with zero extra usage. A returning writer failed to resurrect the deleted event. Unverified protocol versions, independent restores and physical erasure require separate checks.
-- [ ] Version the [delivery contract](storage.md) independently of its transport. Exercise duplicate receipts and older peers before adding HTTPS delivery in v0.2.
+- [x] Version the [delivery contract](storage.md) independently. At `a0f42b7` on Linux x86-64, Rust 1.100.1 and PostgreSQL 18.7, 25 default and three database tests passed. The disposable cluster refused protocol zero, preserved one pending delivery and accepted it only after restoring protocol one. A scoped round trip matched 1,090 tokens and the revision digest with two pending rows. A SQLite scratch restore retained checkpoints. A corrupted projection failed verification. Retention held pending data. Restore reconciliation for independently lost remote history and physical deletion remain open.
 
 ## 5. Complete the operator experience
 

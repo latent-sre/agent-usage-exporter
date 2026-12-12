@@ -24,6 +24,9 @@ pub struct Metrics {
     turns: Counter<u64>,
     agent_build: Gauge<u64>,
     versions: std::sync::Mutex<Vec<String>>,
+    prices: Option<crate::prices::Book>,
+    estimated: Counter<f64>,
+    unpriced: Counter<u64>,
     tokens: Counter<u64>,
     reported: Counter<u64>,
     unclassified: Counter<u64>,
@@ -46,7 +49,7 @@ pub struct Metrics {
     capacity: Gauge<u64>,
 }
 impl Metrics {
-    pub fn new(m: &Meter, quota_ttl: Option<u64>) -> Self {
+    pub fn new(m: &Meter, quota_ttl: Option<u64>, prices: Option<crate::prices::Book>) -> Self {
         let counter = |name, unit| m.u64_counter(name).with_unit(unit).build();
         let gauge = |name, unit| m.u64_gauge(name).with_unit(unit).build();
         gauge("ai_exporter_start_time_seconds", "s").record(now(), &[]);
@@ -63,6 +66,12 @@ impl Metrics {
             turns: counter("ai_turns", "{turn}"),
             agent_build: gauge("ai_agent_build_info", "1"),
             versions: std::sync::Mutex::default(),
+            prices,
+            estimated: m
+                .f64_counter("ai_estimated_cost_usd")
+                .with_unit("USD")
+                .build(),
+            unpriced: counter("ai_unpriced_tokens", "{token}"),
             tokens: counter("ai_tokens", "{token}"),
             reported: counter("ai_reported_tokens", "{token}"),
             unclassified: counter("ai_unclassified_tokens", "{token}"),
@@ -209,12 +218,21 @@ impl Metrics {
             self.event.record(*last, std::slice::from_ref(&label))
         }
         let model = KeyValue::new("model", u.model.name());
+        let rate = self
+            .prices
+            .as_ref()
+            .and_then(|b| b.rate(agent, u.model, u.time));
+        let mut unpriced = u.tokens.unclassified.unwrap_or(0);
         for (kind, n) in u.tokens.classified() {
             if let Some(n) = n {
-                self.tokens.add(
-                    if live { n } else { 0 },
-                    &[label.clone(), model.clone(), KeyValue::new("type", kind)],
-                );
+                let labels = [label.clone(), model.clone(), KeyValue::new("type", kind)];
+                self.tokens.add(if live { n } else { 0 }, &labels);
+                match rate.and_then(|r| r.estimate(kind, n)) {
+                    Some(nano) => self
+                        .estimated
+                        .add(if live { nano as f64 / 1e9 } else { 0.0 }, &labels),
+                    None => unpriced += n,
+                }
             }
         }
         if live && u.tokens.unclassified.is_some_and(|n| n > 0) {
@@ -222,6 +240,9 @@ impl Metrics {
                 .add(1, std::slice::from_ref(&label));
         }
         let labels = [label, model];
+        if self.prices.is_some() && live && unpriced > 0 {
+            self.unpriced.add(unpriced, &labels)
+        }
         if let Some(n) = u.tokens.reported {
             self.reported.add(if live { n } else { 0 }, &labels);
         }

@@ -536,3 +536,41 @@ fn retention_holds_pending_and_suppresses_copies_only_in_scope() {
     assert_eq!(run(root, &args, &action)["held_pending"], 1);
     assert_eq!(run(root, &args, &["report"])["total"]["tokens"], 1080);
 }
+
+#[test]
+fn offline_rates_are_effective_dated_and_separate_from_usage() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let rates = include_str!("../examples/prices.toml");
+    private(root, "prices", rates);
+    fs::write(
+        root.join("R"),
+        row("R", START, 80) + &row("S", START, 10).replace("demo", "PRIVATE"),
+    )
+    .unwrap();
+    run(root, &[], &["import", "--claude", "R"]);
+    let report = || run(root, &[], &["report", "--prices", "prices"]);
+    let original = report();
+    assert_eq!(original["total"]["tokens"], 2090);
+    assert_eq!(original["total"]["estimated_nano_usd"], 2150000);
+    assert_eq!(original["total"]["unpriced_tokens"], 1010);
+    let revised = rates
+        .replace("version = 1", "version = 2")
+        .replace("output = 12500", "output = 0");
+    private(root, "prices", &revised);
+    assert_eq!(report()["total"]["estimated_nano_usd"], 1150000);
+    private(root, "prices", &rates.replace("4102444800", "1772949600"));
+    assert_eq!(report()["total"]["estimated_nano_usd"], Value::Null);
+    assert_eq!(report()["total"]["unpriced_tokens"], 2090);
+    let duplicate = format!(
+        "{rates}\n[[rates]]{}",
+        rates.split_once("[[rates]]").unwrap().1
+    );
+    private(root, "prices", &duplicate);
+    assert!(
+        !command(root, &[], &["report", "--prices", "prices"])
+            .status
+            .success()
+    );
+    assert_eq!(run(root, &[], &["verify"])["tokens"], 2090);
+}
