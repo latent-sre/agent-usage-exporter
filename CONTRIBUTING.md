@@ -43,6 +43,16 @@ The [dependency policy](deny.toml) covers the application and its locked depende
 
 The [GitHub Actions workflow](.github/workflows/verify.yml) runs on PRs targeting `main`, pushes to `main`, version tags matching `v*`, manual dispatch and a weekly schedule. It uses GitHub-hosted Linux amd64 runners and the [pinned Rust toolchain](rust-toolchain.toml). The workflow has read-only repository access. It needs no provider credentials or registry login.
 
+Every PR reports the required `Verify and package` check. Pushing another commit to the same PR cancels the superseded run. The [scope check](ci/pr-scope) compares the proposed merge with its base, including both sides of renames.
+
+| Changes | Checks |
+|---|---|
+| Only Markdown at the root or under `docs/`, the example README or PR template | `git diff --check` for whitespace errors and conflict markers |
+| Rust files under `src/` or `tests/`, optionally with those docs | Lint, dependency and license checks, formatting, Clippy, Rust documentation and tests |
+| Other changes, including build files, CI, dependencies, toolchains, or an unavailable base | Full verification, packaging, image smoke test and build metadata |
+
+All non-PR events run the full workflow. Cargo caches dependency downloads by operating system, architecture, toolchain and application lockfile. Each run compiles from source.
+
 1. [Linting](ci/lint) and [Rust verification](ci/verify) run the developer checks above.
 2. [Packaging](ci/package-linux-amd64) repeats the tests in release mode for musl. It builds a single-layer Docker archive from that executable using umoci and Skopeo, then verifies the platform, unprivileged user, entrypoint, revision and binary bytes. The hosted job loads the archive in Docker and runs the version command with a read-only filesystem and networking disabled.
 3. [Build metadata](ci/build-metadata) uses Syft to inventory the application lockfile, including development and platform-specific dependencies. It excludes the separate trial graphs. The unsigned provenance file identifies the source revision, workflow run, compiler, target and artifact digests.
