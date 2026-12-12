@@ -83,7 +83,7 @@ impl Metrics {
             delivered: gauge("ai_exporter_last_success_timestamp_seconds", "s"),
         }
     }
-    pub fn enable_source(&self, agent: Agent, native: bool) {
+    pub fn enable_source(&self, agent: Agent, native: bool, file: bool) {
         let labels = [KeyValue::new("agent", agent.name())];
         let enabled = |feature: &'static str, on| {
             self.enabled.record(
@@ -93,10 +93,10 @@ impl Metrics {
         };
         enabled("tokens", true);
         enabled("quota", agent == Agent::Codex && self.quota.is_some());
-        enabled("sessions", agent == Agent::Codex);
-        enabled("turns", agent == Agent::Codex);
-        enabled("native_otlp", native && agent == Agent::Claude);
-        if agent == Agent::Codex {
+        enabled("sessions", file && agent == Agent::Codex);
+        enabled("turns", file && agent == Agent::Codex);
+        enabled("native_otlp", native);
+        if file && agent == Agent::Codex {
             self.sessions.add(0, &labels);
             self.turns.add(0, &labels);
         }
@@ -156,7 +156,7 @@ impl Metrics {
         let labels = [KeyValue::new("agent", agent.name())];
         self.tracked.record(tracked, &labels);
         self.discovered.record(discovered, &labels);
-        if !(native && agent == Agent::Claude) {
+        if !native {
             self.feature(agent, "tokens", up && valid)
         }
         if !up && agent == Agent::Codex {

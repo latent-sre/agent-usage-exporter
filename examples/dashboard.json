@@ -84,6 +84,14 @@
       "datasource": {"type": "prometheus", "uid": "agent-prom"},
       "targets": [{"refId": "A", "expr": "ai_turns_total", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
       "options": {"graphMode": "none", "textMode": "value_and_name"}
+    },
+    {
+      "id": 11, "type": "stat", "title": "Native subtotals · already included in usage",
+      "description": "Only available with native inclusive streams. Never add to classified or reported totals.",
+      "gridPos": {"x": 0, "y": 23, "w": 12, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_included_tokens_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{model}} · {{type}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"}
     }
   ]
 }

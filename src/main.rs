@@ -6,6 +6,7 @@
 
 mod access;
 mod config;
+mod mapping;
 mod metrics;
 mod output;
 mod provider;
@@ -119,7 +120,8 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     let access = args.validate()?;
     let paths = args.inputs.paths();
     let ports = [args.receive_http, args.receive_grpc];
-    let native = access.receiver.is_some();
+    let mapping = args.native_mapping.unwrap_or_default();
+    let native = access.receiver.map(|_| mapping.agent());
     let mut state = State::open(&args.state_dir).await.map_err(
         |_| "Cannot open private state. Check ownership, permissions, schema and writer lock.",
     )?;
@@ -169,9 +171,10 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     ));
     let mut servers = tokio::task::JoinSet::new();
     if let Some(auth) = access.receiver {
-        metrics.enable_source(Agent::Claude, true);
+        metrics.enable_source(mapping.agent(), true, false);
         receiver::start(
             ports,
+            mapping,
             auth,
             state.secret,
             &meter,
@@ -189,7 +192,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
         metrics.enable_destination("grpc", args.queue_points)
     }
     for source in &sources {
-        metrics.enable_source(source.agent(), native);
+        metrics.enable_source(source.agent(), native == Some(source.agent()), true);
         if let Some(version) = source.version() {
             metrics.version(source.agent(), version)
         }
@@ -245,7 +248,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             for source in sources.iter_mut().filter(|s| s.agent() == agent) {
                 enabled = true;
                 match source
-                    .poll(&mut state, &metrics, !(native && agent == Agent::Claude))
+                    .poll(&mut state, &metrics, native != Some(agent))
                     .await
                 {
                     Ok(ready) => {
@@ -262,7 +265,14 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             }
             if enabled {
                 usable &= healthy;
-                metrics.health(agent, healthy, valid, discovered, tracked, native)
+                metrics.health(
+                    agent,
+                    healthy,
+                    valid,
+                    discovered,
+                    tracked,
+                    native == Some(agent),
+                )
             }
         }
         ready.store(usable, Ordering::Relaxed);

@@ -599,6 +599,17 @@ async fn native_writer_authenticated_replay_and_overlap() {
     assert_eq!(
         post()
             .bearer_auth(&token)
+            .header("content-encoding", "gzip")
+            .body("PRIVATE")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        415
+    );
+    assert_eq!(
+        post()
+            .bearer_auth(&token)
             .body(vec![255; 300000])
             .send()
             .await
@@ -733,6 +744,39 @@ async fn native_writer_authenticated_replay_and_overlap() {
             r#"ai_tokens_total{agent="claude",model="demo",type="output"} 160"#,
             r#"ai_exporter_metrics_rejected_total{reason="invalid",source="otlp"} 3"#,
         ])
+        .await;
+    let (a, b) = tokio::join!(send(delta(6, 8)), send(delta(6, 8)));
+    assert!(a.partial_success.is_none() && b.partial_success.is_none());
+    assert!(send(delta(4, 6)).await.partial_success.is_some());
+    server
+        .expect(&[
+            r#"ai_tokens_total{agent="claude",model="demo",type="output"} 240"#,
+            r#"ai_otlp_interval_gaps_total{transport="http"} 1"#,
+        ])
+        .await;
+    for (offset, count, expected) in [(0, 513, 513), (0, 512, 0), (512, 512, 4)] {
+        let mut batch = delta(6, 8);
+        let Some(Data::Sum(sum)) = &mut batch.resource_metrics[0].scope_metrics[0].metrics[0].data
+        else {
+            panic!()
+        };
+        let point = sum.data_points.remove(0);
+        sum.data_points = (offset..offset + count)
+            .map(|i| {
+                let mut p = point.clone();
+                p.attributes[0].value.as_mut().unwrap().value =
+                    Some(StringValue(format!("PRIVATE-{i}")));
+                p
+            })
+            .collect();
+        let ack = send(batch).await;
+        assert_eq!(
+            ack.partial_success.map_or(0, |p| p.rejected_data_points),
+            expected
+        );
+    }
+    server
+        .expect(&[r#"ai_tokens_total{agent="claude",model="demo",type="output"} 81840"#])
         .await;
 }
 
@@ -1109,4 +1153,121 @@ async fn malformed_quota_does_not_hide_valid_tokens() {
         ])
         .await;
     assert!(!body.contains("ai_agent_build_info") && !body.contains("ai_quota_"));
+}
+
+#[tokio::test]
+async fn explicit_native_mappings_require_matching_shape_and_unit() {
+    use opentelemetry_proto::tonic::metrics::v1::{Histogram, HistogramDataPoint};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    for mapping in ["codex", "genai-agy"] {
+        let dir = tempdir().unwrap();
+        let token = blake3::hash(&getrandom::u64().unwrap().to_le_bytes())
+            .to_hex()
+            .to_string();
+        let auth = dir.path().join("auth");
+        fs::write(&auth, &token).unwrap();
+        fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        drop(listener);
+        let server = Server::start(
+            dir.path(),
+            &[
+                "--native-mapping",
+                mapping,
+                "--receive-http",
+                &port,
+                "--receiver-token-file",
+                "auth",
+            ],
+        );
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let send = |batch: &Batch| {
+            let r = client
+                .post(format!("http://127.0.0.1:{port}/v1/metrics"))
+                .header("content-type", "application/x-protobuf")
+                .bearer_auth(&token)
+                .body(batch.encode_to_vec());
+            async move {
+                let b = r
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                assert!(!b.windows(7).any(|s| s == b"PRIVATE"));
+                Ack::decode(b).unwrap().partial_success.is_none()
+            }
+        };
+        let start = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let mut batch = native(start, start + 1, 80, AggregationTemporality::Delta);
+        assert!(!send(&batch).await);
+        let metric = &mut batch.resource_metrics[0].scope_metrics[0].metrics[0];
+        let Some(Data::Sum(sum)) = &mut metric.data else {
+            panic!()
+        };
+        let point = &mut sum.data_points[0];
+        let expected = if mapping == "codex" {
+            metric.name = "codex.turn.token_usage".into();
+            point.attributes[2].key = "token_type".into();
+            metric.data = Some(Data::Histogram(Histogram {
+                data_points: vec![HistogramDataPoint {
+                    attributes: point.attributes.clone(),
+                    start_time_unix_nano: start,
+                    time_unix_nano: start + 1,
+                    count: 2,
+                    sum: Some(80.),
+                    bucket_counts: vec![1, 1],
+                    explicit_bounds: vec![35.],
+                    ..Default::default()
+                }],
+                aggregation_temporality: AggregationTemporality::Delta as i32,
+            }));
+            r#"ai_tokens_total{agent="codex",model="demo",type="output_inclusive"} 80"#
+        } else {
+            metric.name = "gen_ai.client.inference.usage.output_tokens".into();
+            point.attributes[1].key = "gen_ai.response.model".into();
+            point.attributes[2].key = "agent".into();
+            r#"ai_tokens_total{agent="agy",model="demo",type="output_inclusive"} 80"#
+        };
+        assert!(!send(&batch).await);
+        batch.resource_metrics[0].scope_metrics[0].metrics[0].unit = if mapping == "codex" {
+            String::new()
+        } else {
+            "{token}".into()
+        };
+        if mapping == "codex" {
+            for malformed in 0..4 {
+                let mut bad = batch.clone();
+                let Some(Data::Histogram(h)) =
+                    &mut bad.resource_metrics[0].scope_metrics[0].metrics[0].data
+                else {
+                    panic!()
+                };
+                let p = &mut h.data_points[0];
+                match malformed {
+                    0 => p.sum = None,
+                    1 => p.count = 1,
+                    2 => p.sum = Some(80.5),
+                    _ => p.attributes.push(p.attributes[2].clone()),
+                }
+                assert!(!send(&bad).await);
+            }
+        }
+        assert!(send(&batch).await && send(&batch).await);
+        let body = server
+            .expect(&[
+                expected,
+                r#"ai_otlp_duplicate_points_total{transport="http"} 1"#,
+            ])
+            .await;
+        assert!(!body.contains("ai_turns_total{"));
+    }
 }

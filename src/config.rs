@@ -91,10 +91,13 @@ pub struct Serve {
     #[arg(long, default_value_t = 300)]
     #[schemars(range(min = 1, max = 86400))]
     pub quota_ttl: u64,
-    /// Select native Claude token sums over loopback OTLP HTTP/protobuf.
+    /// Select one token writer. Other native instruments are rejected.
+    #[arg(long, value_enum)]
+    pub native_mapping: Option<crate::mapping::Mapping>,
+    /// Receive loopback OTLP HTTP/protobuf.
     #[arg(long, requires = "receiver_token_file")]
     pub receive_http: Option<u16>,
-    /// Select native Claude token sums over loopback OTLP gRPC.
+    /// Receive loopback OTLP gRPC.
     #[arg(long, requires = "receiver_token_file")]
     pub receive_grpc: Option<u16>,
     /// Private file containing the receiver bearer token.
@@ -117,6 +120,7 @@ impl Default for Serve {
             quota_ttl: 300,
             otlp_http: None,
             otlp_grpc: None,
+            native_mapping: None,
             receive_http: None,
             receive_grpc: None,
             receiver_token_file: None,
@@ -193,7 +197,9 @@ impl Serve {
             return Err("Unsupported config version or out-of-range collection limits.");
         }
         let native = self.receive_http.is_some() || self.receive_grpc.is_some();
-        if native != self.receiver_token_file.is_some() {
+        if native != self.receiver_token_file.is_some()
+            || (!native && self.native_mapping.is_some())
+        {
             return Err("Select receiver ports and a private receiver token together.");
         }
         let mut used = vec![self.port];
@@ -246,9 +252,13 @@ impl Serve {
         let access = self.validate()?;
         let mut ok = true;
         println!(
-            "config valid=true scrape_auth={} native_claude={}",
+            "config valid=true scrape_auth={} native_writer={}",
             access.scrape.is_some(),
-            access.receiver.is_some()
+            access.receiver.map_or("disabled", |_| self
+                .native_mapping
+                .unwrap_or_default()
+                .agent()
+                .name())
         );
         let state = match std::fs::symlink_metadata(&self.state_dir) {
             Ok(m)

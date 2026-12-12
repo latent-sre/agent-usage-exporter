@@ -165,7 +165,7 @@ otelcol.exporter.otlp "to_grpc" {{
         auth = work / "auth"
         auth.touch(mode=0o600)
         auth.write_text(token)
-        receiver = f'receive_http = {rh}\nreceive_grpc = {rg}\nreceiver_token_file = "auth"\n'
+        receiver = f'native_mapping = "{args.native}"\nreceive_http = {rh}\nreceive_grpc = {rg}\nreceiver_token_file = "auth"\n'
         (work / "sender.yml").write_text(f"""receivers:
   otlp:
     protocols:
@@ -220,6 +220,8 @@ otelcol.exporter.otlp "input_grpc" {{
         else:
             start("sender.log", "otelcol", "--config=sender.yml", DEMO_TOKEN=token)
 
+    codex_native = args.native == "codex"
+
     def native(live):
         points = []
         end = str(time.time_ns())
@@ -230,9 +232,20 @@ otelcol.exporter.otlp "input_grpc" {{
                                startTimeUnixNano=str(origin), timeUnixNano=end))
         metric = dict(name="claude_code.token.usage", unit="tokens",
                       sum=dict(isMonotonic=True, aggregationTemporality=2, dataPoints=points))
+        if codex_native:
+            points = []
+            for kind, delta in [("input", 1000), ("output", 80), ("total", 1080),
+                                ("cached_input", 600), ("reasoning_output", 30), ("cache_write_input", 0)]:
+                attrs = [dict(key=k, value=dict(stringValue=v)) for k, v in
+                         [("model", "gpt-5"), ("token_type", kind)]]
+                points.append(dict(attributes=attrs, count="3" if live else "1",
+                                   sum=120 + (delta if live else 0),
+                                   startTimeUnixNano=str(origin), timeUnixNano=end))
+            metric = dict(name="codex.turn.token_usage",
+                          histogram=dict(aggregationTemporality=2, dataPoints=points))
         batch = dict(resourceMetrics=[dict(scopeMetrics=[dict(metrics=[metric])])])
         wait(lambda: read(f"http://{LOCAL}:{ingest}/v1/metrics", batch), "sender")
-        target = 16 if live else 8
+        target = len(points) * (4 if live else 2)
         wait(lambda: f'ai_exporter_metrics_received_total{{source="otlp"}} {target}' in read(metrics, token=scrape_token).splitlines(),
              "matched native input on both transports")
 
@@ -303,7 +316,8 @@ conversation = "demo"
         print(json.dumps(dict(type="turn_context", payload=dict(model="gpt-5"))), file=out)
         print(json.dumps(fixture(0, 120)[1]), file=out)
     # Warm up a previously absent Codex series, then measure the next 80.
-    append(fixture(0, 121))
+    if not codex_native:
+        append(fixture(0, 121))
     dashboard = wait(lambda: json.loads(read(ui + "/api/dashboards/uid/agent-live"))["dashboard"],
                      "provisioned dashboard")
     queries = {p["id"]: p["targets"][0]["expr"] for p in dashboard["panels"]}
@@ -360,12 +374,17 @@ conversation = "demo"
             ("agy", "unknown", "output_inclusive")]
     codex_key = ("codex", "gpt-5", None)
     start_time = time.monotonic()
-    check(1, "ai_tokens", dict(zip(keys, [0, 0, 0, 0, 0, 0, 1, 0, 0], strict=True)))
-    check(6, "ai_reported_tokens", {codex_key: 1})
-    check(7, "ai_unclassified_tokens", {codex_key: 0})
+    if codex_native:
+        keys[4:8] = [("codex", "gpt-5", "input_inclusive"), ("codex", "gpt-5", "output_inclusive")]
+        check(1, "ai_tokens", dict.fromkeys(keys, 0))
+        check(6, "ai_reported_tokens", {codex_key: 0})
+    else:
+        check(1, "ai_tokens", dict(zip(keys, [0, 0, 0, 0, 0, 0, 1, 0, 0], strict=True)))
+        check(6, "ai_reported_tokens", {codex_key: 1})
+        check(7, "ai_unclassified_tokens", {codex_key: 0})
     start_time = time.monotonic()
-    append(fixture(1, 201))
-    append(fixture(1, 201))
+    append(fixture(1, 200 if codex_native else 201))
+    append(fixture(1, 200 if codex_native else 201))
     reset = int(time.time()) + 3600
     quota = dict(type="event_msg", timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                  payload=dict(type="token_count", rate_limits=dict(
@@ -373,21 +392,29 @@ conversation = "demo"
                      secondary=dict(used_percent=25, window_minutes=300, resets_at=reset))))
     with sources[1].open("a") as out:
         for _ in range(2):
-            print(json.dumps(codex(total_tokens=1738)), file=out)
+            if not codex_native:
+                print(json.dumps(codex(total_tokens=1738)), file=out)
             print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete", turn_id="demo"))), file=out)
             print(json.dumps(quota), file=out)
     if args.native:
         native(True)
-    check(1, "ai_tokens", dict(zip(keys, [400, 600, 25, 80, 400, 600, 51, 30, 31], strict=True)))
-    check(6, "ai_reported_tokens", {codex_key: 1118})
-    check(7, "ai_unclassified_tokens", {codex_key: 37})
+    if codex_native:
+        check(1, "ai_tokens", dict(zip(keys, [400, 600, 25, 80, 1000, 80, 31], strict=True)))
+        check(6, "ai_reported_tokens", {codex_key: 1080})
+        check(11, "ai_included_tokens", {("codex", "gpt-5", kind): n for kind, n in
+                                         [("cache_read", 600), ("cache_write", 0), ("reasoning", 30)]})
+    else:
+        check(1, "ai_tokens", dict(zip(keys, [400, 600, 25, 80, 400, 600, 51, 30, 31], strict=True)))
+        check(6, "ai_reported_tokens", {codex_key: 1118})
+        check(7, "ai_unclassified_tokens", {codex_key: 37})
     check(8, "ai_quota_remaining_ratio", {
         ("codex", "primary", "local", "weekly"): 0.35,
         ("codex", "secondary", "local", "five_hour"): 0.75,
     }, ("agent", "bucket", "scope", "window"), gauge=True)
     check(9, "ai_sessions_started", {("codex",): 1}, ("agent",))
     check(10, "ai_turns", {("codex",): 1}, ("agent",))
-    print("Verified Claude +1105, Codex +1117 (37 unclassified), agy +31", ui + "/d/agent-live", flush=True)
+    amount = "1080" if codex_native else "1117 (37 unclassified)"
+    print(f"Verified Claude +1105, Codex +{amount}, agy +31", ui + "/d/agent-live", flush=True)
     if args.hold:
         input("Press Enter to stop the temporary stack. ")
 
@@ -397,7 +424,7 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, default=HERE.parent / "target/release/ai-exporter")
     parser.add_argument("--grafana-home", type=Path, required=True)
     parser.add_argument("--alloy", action="store_true")
-    parser.add_argument("--native", action="store_true")
+    parser.add_argument("--native", nargs="?", const="claude", choices=["claude", "codex"])
     parser.add_argument("--hold", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
