@@ -1,6 +1,8 @@
 //! Offline history. No path from these transactions to the live SDK instruments.
 mod changes;
 pub use changes::{Correct, Sync};
+mod recovery;
+pub use recovery::{Backup, Migrate, Retention};
 mod report;
 mod store;
 use crate::{
@@ -37,6 +39,16 @@ struct Fact {
     task: Option<String>,
     deleted: bool,
     span: Option<crate::tokens::Span>,
+}
+
+impl Fact {
+    fn suppress(&mut self) {
+        self.deleted = true;
+        self.tokens = Tokens::default();
+        self.project = None;
+        self.task = None;
+        self.model = Model::Unknown;
+    }
 }
 
 #[derive(clap::Args)]

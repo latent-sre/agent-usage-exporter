@@ -19,3 +19,20 @@ initdb -D "$work/data" --no-locale -E UTF8 -U trial --auth-local=trust --auth-ho
 pg_ctl -D "$work/data" -l "$work/log" -o "-c listen_addresses='' -c unix_socket_permissions=0700 -k $work" -w start
 printf 'postgresql://trial@localhost:5432/postgres?host=%s\n' "$work" >"$work/url"
 AUE_TEST_POSTGRES_FILE="$work/url" cargo test --locked --test history -- --ignored
+
+# The temporary cluster belongs only to this test. An older recipient must
+# refuse the revision without losing local evidence or acknowledging a batch.
+export PGUSER=trial PGHOST="$work" PGPORT=5432 PGDATABASE=postgres
+openssl rand -hex 32 > "$work/key"
+printf '%s\n' '{"type":"assistant","requestId":"synthetic","message":{"id":"r","usage":{"output_tokens":80}}}' > "$work/input"
+options=(--hybrid --key-file "$work/key" --postgres-file "$work/url" --installation a --account test --history-dir "$work/offline")
+exporter=target/debug/ai-exporter
+"$exporter" import "${options[@]}" --claude "$work/input"
+psql -X -v ON_ERROR_STOP=1 -c 'UPDATE aue_protocol SET version=0'
+if "$exporter" sync "${options[@]}"; then
+    echo 'Incompatible delivery protocol accepted' >&2
+    exit 1
+fi
+"$exporter" verify "${options[@]}" | python3 -c 'import json,sys; assert json.load(sys.stdin)["pending"]==1'
+psql -X -v ON_ERROR_STOP=1 -c 'UPDATE aue_protocol SET version=1'
+"$exporter" sync "${options[@]}" | python3 -c 'import json,sys; assert json.load(sys.stdin)["acknowledged"]==1'

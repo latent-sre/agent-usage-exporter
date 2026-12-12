@@ -238,6 +238,18 @@ impl Writer<'_> {
         let digest = fingerprint(self.secret, id, revision, &payload);
         let now = crate::now() as i64;
         let db = &mut *self.tx;
+        if !fact.deleted {
+            let suppressed: Option<i64> = sqlx::query_scalar(
+                "SELECT revision FROM aue_events WHERE scope=$1 AND event_id=$2 AND deleted=1",
+            )
+            .bind(self.scope)
+            .bind(id)
+            .fetch_optional(&mut *db)
+            .await?;
+            if suppressed.is_some() {
+                return Ok(Applied::Older);
+            }
+        }
         let insert = sqlx::query(
             "INSERT INTO aue_revisions VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
         )

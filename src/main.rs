@@ -68,6 +68,16 @@ enum Command {
     Correct(Box<history::Correct>),
     /// Drain a hybrid history outbox to its configured PostgreSQL account.
     Sync(Box<history::Sync>),
+    /// Check revision fingerprints, projections and pending deliveries.
+    Verify(Box<history::Storage>),
+    /// Snapshot the whole local history directory and verify the selected scope.
+    Backup(Box<history::Backup>),
+    /// Restore a snapshot into a separate empty history directory.
+    Restore(Box<history::Backup>),
+    /// Preview or copy normalized revisions between SQLite and PostgreSQL.
+    Migrate(Box<history::Migrate>),
+    /// Preview or enforce a cutoff on the selected account and optional project.
+    Retention(Box<history::Retention>),
     /// Show the agreement for the bundled TLS trust data.
     TrustDataLicense,
     /// Check explicitly selected JSONL files without reading their contents.
@@ -114,6 +124,10 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     let args = match command {
         Command::Correct(args)=>return args.run().await.map_err(|_|"Check event reference, current revision and correction."),
         Command::Sync(args)=>return args.run().await.map_err(|_|"Sync incomplete. Check hybrid settings, schema, receipts and destination. Retry to drain pending work."),
+        Command::Verify(args)=>return args.verify().await.map_err(|_|"History verification failed. Check the selected scope, schema and revision evidence."),
+        Command::Backup(args)|Command::Restore(args)=>return args.run().await.map_err(|_|"Snapshot failed. Use a private empty destination and verify source history."),
+        Command::Migrate(args)=>return args.run().await.map_err(|_|"Migration incomplete. Keep the original writer and compare the selected scopes before retrying."),
+        Command::Retention(args)=>return args.run().await.map_err(|_|"Retention failed. Check scope, storage space and pending deliveries."),
         Command::TrustDataLicense => {
             print!("{}", include_str!("history/webpki-roots.LICENSE"));
             return Ok(());

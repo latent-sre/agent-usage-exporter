@@ -380,3 +380,159 @@ fn full_outbox_rolls_back_the_batch_and_checkpoint() {
     );
     assert_eq!(run(root, &args, &["report"])["pending"], 2);
 }
+
+#[tokio::test]
+async fn scratch_restore_and_corruption_detection() {
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    replay(root, &[]);
+    let check = run(root, &[], &["verify"]);
+    assert_eq!(check["tokens"], 1090);
+    assert_eq!(check["revisions"], 2);
+    assert_eq!(check, run(root, &[], &["backup", "--to", "copy"]));
+    assert!(
+        !command(root, &[], &["backup", "--to", "copy"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        check,
+        run(
+            root,
+            &["--history-dir", "copy"],
+            &["restore", "--to", "scratch"]
+        )
+    );
+    let scratch = ["--history-dir", "scratch"];
+    assert_eq!(
+        run(root, &scratch, &["import", "--claude-root", "PRIVATE"])["rows"],
+        0
+    );
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(root.join("scratch/ledger.sqlite")),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE aue_events SET payload='PRIVATE'")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert!(!command(root, &scratch, &["verify"]).status.success());
+    sqlx::query("UPDATE aue_schema SET version=2")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert!(
+        !command(root, &scratch, &["import", "--claude", "outside"])
+            .status
+            .success()
+    );
+    let version: i64 = sqlx::query_scalar("SELECT version FROM aue_schema")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(version, 2);
+    assert_eq!(run(root, &[], &["verify"]), check);
+}
+
+#[test]
+#[ignore = "requires AUE_TEST_POSTGRES_FILE pointing to a disposable PostgreSQL database"]
+fn scoped_bidirectional_migration_and_pending_replay() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let mut store = vec![
+        "--postgres-file",
+        &uri,
+        "--account",
+        "one",
+        "--key-file",
+        "key",
+        "--installation",
+        "a",
+        "--hybrid",
+    ];
+    replay(root, &store);
+    let preview = run(root, &store, &["migrate", "--to", "postgres"]);
+    assert_eq!(preview["source"]["pending"], 2);
+    assert_eq!(preview["applied"], false);
+    let first = run(root, &store, &["migrate", "--to", "postgres", "--apply"]);
+    assert_eq!(first["matched"], true);
+    assert_eq!(
+        run(root, &store, &["migrate", "--to", "postgres", "--apply"])["matched"],
+        true
+    );
+    assert_eq!(run(root, &store, &["sync"])["acknowledged"], 2);
+    store.pop();
+    store[3] = "another";
+    run(root, &store, &["import", "--claude", "outside"]);
+    store[3] = "one";
+    let back = run(
+        root,
+        &store,
+        &[
+            "migrate",
+            "--to",
+            "sqlite",
+            "--apply",
+            "--history-dir",
+            "empty",
+        ],
+    );
+    assert_eq!(back["matched"], true);
+    assert_eq!(back["destination"]["tokens"], 1090);
+    assert_eq!(back["destination"]["events"], 1);
+    assert_eq!(back["destination"]["digest"], preview["source"]["digest"]);
+}
+
+#[test]
+fn retention_holds_pending_and_suppresses_copies_only_in_scope() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let local = ["--key-file", "key", "--account", "one"];
+    let import = [
+        "import",
+        "--claude",
+        "PRIVATE/request.jsonl",
+        "--project",
+        "alias",
+    ];
+    run(root, &local, &import);
+    run(
+        root,
+        &local,
+        &["import", "--claude", "outside", "--project", "other"],
+    );
+    let mut action = vec!["retention", "--before", "2026-03-09", "--project", "alias"];
+    assert_eq!(run(root, &local, &action)["eligible"], 1);
+    assert_eq!(run(root, &local, &["verify"])["events"], 2);
+    action.push("--apply");
+    assert_eq!(run(root, &local, &action)["discarded_revisions"], 1);
+    run(
+        root,
+        &local,
+        &["import", "--claude", "PRIVATE/subagents/copy.jsonl"],
+    );
+    let r = run(root, &local, &["verify"]);
+    assert_eq!(r["deletions"], 1);
+    assert_eq!(r["revisions"], 2);
+    assert_eq!(r["tokens"], 1990);
+    let args = [
+        "--postgres-file",
+        "offline",
+        "--key-file",
+        "key",
+        "--account",
+        "two",
+        "--hybrid",
+        "--installation",
+        "a",
+    ];
+    run(root, &args, &import);
+    assert_eq!(run(root, &args, &action)["held_pending"], 1);
+    assert_eq!(run(root, &args, &["report"])["total"]["tokens"], 1080);
+}

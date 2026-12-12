@@ -30,10 +30,7 @@ impl Correct {
         let mut fact: Fact = serde_json::from_str(&payload)?;
         let before = fact.tokens.clone();
         if self.delete {
-            fact.deleted = true;
-            fact.tokens = Tokens::default();
-            fact.project = None;
-            fact.task = None;
+            fact.suppress();
         } else if let Some(n) = self.output {
             let t = &mut fact.tokens;
             let field = t
