@@ -170,6 +170,31 @@ struct Header {
     created_at: Option<String>,
 }
 
+/// Recognize only the canonical prefix of large, non-accounting Codex rows.
+/// Unknown event types and unrecognized layouts stay on the error path.
+/// Never decode or retain the content body.
+pub fn oversized_content(agent: Agent, line: &[u8]) -> bool {
+    if agent != Agent::Codex {
+        return false;
+    }
+    const PAYLOAD: &[u8] = br#","payload":"#;
+    let prefix = &line[..line.len().min(512)];
+    let Some(end) = prefix.windows(PAYLOAD.len()).position(|w| w == PAYLOAD) else {
+        return false;
+    };
+    let mut header = prefix[..end].to_vec();
+    header.push(b'}');
+    let Ok(header) = serde_json::from_slice::<Header>(&header) else {
+        return false;
+    };
+    let payload = &prefix[end + PAYLOAD.len()..];
+    match header.kind.as_str() {
+        "response_item" => payload.starts_with(br#"{"type":""#),
+        "event_msg" => payload.starts_with(br#"{"type":"item_completed","#),
+        _ => false,
+    }
+}
+
 fn identity(s: Option<&str>) -> Option<&[u8]> {
     s.filter(|s| !s.trim().is_empty() && s.len() <= 512)
         .map(str::as_bytes)

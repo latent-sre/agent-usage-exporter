@@ -4,7 +4,7 @@ This development build targets Linux and an isolated single-user environment. It
 
 ## Try one increment
 
-From the repository root with rustup and a C toolchain, build with `cargo build --release --locked`. Run this in a shell and keep the printed temporary directory for the next step.
+From the repository root with rustup and a C toolchain, build with `cargo build --release --locked` and run `./ci/check-paths target/release/ai-exporter` for [build path privacy](../SECURITY.md#build-path-privacy). Run this in a shell and keep the printed temporary directory for the next step.
 
 ```sh
 work=$(mktemp -d)
@@ -114,7 +114,7 @@ The receivers limit messages to 256 KiB, process up to 512 points per request, r
 
 ## Recovery boundaries
 
-The reader examines at most 512 rows and 1 MiB plus one lookahead byte per source per pass. It waits for a newline and skips oversized rows through the next newline. SQLite commits the cursor, provider context and keyed BLAKE3 replay evidence together before any live credit. No raw source lines, identifiers or paths are stored. Running totals also have a session checkpoint so that a rotated Codex file missing an intermediate snapshot cannot lower its baseline. The streams table is added on first open. An older build will not maintain it. Back up private state with collection stopped before changing versions. Identity storage grows with the number of distinct records. Protect the database and its local key together.
+The reader examines at most 512 rows and 1 MiB plus one lookahead byte per source per pass. It waits for a newline and skips oversized rows through the next newline. For oversized Codex rows, the reader examines at most 512 bytes of the prefix to recognize response items and item-completed events. Those count as processed non-usage rows. Oversized token events and unrecognized prefixes still count as errors. The reader never interprets the skipped content as usage. SQLite commits the cursor, provider context and keyed BLAKE3 replay evidence together before any live credit. No raw source lines, identifiers or paths are stored. Running totals also have a session checkpoint so that a rotated Codex file missing an intermediate snapshot cannot lower its baseline. The streams table is added on first open. An older build will not maintain it. Back up private state with collection stopped before changing versions. Identity storage grows with the number of distinct records. Protect the database and its local key together.
 
 On upgrade, existing two-field Codex checkpoints still supply output and reasoning. Newly tracked fields need a baseline before their first increment. A missing field interrupts that field’s deltas. Its previous maximum survives restarts to reject stale observations. A copied Claude request with additional previously untracked fields can register a discrepancy against an old fingerprint without receiving fresh credit. Restore the pre-upgrade state backup if rolling back, as older readers cannot decode all newer checkpoint shapes.
 
@@ -132,6 +132,7 @@ Use a static musl build on Linux amd64 with rustup and musl-gcc available. Copy 
 ```sh
 rustup target add x86_64-unknown-linux-musl
 cargo build --locked --release --target x86_64-unknown-linux-musl
+./ci/check-paths target/x86_64-unknown-linux-musl/release/ai-exporter
 mkdir -p target/image
 cp Dockerfile .dockerignore target/x86_64-unknown-linux-musl/release/ai-exporter target/image/
 docker build --network=none -t ai-exporter:dev target/image

@@ -1557,3 +1557,47 @@ async fn quota_orders_snapshots_within_one_second() {
         &format!(r#"ai_quota_last_observation_timestamp_seconds{{agent="codex",bucket="primary",scope="local",window="weekly"}} {now}"#),
     ]).await;
 }
+
+#[tokio::test]
+async fn oversized_codex_content_does_not_mask_usage_failures() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    let header = r#"{"type":"session_meta","payload":{"id":"PRIVATE"}}"#;
+    let large = |kind: &str, payload: &str| {
+        format!(
+            r#"{{"timestamp":"2026-01-01T00:00:00Z","ordinal":1,"type":"{kind}","payload":{{"type":"{payload}","content":"{}"}}}}
+"#,
+            "PRIVATE".repeat(310_000)
+        )
+    };
+    fs::write(&path, format!("{header}\n{}", codex(120, 0))).unwrap();
+    let server = Server::start(dir.path(), &["--codex", "session"]);
+    server
+        .expect(&[r#"ai_collector_records_processed_total{agent="codex"} 2"#])
+        .await;
+    append(&path, &large("response_item", "message"));
+    append(&path, &large("event_msg", "item_completed"));
+    let valid = r#"ai_collector_feature_up{agent="codex",feature="tokens"} 1"#;
+    server
+        .expect(&[
+            r#"ai_collector_records_processed_total{agent="codex"} 4"#,
+            r#"ai_collector_parse_errors_total{agent="codex",reason="oversize"} 0"#,
+            valid,
+        ])
+        .await;
+    append(&path, &large("event_msg", "token_count"));
+    append(&path, &large("event_msg", "new_event"));
+    server
+        .expect(&[
+            r#"ai_collector_parse_errors_total{agent="codex",reason="oversize"} 2"#,
+            r#"ai_collector_feature_up{agent="codex",feature="tokens"} 0"#,
+        ])
+        .await;
+    append(&path, &codex(200, 0));
+    server
+        .expect(&[
+            valid,
+            r#"ai_tokens_total{agent="codex",model="unknown",type="output"} 80"#,
+        ])
+        .await;
+}
