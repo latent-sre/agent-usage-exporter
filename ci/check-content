@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Offline checks. Never import example scripts or fetch documentation links.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+python3 - <<'PY'
+import json
+import re
+import subprocess
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+root = Path.cwd()
+dashboard = json.loads(Path("examples/dashboard.json").read_text())
+if not dashboard.get("uid") or not isinstance(dashboard.get("panels"), list) or not dashboard["panels"]:
+    raise SystemExit("Expected a Grafana dashboard with a UID and panels")
+for script in Path("examples").rglob("*.py"):
+    compile(script.read_bytes(), str(script), "exec")
+
+# Check inline relative links and simple GitHub heading anchors used in this repo.
+names = subprocess.check_output(["git", "ls-files", "-z", "--", "*.md"]).decode()
+pages = {}
+for name in names.rstrip("\0").split("\0"):
+    path = (root / name).resolve()
+    if not path.is_relative_to(root):
+        raise SystemExit(f"Documentation link outside checkout: {name}")
+    pages[path] = re.sub(r"^```.*?^```", "", path.read_text(), flags=re.M | re.S)
+
+errors = []
+for path, text in pages.items():
+    for href in re.findall(r"\]\(([^)\s]+)\)", text):
+        link = urlsplit(href)
+        if link.scheme or link.netloc:
+            continue
+        target = (path.parent / unquote(link.path)).resolve() if link.path else path
+        if not target.is_relative_to(root) or not target.exists():
+            errors.append(f"{path.relative_to(root)}: missing target {href}")
+        elif link.fragment and target in pages:
+            headings = re.findall(r"^#+\s+(.+)$", pages[target], re.M)
+            anchors = {re.sub(r"[^\w -]", "", title.lower()).replace(" ", "-") for title in headings}
+            if unquote(link.fragment) not in anchors:
+                errors.append(f"{path.relative_to(root)}: missing heading {href}")
+if errors:
+    raise SystemExit("\n".join(errors))
+print("Dashboard, Python syntax and local Markdown links passed")
+PY
