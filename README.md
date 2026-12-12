@@ -4,6 +4,18 @@ A proposed local-first Rust application for understanding what AI coding agents 
 
 **Status — design stage.** This repository contains the v0.1 specification and the proposed v0.2 roadmap. There is no executable, container image or dashboard yet. Commands, settings, endpoints and metric names below are proposed interfaces. The project is private while the owner decides on licensing and a public name.
 
+## First milestone — see real usage in Grafana
+
+Start with one machine and one new turn in each of Claude Code, Codex and Antigravity CLI (`agy`). Verify the token deltas at the source, the exporter and the backend. Show the results by agent and model alongside collection freshness. An operator should be able to tell when a CLI is idle, unavailable or sending data we cannot interpret.
+
+```text
+Local usage records ──┐                          ┌─ /metrics → Alloy → Prometheus → Grafana
+                      ├─ filter → normalize ─────┤
+OTLP metrics ─────────┘                          └─ OTLP → independent collector
+```
+
+The [first export walkthrough](docs/telemetry.md) starts with a single counter and follows it through both outputs. It uses private local checkpoints and works without a shared database. The broader [v0.1 release plan](docs/roadmap.md) adds historical reporting, all three storage modes and operator tools once the live path is proven.
+
 ## What should I be able to do?
 
 - **On a laptop**, import existing Claude Code, Codex and Antigravity CLI (`agy`) history and inspect usage offline with one binary.
@@ -19,15 +31,7 @@ A proposed local-first Rust application for understanding what AI coding agents 
 | PostgreSQL | One shared database with direct writers | Durable ingestion pauses. Retained source files can be replayed. Live observations may be missed |
 | Hybrid | Local SQLite plus a shared PostgreSQL history | A local queue holds committed changes until delivery resumes, within a configured disk budget |
 
-OpenTelemetry metrics travel in **both directions** from the first release. Native CLI telemetry and passive file readers can operate together. Both feed the same privacy controls. A report counts each verified request once, even if an import, a live metric and a copied session all describe it.
-
-```text
-CLI records ──┐
-Quota data ───┼─→ filter → normalize ──┬─→ accounting → SQLite, PostgreSQL or both → CLI and API
-OTLP metrics ─┘                        └─→ live metrics → Prometheus scrape or OTLP
-                                                               ↓
-                                                     time series store → Grafana
-```
+OpenTelemetry metrics travel in **both directions** from the first milestone. A live measure uses one source at a time. The historical ledger counts identifiable requests separately so an import cannot inflate today's chart.
 
 ## Start here
 
@@ -42,5 +46,3 @@ OTLP metrics ─┘                        └─→ live metrics → Prometheus
 | What data can leave the machine? | [Privacy and security](SECURITY.md) |
 | Which designs have we compared? | [Research and open decisions](docs/decisions.md) |
 | How can I help? | [Contributing](CONTRIBUTING.md) |
-
-A good first test is to import the same synthetic session twice while replaying its OTLP counters. The report should still show one request. The live chart should show no traffic from the historical import. The user should be able to explain the difference.

@@ -14,4 +14,4 @@ Start with a workflow from the [v0.1 release plan](docs/roadmap.md) or the [v0.2
 
 Keep planned capabilities labeled. Link to a decision or contract instead of copying it. Record any compatibility break, migration, test command, expected result and actual result. For diagrams include a readable text explanation. Check relative links, Markdown rendering and parseable examples.
 
-There is no build or test harness yet. The first implementation should add reproducible offline fixture tests and document how to run them. See [open decisions](docs/decisions.md) before importing third-party code or granting distribution rights.
+There is no build or test harness yet. Start with the [first export walkthrough](docs/telemetry.md). Document how to reproduce the fixture offline, the expected delta and the observed numbers at both outputs. Keep real verification data on the operator’s machine. See [open decisions](docs/decisions.md) before importing third-party code or granting distribution rights.

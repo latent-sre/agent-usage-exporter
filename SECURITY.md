@@ -22,6 +22,10 @@ This is a design-stage project. These protections must be verified before shippi
 - Protect the local database, WAL, pending deliveries and backups with private file permissions. Use short-lived or externally managed secrets where available. Ensure deletion policies cover recovered backups and reconnecting peers.
 - Do not permit unrestricted SQL or arbitrary path lookups through the API. Keep diagnostic commands separate from changes to provider settings.
 
+## Deployment privacy
+
+Prove local-only operation with outbound access disabled. For personal use, enable each integration separately. For shared deployments, preview the exact normalized fields leaving the machine. A future aggregate-only profile should exclude per-user and per-session detail before transmission, including identifiers in diagnostics. Evaluate organization-managed policies separately. A privacy profile may further restrict the defaults.
+
 ## Release tests
 
 Inject unique synthetic markers into nested attributes, labels, payloads, filenames and errors. Inspect the resulting databases, queues, logs, diagnostic bundles, HTTP responses, Prometheus samples and decoded OTLP output. No marker may reach an unauthorized destination, including on rejected requests and crashes.

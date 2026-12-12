@@ -8,13 +8,23 @@ An individual developer needs to recover past activity and understand remaining 
 
 The agreed direction is Rust, first-release OpenTelemetry support, Claude Code, Codex, Antigravity CLI, Prometheus and Grafana, with SQLite, PostgreSQL or both. The detailed interfaces and performance targets are proposals. Team-wide comparisons, forecasting, agent routing and the usefulness of a bundled dashboard still need user trials.
 
+## Implementation order and boundaries
+
+Build one working export path before generalizing the application. Start with a read-only Claude Code source because the synthetic repeated-request case gives a precise expected delta. Add Codex and agy against that same output contract. The [walkthrough](telemetry.md) defines the proof. Run any parser comparisons against that example as part of implementation.
+
+The key trade-off is time to first useful data versus complete historical coverage. A live exporter can prove the current interval with bounded local state. A reliable lifetime report needs the [accounting](accounting.md) and [storage](storage.md) work later in v0.1. Label coverage in every preview. Avoid making the user install a shared database, sign in to another service or change inference paths just to see a chart.
+
+Keep the application focused on observation. Exclude inference proxying, automatic account switching, terminating agents, employee rankings, training on user data, arbitrary remote execution and replacement of general-purpose collectors. No mandatory cloud account or raw conversation retention.
+
 ## What prompted the design?
 
 A read-only feasibility check found repeated Claude records in distinct sessions with matching identifiers, timestamps and usage. Some within-file updates changed counts. Codex stored running totals and archived sessions separately. Antigravity records had cache-read counts above the reported input field. These observations motivate tests, and cannot establish universal provider behavior. No private records are part of this repository.
 
-Start with the [accounting example](accounting.md) and turn each finding into an independent synthetic case. Record formats and quota features vary by version. A previous [Codex fork accounting report](https://github.com/ccusage/ccusage/issues/897) offers another useful reproduction pattern.
+A subsequent metadata check found no obvious account field in the Claude and agy usage rows examined. Codex session metadata contained a creator identifier, which alone does not establish the payer. The sample also included a weekly primary quota and temporary utilization dips within a reset window. Capture these as synthetic cases and record support separately for discovery, token classes, model, identity, quota, tools, subagents, native signals and historical recovery by CLI version.
 
-## Alternatives to investigate before implementing parsers
+Use the [accounting example](accounting.md) to test historical corrections after live export works. Record formats and quota features vary by version. A previous [Codex fork accounting report](https://github.com/ccusage/ccusage/issues/897) offers another useful reproduction pattern.
+
+## Reader options to compare on the first export
 
 | Project | What it makes possible | Question to resolve |
 | --- | --- | --- |
@@ -32,7 +42,7 @@ Start with one binary and logical modules for discovery, adapters, normalization
 
 Evaluate Serde for typed records, rusqlite for local state, a PostgreSQL driver with verified TLS, Tokio and Axum for asynchronous I/O, clap for commands, a Prometheus encoder and the OpenTelemetry Rust ecosystem for OTLP. Compare maintenance, supported Rust versions, dependency footprint and platform builds before pinning. Do not assume that an exporter SDK implements a receiver.
 
-Prefer incremental polling initially. Evaluate filesystem notifications only if benchmarks expose a latency or I/O problem. Use bounded work per source and fair scheduling so one large archive cannot starve live collection.
+Prefer incremental polling initially. Prioritize active inputs, check recently closed files less often and reconcile archives separately. Measure the latency and I/O trade-off. Evaluate filesystem notifications only if benchmarks expose a latency or I/O problem. Use bounded work per source and fair scheduling so one large archive cannot starve live collection.
 
 ## Decisions still open
 

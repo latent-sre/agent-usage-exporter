@@ -2,7 +2,7 @@
 
 The first question a report must answer is “Where did this number come from?” A measurement can describe one request, an interval of activity, a snapshot of a shared limit, or a payment. Each requires a different calculation.
 
-## One example to implement first
+## Historical replay example
 
 Use these synthetic inputs in all three storage modes.
 
@@ -40,6 +40,20 @@ Assign one active source to each live measure per producer and interval. Record 
 
 Treat paths and formats as detection hints. Respect explicit roots and supported provider overrides. Select one reader for each overlapping source, including headless results and transcripts. Detect capability per installed version. Do not decrypt credentials or automate sign-in.
 
+## Account attribution
+
+Keep source discovery separate from billing identity. Record the evidence used for each association and its effective interval. A login change today cannot establish who paid for a session last month.
+
+| Evidence | Permitted interpretation |
+| --- | --- |
+| Verified | A provider identifier with a documented meaning identifies the account for this event |
+| Configured | An operator assigned an isolated profile or input root to an account |
+| Observed | The account was observed during this session. Record the applicable time range |
+| Inferred | A historical interval suggests an association. Require review before combining accounts |
+| Unknown | Keep usage in its local source scope. Exclude it from account-specific quotas and shared totals until resolved |
+
+Use opaque references. Keep unknown sources distinct across profiles. Treat conflicts as unresolved and support reassignment with a preview of the affected totals. Never drop anonymous activity from the local live view solely because the payer is unknown.
+
 ## Identity and corrections
 
 1. Partition data by a configured account namespace, provider and source kind. Keep CLI, model publisher, billing platform, model revision, subscription, workload, host and project separate. The same model can be billed by different services.
@@ -57,6 +71,16 @@ Report provenance (observed, calculated or estimated), reconciliation status and
 Store effective-dated, offline pricing by provider, model, tier, unit and currency. Use exact decimal or scaled integer amounts with explicit rounding. Preserve original currency and require an explicit exchange rate to combine currencies. Support operator overrides and separate subscription fees, additional charges, credits and API-equivalent value. An illustrative $3,000 estimate on a $200 subscription yields a 15× ratio. It cannot establish $2,800 in cash savings.
 
 Quota identity includes account, provider bucket, window and reset boundary. Show remaining amounts in their native units when a denominator is unavailable. Reject older observations superseded by a reset. Track independent five-hour, weekly and model-specific limits only where reported. Never derive a missing quota from local tokens.
+
+Use the reported duration and reset time to label a window. A field called `primary` can describe seven days. Preserve same-window decreases and conflicting readings as observations. Test a short dip followed by recovery, a real correction and a reset independently. A dip alone cannot prove replenishment.
+
+## Audit and reconciliation
+
+Reserve an optional opaque task association in v0.1. A task can span machines, agents, sessions and days. Association changes grouping only. Keep task keys and project names out of metric labels by default.
+
+For a parser, identity or pricing correction, preview the period, affected event count and before/after quantities and amounts. Save the import manifest, versions, reason and correction revision using only retained safe evidence. Reproduce a prior report or state which missing evidence prevents that. A historical revision must not become new live consumption.
+
+For later provider reconciliation, compare only compatible accounts, products, units and intervals. Preserve provider totals, local records and unexplained differences separately. A cloud session missing from local history could explain a difference. Leave its machine attribution unknown.
 
 ## Diagnostics
 
