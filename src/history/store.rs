@@ -273,15 +273,27 @@ impl Writer<'_> {
         let now = crate::now() as i64;
         let db = &mut *self.tx;
         if !fact.deleted {
-            let suppressed: Option<i64> = sqlx::query_scalar(
-                "SELECT revision FROM aue_events WHERE scope=$1 AND event_id=$2 AND deleted=1",
+            let current: Option<(i64, i64, String, String)> = sqlx::query_as(
+                "SELECT deleted,revision,digest,payload FROM aue_events WHERE scope=$1 AND event_id=$2",
             )
             .bind(self.scope)
             .bind(id)
             .fetch_optional(&mut *db)
             .await?;
-            if suppressed.is_some() {
-                return Ok(Applied::Older);
+            if let Some((deleted, rev, prior_digest, prior_payload)) = current {
+                if deleted != 0 {
+                    return Ok(Applied::Older);
+                }
+                if rev == revision && prior_digest != digest {
+                    // Annotations belong to the first accepted copy. Compare
+                    // every other field and keep the full stored digest intact.
+                    let mut prior: Fact = serde_json::from_str(&prior_payload)?;
+                    prior.project.clone_from(&fact.project);
+                    prior.task.clone_from(&fact.task);
+                    if serde_json::to_string(&prior)? == payload {
+                        return Ok(Applied::Repeat);
+                    }
+                }
             }
         }
         let insert = sqlx::query(
