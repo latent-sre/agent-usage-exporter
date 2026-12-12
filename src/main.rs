@@ -10,6 +10,7 @@ mod provider;
 mod reader;
 mod receiver;
 mod state;
+mod tokens;
 
 use axum::{Router, routing::get};
 use clap::{Args, Parser, Subcommand};
@@ -101,10 +102,10 @@ struct Serve {
     otlp_grpc: Option<u16>,
     #[arg(long,default_value_t=5000,value_parser=clap::value_parser!(u64).range(100..=60000))]
     export_ms: u64,
-    /// Select native Claude output sums over loopback OTLP HTTP/protobuf.
+    /// Select native Claude token sums over loopback OTLP HTTP/protobuf.
     #[arg(long, requires = "receiver_token_file")]
     receive_http: Option<u16>,
-    /// Select native Claude output sums over loopback OTLP gRPC.
+    /// Select native Claude token sums over loopback OTLP gRPC.
     #[arg(long, requires = "receiver_token_file")]
     receive_grpc: Option<u16>,
     /// Private file containing the receiver bearer token.
