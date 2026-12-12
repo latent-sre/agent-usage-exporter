@@ -4,6 +4,8 @@ A local-first Rust application for understanding what AI coding agents consume, 
 
 **Development preview.** [Build and run the local exporter](docs/preview.md) with synthetic Claude Code, Codex and Antigravity CLI JSONL. The binary serves Prometheus and sends OTLP over HTTP/protobuf and gRPC. Both transports accept authenticated Claude sums, Codex histograms or explicit GenAI counter mappings. Try the [private history preview](docs/history.md) for offline imports, reports and shared storage tests. Use the [disposable stack](examples/README.md) to check the live Grafana panel. The broader workflows below are planned. See [roadmap progress](docs/roadmap.md) for evidence and limits. The project is private pending licensing and a public name.
 
+For a login-free first run, use `cargo run --locked --release -- demo`. The [synthetic month](examples/README.md#try-the-synthetic-month) also supports a retained private dataset for reports and a live dashboard.
+
 ## First milestone — see real usage in Grafana
 
 Start with one machine and one new turn in each of Claude Code, Codex and Antigravity CLI (`agy`). Verify the token deltas at the source, the exporter and the backend. Show the results by agent and model alongside collection freshness. An operator should be able to tell when a CLI is idle, unavailable or sending data we cannot interpret.

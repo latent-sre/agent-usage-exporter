@@ -88,74 +88,90 @@ impl Sync {
         if local.scope != remote.scope || local.installation != remote.installation {
             return Err("scope changed".into());
         }
-        let mut count = 0;
-        let mut duplicates = 0;
-        loop {
-            let batch:Vec<Delivery>=sqlx::query_as("SELECT o.seq,o.event_id,o.revision,o.digest,r.payload
+        let result = deliver(&mut local, &mut remote, self.batch_size).await?;
+        println!("{result}");
+        Ok(())
+    }
+}
+pub(super) async fn deliver(
+    local: &mut store::Store,
+    remote: &mut store::Store,
+    batch_size: i64,
+) -> Result<serde_json::Value> {
+    if local.scope != remote.scope {
+        return Err("different account".into());
+    }
+    let mut count = 0;
+    let mut duplicates = 0;
+    loop {
+        let batch:Vec<Delivery>=sqlx::query_as("SELECT o.seq,o.event_id,o.revision,o.digest,r.payload
               FROM aue_outbox o JOIN aue_revisions r ON o.scope=r.scope AND o.event_id=r.event_id AND o.revision=r.revision AND o.digest=r.digest
               WHERE o.scope=$1 AND o.installation=$2 ORDER BY o.seq LIMIT $3")
-                .bind(&local.scope).bind(&local.installation).bind(self.batch_size).fetch_all(&mut local.db).await?;
-            if batch.is_empty() {
-                break;
+                .bind(&local.scope).bind(&local.installation).bind(batch_size).fetch_all(&mut local.db).await?;
+        if batch.is_empty() {
+            break;
+        }
+        let mut w = remote.writer().await?;
+        let version: Vec<i64> = sqlx::query_scalar("SELECT version FROM aue_protocol")
+            .fetch_all(&mut *w.tx)
+            .await?;
+        if version != [CONTRACT] {
+            return Err("unsupported peer".into());
+        }
+        for (seq, id, revision, digest, payload) in &batch {
+            if store::fingerprint(&local.secret, id, *revision, payload) != *digest {
+                return Err("damaged delivery".into());
             }
-            let mut w = remote.writer().await?;
-            let version: Vec<i64> = sqlx::query_scalar("SELECT version FROM aue_protocol")
-                .fetch_all(&mut *w.tx)
-                .await?;
-            if version != [CONTRACT] {
-                return Err("unsupported peer".into());
+            let fact: Fact = serde_json::from_str(payload)?;
+            if fact.parser != 1 || serde_json::to_string(&fact)? != *payload {
+                return Err("unknown payload".into());
             }
-            for (seq, id, revision, digest, payload) in &batch {
-                if store::fingerprint(&local.secret, id, *revision, payload) != *digest {
-                    return Err("damaged delivery".into());
-                }
-                let fact: Fact = serde_json::from_str(payload)?;
-                if fact.parser != 1 || serde_json::to_string(&fact)? != *payload {
-                    return Err("unknown payload".into());
-                }
-                let receipt = sqlx::query(
-                    "INSERT INTO aue_receipts VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+            let receipt = sqlx::query(
+                "INSERT INTO aue_receipts VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+            )
+            .bind(w.scope)
+            .bind(&local.installation)
+            .bind(seq)
+            .bind(digest)
+            .bind(crate::now() as i64)
+            .execute(&mut *w.tx)
+            .await?;
+            if receipt.rows_affected() == 0 {
+                let prior: String = sqlx::query_scalar(
+                    "SELECT digest FROM aue_receipts WHERE scope=$1 AND installation=$2 AND seq=$3",
                 )
                 .bind(w.scope)
                 .bind(&local.installation)
                 .bind(seq)
-                .bind(digest)
-                .bind(crate::now() as i64)
-                .execute(&mut *w.tx)
+                .fetch_one(&mut *w.tx)
                 .await?;
-                if receipt.rows_affected() == 0 {
-                    let prior:String=sqlx::query_scalar("SELECT digest FROM aue_receipts WHERE scope=$1 AND installation=$2 AND seq=$3")
-                        .bind(w.scope).bind(&local.installation).bind(seq).fetch_one(&mut *w.tx).await?;
-                    if prior != *digest {
-                        return Err("receipt mismatch".into());
-                    }
-                    duplicates += 1;
+                if prior != *digest {
+                    return Err("receipt mismatch".into());
                 }
-                w.apply(id, *revision, &fact).await?;
+                duplicates += 1;
             }
-            w.tx.commit().await?;
-            let mut ack = local.db.begin().await?;
-            for (seq, _, _, digest, _) in &batch {
-                let deleted=sqlx::query("DELETE FROM aue_outbox WHERE scope=$1 AND installation=$2 AND seq=$3 AND digest=$4")
+            w.apply(id, *revision, &fact).await?;
+        }
+        w.tx.commit().await?;
+        let mut ack = local.db.begin().await?;
+        for (seq, _, _, digest, _) in &batch {
+            let deleted=sqlx::query("DELETE FROM aue_outbox WHERE scope=$1 AND installation=$2 AND seq=$3 AND digest=$4")
                     .bind(&local.scope).bind(&local.installation).bind(seq).bind(digest).execute(&mut *ack).await?;
-                if deleted.rows_affected() != 1 {
-                    return Err("invalid receipt".into());
-                }
+            if deleted.rows_affected() != 1 {
+                return Err("invalid receipt".into());
             }
-            ack.commit().await?;
-            count += batch.len();
         }
-        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM aue_outbox WHERE scope=$1")
-            .bind(&local.scope)
-            .fetch_one(&mut local.db)
-            .await?;
-        if pending != 0 {
-            return Err("undeliverable rows".into());
-        }
-        println!(
-            "{}",
-            serde_json::json!({"protocol":CONTRACT,"acknowledged":count,"duplicate_receipts":duplicates})
-        );
-        Ok(())
+        ack.commit().await?;
+        count += batch.len();
     }
+    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM aue_outbox WHERE scope=$1")
+        .bind(&local.scope)
+        .fetch_one(&mut local.db)
+        .await?;
+    if pending != 0 {
+        return Err("undeliverable rows".into());
+    }
+    Ok(
+        serde_json::json!({"protocol":CONTRACT,"acknowledged":count,"duplicate_receipts":duplicates}),
+    )
 }

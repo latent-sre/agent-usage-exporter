@@ -26,6 +26,17 @@ def check():
     path = Path(marker)
     if Path.cwd() != Path("/work") or shutil.disk_usage(".").total != 1048576 or not __debug__:
         raise RuntimeError("Requires the isolated 1 MiB test mount and Python assertions")
+    # No host home, provider directories or external network are present.
+    # Check access attempts too, including opens that would have failed.
+    demo = subprocess.run(["strace", "-f", "-qq", "-e", "trace=file,network",
+                           "-o", "/tmp/demo.trace", "/exporter", "demo"],
+                          env={"HOME": "/synthetic-home", "PATH": "/usr/bin"},
+                          capture_output=True, check=True)
+    assert json.loads(demo.stdout)["tokens"] == 33511
+    trace = Path("/tmp/demo.trace").read_text()
+    assert all(s not in trace for s in ("/synthetic-home", ".claude/", ".codex/",
+                                         ".gemini/", "connect(", "socket(AF_INET"))
+    print("Demo completed with no provider filesystem lookups or network connections.")
     path.touch(exist_ok=False)
     row = dict(type="assistant", requestId=marker, message=dict(
         id=marker, model=marker, content=[dict(text=marker)], usage=dict(output_tokens=80)))
