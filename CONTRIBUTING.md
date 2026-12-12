@@ -58,7 +58,7 @@ The [dependency policy](deny.toml) covers the application and its locked depende
 
 The [GitHub Actions workflow](.github/workflows/verify.yml) runs on PRs targeting `main`, pushes to `main`, version tags matching `v*`, manual dispatch and a weekly schedule. It uses GitHub-hosted Linux amd64 runners and the [pinned Rust toolchain](rust-toolchain.toml). The workflow has read-only repository access. It needs no provider credentials or registry login.
 
-Draft PRs report `Draft checks`. Marking a PR ready for review starts the required `Verify and package` job. A new push to the same PR cancels its superseded run. The [scope check](ci/pr-scope) compares the **whole PR** with its base, including both sides of renames.
+Draft PRs report `Draft checks`. Marking a PR ready for review starts `Verify and package`. A new push to the same PR cancels its superseded run. The [scope check](ci/pr-scope) compares the **whole PR** with its base, including both sides of renames.
 
 | Event | Checks |
 |---|---|
@@ -81,7 +81,7 @@ To reproduce locally on Linux amd64, install rustup, a C toolchain, musl-tools, 
 
 ### Maintainer setup
 
-The main branch requires pull requests with resolved discussions. A solo maintainer can merge a passing PR without a second approver. Keep the `Verify and package` check name stable. Before retiring a required check, run its replacement on a PR and update the branch rule. Keep action references pinned to full commit hashes.
+The main branch requires pull requests with resolved discussions. A solo maintainer can merge without a second approver. GitHub allows merges while checks are pending or failing because the required status check list is empty. Review the results before merging. Keep action references pinned to full commit hashes.
 
 ## Adding a provider
 
