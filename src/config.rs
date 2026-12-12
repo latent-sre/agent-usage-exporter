@@ -27,6 +27,9 @@ pub struct Inputs {
     /// Antigravity interactive transcript JSONL.
     #[arg(long, requires = "conversation")]
     agy: Option<PathBuf>,
+    /// One final JSON result per fresh Antigravity conversation, or stream-json.
+    #[arg(long, conflicts_with = "agy")]
+    agy_headless: Option<PathBuf>,
     /// Stable local conversation alias for agy step deduplication.
     #[arg(long, requires = "agy")]
     conversation: Option<String>,
@@ -42,6 +45,9 @@ impl Inputs {
         }
         if let (Some(p), Some(id)) = (self.agy, self.conversation) {
             paths.push((Agent::Agy, p, id))
+        }
+        if let Some(p) = self.agy_headless {
+            paths.push((Agent::Agy, p, String::new()))
         }
         paths
     }
@@ -174,6 +180,7 @@ pub fn load(path: &Path) -> Check<Serve> {
         .iter_mut()
         .chain(&mut s.inputs.codex)
         .chain(&mut s.inputs.agy)
+        .chain(&mut s.inputs.agy_headless)
         .chain(&mut s.receiver_token_file)
         .chain(&mut s.scrape_token_file)
         .chain(std::iter::once(&mut s.state_dir))
@@ -217,6 +224,9 @@ impl Serve {
             }
             used.push(p)
         }
+        if self.inputs.agy_headless.is_some() && self.inputs.agy.is_some() {
+            return Err("Select one Antigravity representation per profile.");
+        }
         if self.inputs.agy.is_some() != self.inputs.conversation.is_some()
             || self
                 .inputs
@@ -228,7 +238,7 @@ impl Serve {
         }
         let count = self.inputs.claude.len()
             + usize::from(self.inputs.codex.is_some())
-            + usize::from(self.inputs.agy.is_some());
+            + usize::from(self.inputs.agy.is_some() || self.inputs.agy_headless.is_some());
         if count > 32 || (count == 0 && !native) {
             return Err("Select 1 to 32 files or a native receiver.");
         }

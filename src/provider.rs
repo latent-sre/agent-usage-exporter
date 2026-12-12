@@ -142,9 +142,12 @@ impl Context {
         &mut self,
         agent: Agent,
         secret: &Key,
-        scope: &Key,
+        scope: Option<&Key>,
         row: &[u8],
     ) -> Result<Record, Failure> {
+        if agent == Agent::Agy && scope.is_none() {
+            return headless(secret, row);
+        }
         let header: Header = decode(row)?;
         let time = header
             .timestamp
@@ -170,7 +173,14 @@ impl Context {
                     return Ok(Record::Ignore);
                 }
                 Usage {
-                    id: key(secret, &[b"agy", scope, &a.step_index.to_le_bytes()]),
+                    id: key(
+                        secret,
+                        &[
+                            b"agy",
+                            scope.ok_or(Failure::Invalid)?,
+                            &a.step_index.to_le_bytes(),
+                        ],
+                    ),
                     model: Model::parse(a.model.as_deref()),
                     tokens: Tokens {
                         output_inclusive: Some(a.output_tokens.into()),
@@ -293,4 +303,53 @@ pub fn valid_version(value: &str) -> bool {
         && value
             .split('.')
             .all(|n| !n.is_empty() && n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+// Checkpoints are partial. Only a final successful envelope can contribute.
+// Without a run identifier a resumed conversation cannot be disambiguated.
+fn headless(secret: &Key, row: &[u8]) -> Result<Record, Failure> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        event: Option<String>,
+        result: Option<Final>,
+    }
+    #[derive(Deserialize)]
+    struct Final {
+        status: String,
+        conversation_id: String,
+        usage: Counts,
+    }
+    #[derive(Deserialize)]
+    struct Counts {
+        input_tokens: u32,
+        output_tokens: u32,
+        total_tokens: u32,
+    }
+    let envelope: Envelope = decode(row)?;
+    let result = match envelope.event.as_deref() {
+        Some("init" | "step_update") => return Ok(Record::Ignore),
+        Some("result") => envelope.result.ok_or(Failure::Invalid)?,
+        None if envelope.result.is_none() => decode(row)?,
+        _ => return Err(Failure::Invalid),
+    };
+    if result.status != "SUCCESS" {
+        return Err(Failure::Ambiguous);
+    }
+    let conversation = identity(Some(&result.conversation_id)).ok_or(Failure::Ambiguous)?;
+    let u = result.usage;
+    if u.input_tokens.checked_add(u.output_tokens) != Some(u.total_tokens) {
+        return Err(Failure::Ambiguous);
+    }
+    Ok(Record::Usage(Usage {
+        id: key(secret, &[b"agy-result", conversation]),
+        model: Model::Unknown,
+        time: None,
+        tokens: Tokens {
+            input_inclusive: Some(u.input_tokens.into()),
+            output_inclusive: Some(u.output_tokens.into()),
+            reported: Some(u.total_tokens.into()),
+            unclassified: Some(0),
+            ..Tokens::default()
+        },
+    }))
 }

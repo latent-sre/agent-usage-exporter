@@ -1307,3 +1307,38 @@ async fn late_rows_never_turn_back_freshness_and_unknown_time_stays_absent() {
         "latest source timestamp regressed"
     );
 }
+
+#[tokio::test]
+async fn headless_result_excludes_checkpoints_retries_and_ambiguous_resumes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("PRIVATE");
+    fs::write(&path, "").unwrap();
+    let server = Server::start(dir.path(), &["--agy-headless", "PRIVATE"]);
+    let up = r#"ai_collector_up{agent="agy"} 1"#;
+    server.expect(&[up]).await;
+    let row = serde_json::json!({"conversation_id":"PRIVATE","status":"SUCCESS","response":"PRIVATE",
+        "usage":{"input_tokens":1000,"output_tokens":80,"cache_read_tokens":600,"thinking_tokens":30,"total_tokens":1080}});
+    let step = serde_json::json!({"event":"step_update","step_update":{"usage":row["usage"]}});
+    let result = serde_json::json!({"event":"result","result":row});
+    let resume = row
+        .to_string()
+        .replace("1080", "1090")
+        .replace(":80", ":90");
+    append(&path, &format!("{step}\n{result}\n{row}\n{resume}\n"));
+    let body = server
+        .expect(&[
+            up,
+            r#"ai_tokens_total{agent="agy",model="unknown",type="input_inclusive"} 1000"#,
+            r#"ai_tokens_total{agent="agy",model="unknown",type="output_inclusive"} 80"#,
+            r#"ai_reported_tokens_total{agent="agy",model="unknown"} 1080"#,
+            r#"ai_collector_duplicates_suppressed_total{agent="agy"} 1"#,
+            r#"ai_collector_accounting_discrepancies_total{agent="agy"} 1"#,
+        ])
+        .await;
+    assert_eq!(
+        body.lines()
+            .filter(|s| s.starts_with("ai_tokens_total{"))
+            .count(),
+        2
+    );
+}
