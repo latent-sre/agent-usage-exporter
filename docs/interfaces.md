@@ -2,6 +2,12 @@
 
 These are **proposed contracts** for implementation and review. The examples are synthetic and have not been executed. The repository name is provisional. Use `ai-exporter` as a placeholder for the binary.
 
+## First preview — export a measurement
+
+Start with the smallest command set. `discover` should identify a readable CLI source, `doctor` should check the selected source and destinations, and `serve` should start the exporter with an explicit configuration. Follow the [first export walkthrough](telemetry.md) to verify the scrape and the independent OTLP output. The synthetic trial should work offline without a provider login, shared database or reporting API.
+
+The workflows below describe the broader release.
+
 ## Try it without a provider account
 
 ```sh

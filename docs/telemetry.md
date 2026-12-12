@@ -1,6 +1,32 @@
 # OpenTelemetry, Prometheus and Grafana
 
-**v0.1 requires bidirectional OTLP metrics over HTTP/protobuf and gRPC.** A passive installation needs no listener. A collector-only installation needs no transcript access. An existing observability stack can consume normalized metrics without adopting a particular database.
+**v0.1 requires bidirectional OTLP metrics over HTTP/protobuf and gRPC.** Passive file readers need no inbound OTLP listener. A collector-only installation needs no transcript access. An existing observability stack can consume normalized metrics without adopting a particular database.
+
+## First export walkthrough
+
+**Planned acceptance test.** Run locally with isolated test destinations. The first implementation should emit one series, `ai_tokens_total{agent="claude",model="demo",type="output"}`, with a bounded agent and model value. Make it easy to distinguish no activity from a failed source. A successful scrape alone cannot establish that the CLI is being read.
+
+1. **Baseline.** Begin with a synthetic file containing old usage. Start the exporter with that file as its only input. Confirm a successful collection and zero live credit for existing records. If the series appears only after its first event, append a separate warm-up event. Capture the baseline scrape before measuring the next change.
+2. **Append.** Write half of a new record, then finish it with 80 output tokens. Expect no change until complete, then a delta of 80. Repeat the same identifiable request, rotate the file and restart the process. Expect no additional credit. A fresh request with the same token count must still add 80.
+3. **Scrape and query.** Scrape `/metrics` with Alloy and forward to an isolated Prometheus instance. Compare two raw samples for the same series across a single controlled increment without a restart. The difference must be 80. Render the same query in Grafana. Check the live rate panel separately from this exact counter test.
+4. **Check the second output.** Capture a separate collector baseline and repeat the controlled increment. Decode the normalized OTLP metrics. Inspect the instrument, unit, attributes, timestamps and temporality. Expect 80 for the new interval or an increase of 80 between cumulative samples. Keep this copy out of the scrape backend.
+5. **Check the second input.** Repeat using native OTLP as the selected writer with a matching file observation. Verify a single live increment. Run the HTTP/protobuf and gRPC tests in both directions. With an aggregate-only sender, report interval coverage and omit request-level claims.
+6. **Repeat with real clients.** After synthetic privacy checks, observe a new turn from each CLI on an authorized machine. Record the tested version, input path type, supported fields, measured delta and delivery delay at each hop. A turn may contain multiple requests. Compare against the sum of independently verified increments, never a fixed 80. Keep the original records local.
+
+### Provider checks
+
+| First supported path | What must be demonstrated |
+| --- | --- |
+| Claude Code — recursive local usage and native metrics | Repeated message fragments and a copied request in a second session produce a single live increment. A revision updates historical evidence separately |
+| Codex — session records and native metrics | A running output total changing from 120 to 200 contributes 80. A fork with the same inherited total contributes zero. For an OTLP histogram, inspect token sums and units separately from observation counts |
+| Antigravity CLI — interactive transcripts and headless results | Select one representation of a step, export it to both sinks and handle a missing model without guessing. Keep cache figures separate until their inclusion rules are established |
+
+### Failure checks before the preview
+
+- Pause an output, exhaust its bounded queue and recover it. The other output continues. Report retries, dropped points, backlog and last successful delivery per configured destination. Distinguish sending a batch from proving downstream storage.
+- Lose an acknowledgment and resend the interval. [OTLP permits duplicate delivery](https://opentelemetry.io/docs/specs/otlp/). Suppress known repeats, flag unresolved overlap and avoid claiming end-to-end exactly-once delivery.
+- Stop a writer, fall back to files and resume native output. Establish a new baseline at each switch. Mark gaps and suppress overlap where the boundaries are uncertain. A stale quota becomes unknown, never an apparent reset.
+- Feed an unsupported CLI record and a synthetic secret marker. Continue collecting from healthy sources and verify that the marker is absent from exposition, decoded exports, logs, queues and diagnostics.
 
 ## Signal and transport contract
 
