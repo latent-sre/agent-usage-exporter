@@ -2,34 +2,47 @@
 # Build the native download and a Docker archive from one tested static binary.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-target=x86_64-unknown-linux-musl
+host=$(uname -m)
+case "${1:-$host}" in
+    x86_64|amd64) arch=amd64 target=x86_64-unknown-linux-musl ;;
+    aarch64|arm64) arch=arm64 target=aarch64-unknown-linux-musl ;;
+    *) echo "Expected amd64 or arm64" >&2; exit 1 ;;
+esac
 export CARGO_TARGET_DIR="$PWD/target"
 rustup target add "$target"
-cargo test --locked --release --all-features --target "$target"
+if [[ $target == "$host"-* ]]; then
+    cargo test --locked --release --all-features --target "$target"
+elif [[ $arch == arm64 && $host == x86_64 ]]; then
+    # Cross-builds require an external musl C compiler. CI runs native tests.
+    cargo build --locked --release --target "$target"
+    qemu-aarch64 "$CARGO_TARGET_DIR/$target/release/ai-exporter" --version
+else
+    exit 1
+fi
 
 revision=$(git rev-parse --verify HEAD)
 binary="$CARGO_TARGET_DIR/$target/release/ai-exporter"
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
-out="$CARGO_TARGET_DIR/delivery"
+out="$CARGO_TARGET_DIR/delivery/$arch"
 mkdir -p "$out"
 
 # Use a single-file layer, no build daemon, host socket or registry.
 install -m 755 "$binary" "$work/ai-exporter"
 tar --owner=0 --group=0 --mtime=@0 -cf "$work/layer.tar" -C "$work" ai-exporter
-gzip -n -c "$work/layer.tar" > "$out/ai-exporter-linux-amd64.tar.gz"
+gzip -n -c "$work/layer.tar" > "$out/ai-exporter-linux-$arch.tar.gz"
 image="$work/oci:preview"
 umoci init --layout "$work/oci"
 umoci new --image "$image"
 umoci raw add-layer --image "$image" "$work/layer.tar"
-umoci config --image "$image" --architecture amd64 --os linux \
+umoci config --image "$image" --architecture "$arch" --os linux \
   --config.user 65532:65532 --config.entrypoint /ai-exporter --config.cmd=--help \
   --config.label "org.opencontainers.image.revision=$revision"
-archive=ai-exporter-linux-amd64.docker.tar
+archive=ai-exporter-linux-$arch.docker.tar
 skopeo copy "oci:$image" "docker-archive:$work/$archive:localhost/ai-exporter:${revision:0:12}"
 
 # Read back the final image, including its default command and user.
-python3 - "$work/$archive" "$binary" "$revision" <<'PY'
+python3 - "$work/$archive" "$binary" "$revision" "$arch" <<'PY'
 import json
 import sys
 import tarfile
@@ -39,7 +52,7 @@ with tarfile.open(sys.argv[1]) as image:
     manifest, = json.load(image.extractfile("manifest.json"))
     config = json.load(image.extractfile(manifest["Config"]))
     runtime = config["config"]
-    if (config["os"], config["architecture"]) != ("linux", "amd64"):
+    if (config["os"], config["architecture"]) != ("linux", sys.argv[4]):
         raise SystemExit("Unexpected target platform")
     if (runtime["User"], runtime["Entrypoint"], runtime["Cmd"]) != (
         "65532:65532", ["/ai-exporter"], ["--help"]
@@ -56,5 +69,5 @@ PY
 mv "$work/$archive" "$out/$archive"
 cd "$out"
 printf '%s\n' "$revision" > REVISION
-sha256sum REVISION ai-exporter-linux-amd64.tar.gz "$archive" > SHA256SUMS
+sha256sum REVISION "ai-exporter-linux-$arch.tar.gz" "$archive" > SHA256SUMS
 sha256sum -c SHA256SUMS

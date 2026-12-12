@@ -2,7 +2,12 @@
 # Describe the application lockfile, excluding the two independent reader trials.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-out=target/delivery
+case "${1:-$(uname -m)}" in
+    x86_64|amd64) arch=amd64 target=x86_64-unknown-linux-musl ;;
+    aarch64|arm64) arch=arm64 target=aarch64-unknown-linux-musl ;;
+    *) exit 1 ;;
+esac
+out=target/delivery/$arch
 revision=$(git rev-parse --verify HEAD)
 test "$revision" = "$(cat "$out/REVISION")"
 test "$revision" = "${GITHUB_SHA:-$revision}"
@@ -12,15 +17,16 @@ cp Cargo.toml Cargo.lock "$work/"
 SYFT_CHECK_FOR_APP_UPDATE=false syft scan "dir:$work" --source-name agent-usage-exporter \
   --source-version "$revision" -o "cyclonedx-json=$out/sbom.cdx.json"
 
-python3 - <<'PY'
+python3 - "$out" "$arch" "$target" <<'PY'
 import hashlib
 import json
 import os
+import sys
 import subprocess
 import tomllib
 from pathlib import Path
 
-out = Path("target/delivery")
+out = Path(sys.argv[1])
 bom = json.loads((out / "sbom.cdx.json").read_text())
 lock = Path("Cargo.lock").read_bytes()
 expected = {(p["name"], p["version"]) for p in tomllib.loads(lock.decode())["package"]}
@@ -30,12 +36,12 @@ if not expected <= actual:
 
 record = {
     "revision": (out / "REVISION").read_text().strip(),
-    "target": "x86_64-unknown-linux-musl",
+    "target": sys.argv[3],
     "rustc": subprocess.check_output(["rustc", "-Vv"], text=True).strip(),
     "lock_sha256": hashlib.sha256(lock).hexdigest(),
     "subjects": {
         name: hashlib.sha256((out / name).read_bytes()).hexdigest()
-        for name in ("ai-exporter-linux-amd64.tar.gz", "ai-exporter-linux-amd64.docker.tar", "sbom.cdx.json")
+        for name in (f"ai-exporter-linux-{sys.argv[2]}.tar.gz", f"ai-exporter-linux-{sys.argv[2]}.docker.tar", "sbom.cdx.json")
     },
 }
 if "GITHUB_RUN_ID" in os.environ:
@@ -45,6 +51,6 @@ if "GITHUB_RUN_ID" in os.environ:
 (out / "provenance.json").write_text(json.dumps(record, indent=2) + "\n")
 PY
 cd "$out"
-sha256sum REVISION ai-exporter-linux-amd64.tar.gz ai-exporter-linux-amd64.docker.tar \
+sha256sum REVISION "ai-exporter-linux-$arch.tar.gz" "ai-exporter-linux-$arch.docker.tar" \
   sbom.cdx.json provenance.json > SHA256SUMS
 sha256sum -c SHA256SUMS

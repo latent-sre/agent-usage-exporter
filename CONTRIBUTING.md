@@ -56,7 +56,7 @@ The [dependency policy](deny.toml) covers the application and its locked depende
 
 ### Verification and private delivery
 
-The [GitHub Actions workflow](.github/workflows/verify.yml) runs on PRs targeting `main`, pushes to `main`, version tags matching `v*`, manual dispatch and a weekly schedule. It uses GitHub-hosted Linux amd64 runners and the [pinned Rust toolchain](rust-toolchain.toml). The workflow has read-only repository access. It needs no provider credentials or registry login.
+The [GitHub Actions workflow](.github/workflows/verify.yml) runs on PRs targeting `main`, pushes to `main`, version tags matching `v*`, manual dispatch and a weekly schedule. It uses GitHub-hosted Linux amd64 and arm64 runners and the [pinned Rust toolchain](rust-toolchain.toml). The workflow has read-only repository access. It needs no provider credentials or registry login.
 
 Draft PRs report `Draft checks`. Marking a PR ready for review starts `Verify and package`. A new push to the same PR cancels its superseded run. The [scope check](ci/pr-scope) compares the **whole PR** with its base, including both sides of renames.
 
@@ -72,12 +72,12 @@ For a full build while the PR stays in draft, select **Actions → Exporter → 
 
 CI caches Cargo downloads and compiled dependencies. Draft and full builds use separate compiled caches keyed by runner platform, toolchain, manifests, lockfile, Cargo configuration and CI inputs. CI removes the application from newly compiled caches before saving. Weekly verification skips the compiled cache.
 
-1. [Linting](ci/lint) and [Rust verification](ci/verify) run the developer checks above.
-2. [Packaging](ci/package-linux-amd64) repeats the tests in release mode for musl. It builds a single-layer Docker archive from that executable using umoci and Skopeo, then verifies the platform, unprivileged user, entrypoint, revision and binary bytes. The hosted job loads the archive in Docker and runs the version command with a read-only filesystem and networking disabled.
+1. [Linting](ci/lint) and [Rust verification](ci/verify) run the developer checks above. Full amd64 jobs also exercise direct and hybrid stores in [an isolated PostgreSQL cluster](ci/verify-postgres). The native arm64 packaging job runs for non-draft PRs and the full build triggers.
+2. [Packaging](ci/package-linux) repeats the tests in release mode for musl. It builds a single-layer Docker archive from that executable using umoci and Skopeo, then verifies the platform, unprivileged user, entrypoint, revision and binary bytes. The hosted job loads the archive in Docker and runs the version command with a read-only filesystem and networking disabled.
 3. [Build metadata](ci/build-metadata) uses Syft to inventory the application lockfile, including development and platform-specific dependencies. It excludes the separate trial graphs. The unsigned provenance file identifies the source revision, workflow run, compiler, target and artifact digests.
-4. Successful pushes to `main` and version tags retain a private Actions artifact named `ai-exporter-linux-amd64-<commit>` for 14 days. Extract it into an empty directory and run `sha256sum -c SHA256SUMS`. Compare `REVISION` with the intended commit. Use `docker load -i ai-exporter-linux-amd64.docker.tar` for the image or unpack the native tarball to preserve executable permissions. These are development builds. Publishing or deploying requires separate authorization.
+4. Successful pushes to `main` and version tags retain private Actions artifacts named `ai-exporter-linux-<arch>-<commit>` for amd64 and arm64 for 14 days. Extract it into an empty directory and run `sha256sum -c SHA256SUMS`. Compare `REVISION` with the intended commit. Use `docker load -i ai-exporter-linux-amd64.docker.tar` for the image or unpack the native tarball to preserve executable permissions. These are development builds. Publishing or deploying requires separate authorization.
 
-To reproduce locally on Linux amd64, install rustup, a C toolchain, musl-tools, Python 3.11+, umoci, Skopeo and Syft. Run `./ci/verify`, `./ci/package-linux-amd64` and `./ci/build-metadata` on a clean checkout of the same revision. [Dependabot](.github/dependabot.yml) checks the application Cargo project, GitHub Actions and Docker weekly. Keep changes to historical trials intentional.
+To reproduce locally on Linux amd64, install rustup, a C toolchain, musl-tools, Python 3.11+, umoci, Skopeo and Syft. Run `./ci/verify`, `./ci/package-linux` and `./ci/build-metadata` on a clean checkout of the same revision. Packages appear in `target/delivery/<arch>/`. On a native arm64 host use the same packaging and metadata scripts with the arm64 Syft tool from `ci/install-tools NEW_DIRECTORY metadata`. An amd64 host with a configured arm64 musl cross-toolchain and qemu-aarch64 can run `./ci/package-linux arm64` and `./ci/build-metadata arm64` for an emulated smoke check. [Dependabot](.github/dependabot.yml) checks the application Cargo project, GitHub Actions and Docker weekly. Keep changes to historical trials intentional.
 
 ### Maintainer setup
 
