@@ -721,3 +721,45 @@ fn outbox_limit_survives_multiple_commits_and_failed_batch_restart() {
     assert_eq!(report["pending"], 514);
     assert_eq!(report["total"]["tokens"], 514 * 1080);
 }
+
+#[test]
+fn explain_accounts_for_every_row_without_retaining_input() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let rows = [
+        "PRIVATE\n".to_owned(),
+        format!("{}\n", "X".repeat(1048577)),
+        row("R", START, 80),
+        row("R", START, 80),
+        row("R", START, 81),
+        row("S", "2025-01-01T00:00:00Z", 90),
+        row("bad", START, 3).replace("requestId", "missing"),
+        "{\"type\":\"user\"}\n".into(),
+    ]
+    .concat();
+    fs::write(root.join("source"), rows).unwrap();
+    let import = ["import", "--claude", "source", "--since", "2026-01-01"];
+    assert_eq!(run(root, &[], &import)["rows"], 8);
+    assert_eq!(run(root, &[], &import)["rows"], 0);
+    let r = run(root, &[], &["explain"]);
+    let reasons = &r["lifetime_reconciliation"]["rows"];
+    assert_eq!(r["coverage"], "partial");
+    assert_eq!(r["total"]["tokens"], 0);
+    assert_eq!(r["conflicts"], 1);
+    for name in [
+        "invalid_schema",
+        "oversize",
+        "ambiguous_identity_or_total",
+        "outside_attribution_window",
+        "duplicate_or_superseded",
+        "conflicting_evidence",
+        "non_usage",
+        "accepted",
+    ] {
+        assert_eq!(reasons[name], 1, "{name}");
+    }
+    assert_eq!(
+        r["lifetime_reconciliation"]["legacy_rows_without_detail"],
+        0
+    );
+}

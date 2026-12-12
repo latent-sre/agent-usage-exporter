@@ -135,19 +135,54 @@ async fn main() -> ExitCode {
 }
 async fn run(command: Command) -> std::result::Result<(), &'static str> {
     let args = match command {
-        Command::Correct(args)=>return args.run().await.map_err(|_|"Check event reference, current revision and correction."),
-        Command::Sync(args)=>return args.run().await.map_err(|_|"Sync incomplete. Check hybrid settings, schema, receipts and destination. Retry to drain pending work."),
-        Command::Verify(args)=>return args.verify().await.map_err(|_|"History verification failed. Check the selected scope, schema and revision evidence."),
-        Command::Backup(args)|Command::Restore(args)=>return args.run().await.map_err(|_|"Snapshot failed. Use a private empty destination and verify source history."),
-        Command::Migrate(args)=>return args.run().await.map_err(|_|"Migration incomplete. Keep the original writer and compare the selected scopes before retrying."),
-        Command::Retention(args)=>return args.run().await.map_err(|_|"Retention failed. Check scope, storage space and pending deliveries."),
-        Command::Api(args)=>return args.run().await.map_err(|_|"Check the private report token, scope, history and date range of 1 to 31 days."),
-        Command::Openapi=>{print!("{}",include_str!("../docs/openapi.json"));return Ok(())}
+        Command::Correct(args) => {
+            return args.run().await.map_err(|_| {
+                "Check event reference, current revision and correction."
+            });
+        }
+        Command::Sync(args) => {
+            return args.run().await.map_err(|_| {
+                "Sync incomplete. Check hybrid settings, schema, receipts and destination. Retry to drain pending work."
+            });
+        }
+        Command::Verify(args) => {
+            return args.verify().await.map_err(|_| {
+                "History verification failed. Check the selected scope, schema and revision evidence."
+            });
+        }
+        Command::Backup(args)|Command::Restore(args) => {
+            return args.run().await.map_err(|_| {
+                "Snapshot failed. Use a private empty destination and verify source history."
+            });
+        }
+        Command::Migrate(args) => {
+            return args.run().await.map_err(|_| {
+                "Migration incomplete. Keep the original writer and compare the selected scopes before retrying."
+            });
+        }
+        Command::Retention(args) => {
+            return args.run().await.map_err(|_| {
+                "Retention failed. Check scope, storage space and pending deliveries."
+            });
+        }
+        Command::Api(args) => {
+            return args.run().await.map_err(|_| {
+                "Check the private report token, scope, history and date range of 1 to 31 days."
+            });
+        }
+        Command::Openapi => {
+            print!("{}",include_str!("../docs/openapi.json"));
+            return Ok(());
+        }
         Command::TrustDataLicense => {
             print!("{}", include_str!("history/webpki-roots.LICENSE"));
             return Ok(());
         }
-        Command::Demo{directory}=>return history::demo(directory).await.map_err(|_|"Demo failed. Use a new private directory with sufficient space."),
+        Command::Demo{directory} => {
+            return history::demo(directory).await.map_err(|_| {
+                "Demo failed. Use a new private directory with sufficient space."
+            });
+        }
         Command::Import(args) => return args.run(false).await.map_err(
             |_| "Import stopped. Check source access, protected history, queue capacity, credentials and schema.",
         ),
@@ -182,7 +217,11 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 .ok_or("Select readable regular files without symlinks.");
         }
         Command::Init { config, inputs } => return config::init(&config, inputs),
-        Command::Configure(args)=>return args.run().map_err(|_|"Check source, provider mode and private config. Preserve existing rollback and concurrent edits."),
+        Command::Configure(args) => {
+            return args.run().map_err(|_| {
+                "Check source, provider mode and private config. Preserve existing rollback and concurrent edits."
+            });
+        }
         Command::ConfigSchema => return config::schema(),
         Command::Doctor { config } => return config::load(&config)?.doctor().await,
         Command::Serve(args) => match &args.config {
