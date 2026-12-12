@@ -1401,3 +1401,129 @@ async fn headless_result_excludes_checkpoints_retries_and_ambiguous_resumes() {
         2
     );
 }
+
+#[tokio::test]
+async fn watched_roots_find_new_sessions_without_replaying_the_baseline() {
+    use std::os::unix::fs::symlink;
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    for path in ["claude/old", "codex", "brain/one/.system_generated/logs"] {
+        fs::create_dir_all(root.join(path)).unwrap();
+    }
+    fs::write(root.join("claude/old/start.jsonl"), row("old", 999)).unwrap();
+    let args = [
+        "--claude-root",
+        "claude",
+        "--codex-root",
+        "codex",
+        "--agy-root",
+        "brain",
+    ];
+    let server = Server::start(root, &args);
+    server
+        .expect(&[
+            UP,
+            r#"ai_collector_up{agent="codex"} 1"#,
+            r#"ai_tokens_total{agent="claude",model="demo",type="output"} 0"#,
+        ])
+        .await;
+    let stamp = (OffsetDateTime::now_utc() + time::Duration::seconds(2))
+        .format(&Rfc3339)
+        .unwrap();
+    let timed = |r: String| r.replacen('{', &format!(r#"{{"timestamp":"{stamp}","#), 1);
+    fs::create_dir_all(root.join("claude/PRIVATE/child")).unwrap();
+    let live = timed(row("fresh", 80)).replace("demo", "claude-opus-5-5");
+    fs::write(
+        root.join("claude/PRIVATE/child/task.jsonl"),
+        format!(
+            "{live}{}{}",
+            row("undated", 300),
+            timed(row("past", 500)).replace(&stamp, "2020-01-01T00:00:00Z")
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("outside"), timed(row("outside", 50))).unwrap();
+    symlink(root.join("outside"), root.join("claude/link.jsonl")).unwrap();
+    fs::write(
+        root.join("codex/fresh.jsonl"),
+        format!(
+            "{}{}{}{}",
+            timed("{\"type\":\"session_meta\",\"payload\":{\"id\":\"PRIVATE\"}}\n".into()),
+            timed("{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n".into()),
+            timed(codex(100, 0)),
+            timed(codex(180, 0))
+        ),
+    )
+    .unwrap();
+    let transcript=timed(r#"{"type":"PLANNER_RESPONSE","step_index":1,"source":"MODEL","status":"DONE","output_tokens":31}
+"#.into());
+    for name in ["one", "two"] {
+        let logs = root.join(format!("brain/{name}/.system_generated/logs"));
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(logs.join("transcript.jsonl"), &transcript).unwrap();
+        fs::write(logs.join("unrelated.jsonl"), transcript.replace("31", "99")).unwrap();
+    }
+    let claude = r#"ai_tokens_total{agent="claude",model="claude-opus-5-5",type="output"} 80"#;
+    server
+        .expect(&[
+            claude,
+            r#"ai_tokens_total{agent="codex",model="gpt-6.3-astra",type="output"} 80"#,
+            r#"ai_tokens_total{agent="agy",model="unknown",type="output_inclusive"} 62"#,
+            r#"ai_collector_files_tracked{agent="claude"} 2"#,
+            r#"ai_collector_files_tracked{agent="agy"} 2"#,
+        ])
+        .await;
+    fs::write(root.join("claude/copy.jsonl"), &live).unwrap();
+    server
+        .expect(&[
+            claude,
+            r#"ai_collector_duplicates_suppressed_total{agent="claude"} 1"#,
+        ])
+        .await;
+    fs::rename(root.join("codex"), root.join("hidden")).unwrap();
+    server
+        .expect(&[r#"ai_collector_up{agent="codex"} 0"#, UP])
+        .await;
+    fs::rename(root.join("hidden"), root.join("codex")).unwrap();
+    drop(server);
+    let resumed = Server::start(root, &args);
+    let body = resumed
+        .expect(&[
+            UP,
+            r#"ai_collector_up{agent="codex"} 1"#,
+            r#"ai_collector_files_tracked{agent="agy"} 2"#,
+        ])
+        .await;
+    assert!(
+        !body
+            .lines()
+            .any(|l| l.starts_with("ai_tokens_total{") && !l.ends_with(" 0"))
+    );
+}
+
+#[tokio::test]
+async fn watched_quota_uses_observation_time_even_if_reset_moves_earlier() {
+    let dir = tempdir().unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let path = dir.path().join("a.jsonl");
+    fs::write(&path, limits(now - 400, "codex", 5, 6, now + 900)).unwrap();
+    fs::write(
+        dir.path().join("b.jsonl"),
+        limits(now - 3, "codex", 9, 10, now + 898),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("c.jsonl"),
+        limits(now - 600, "codex", 2, 3, now + 905),
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &["--codex-root", ".", "--codex-quota"]);
+    let body = server.expect(&[
+        r#"ai_collector_up{agent="codex"} 1"#,
+        r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.91"#,
+    ]).await;
+    assert!(!body.contains(r#"reason="out_of_order""#));
+    append(&path, &limits(now - 1, "codex", 15, 20, now + 897));
+    server.expect(&[r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.85"#]).await;
+}

@@ -1,6 +1,6 @@
 # Local live exporter
 
-This development build targets Linux and an isolated single-user environment. It reads only selected regular JSONL files. Use synthetic data while real CLI versions and privacy controls remain unqualified. There is no provider login, automatic discovery of private history or provider settings change.
+This development build targets Linux and an isolated single-user environment. It reads selected regular JSONL files or explicitly configured directories. Start with synthetic data. Select private inputs only with permission and after checking access controls. The exporter never searches the home directory by default, logs into a provider or changes provider settings.
 
 ## Try one increment
 
@@ -35,7 +35,7 @@ Run `ai-exporter serve --help`. The listener is IPv4 loopback only. Use one priv
 | `--codex FILE` | One session with `session_meta.payload.id`, optional `turn_context` model and running `token_count` snapshots. First total is the baseline. Ignore last usage. Reject regressions, conflicting session IDs and unresolved forks. Use the [token counting rules](metrics.md#token-consumption) for input, output, reasoning, reported and unclassified usage |
 | `--agy FILE --conversation ALIAS` | One interactive transcript. Use the same local alias for copies and a different one per conversation. Count completed MODEL PLANNER_RESPONSE steps by index. Report inclusive output with unknown model when absent. No database reading yet |
 | `--agy-headless FILE` | Alternative to interactive agy. Read [JSON or streaming JSON](https://antigravity.google/docs/cli/headless/) results with one fresh conversation per invocation. Skip intermediate steps. A changed result for the same conversation is ambiguous. Do not mix representations of a conversation across profiles |
-| `--port 9108 --poll-ms 1000` | Default scrape port and polling interval. Up to 32 files. No parent traversal or symlinks. A failed check sets the agent down while other files continue. Parse failures and ambiguous identities have separate counters |
+| `--port 9108 --poll-ms 1000` | Default scrape port and polling interval. Up to 32 individually selected files. No parent traversal or symlinks. A failed check sets the agent down while other files continue. Parse failures and ambiguous identities have separate counters |
 | `--otlp-http 4318`, `--otlp-grpc 4317` | Optional local collectors. Use independent destinations. HTTP uses binary protobuf at /v1/metrics. Default export interval 5000 ms, adjustable with `--export-ms`. See [delivery behavior](#delivery-behavior) for retry and capacity limits |
 
 The [metrics catalog](metrics.md) defines units and labels. The [token coverage table](metrics.md#token-consumption) describes the implemented counters. Reader health, exclusions and push acknowledgments are also available. See [adapter allowlist](../src/provider.rs) for model aliases. The [activity and quota contract](metrics.md#quotas) describes the additional Codex fields. Automatic account attribution remains open.
@@ -71,9 +71,24 @@ claude = ["session.jsonl"]
 
 `doctor` performs a read-only source and state permission check and probes configured loopback destinations over TCP. Only delivery metrics verify a collector acknowledgment. `/healthz` checks HTTP liveness and `/readyz` returns 503 while a selected file is unavailable or behind. Both endpoints omit source details. Set `scrape_token_file` or `--scrape-token-file` for Bearer authentication on `/metrics`. Configure Alloy with a matching `bearer_token_file`. Apply the receiver token file rules below and use separate credentials. The [stack test](../examples/README.md) creates disposable credentials for every run.
 
+## Follow new sessions
+
+To follow a provider as it creates sessions, replace its individual file selection with one root. Use `--claude-root`, `--codex-root`, `--agy-root` or the following TOML table. Choose only the providers you need. Keep archives outside the selected directories.
+
+```toml
+[watch]
+claude_root = "/private/claude/projects"
+codex_root = "/private/codex/sessions"
+agy_root = "/private/antigravity-cli/brain"
+```
+
+Claude and Codex scan nested `.jsonl` files. Antigravity reads only `<conversation>/.system_generated/logs/transcript.jsonl` and keys step IDs by conversation. Symlinks are skipped. Each root allows 4,096 files, 100,000 entries and 24 directory levels. Discovery runs at the polling interval with a one-second minimum. An empty readable root is healthy. A failed discovery marks that provider down and retries with its previous file set. Check the tracked file count as well as readiness.
+
+The first scan of existing files establishes a baseline and can read substantial history. Later scans use checkpoints. A newly discovered file may already contain a complete turn. Watched inputs require a source timestamp strictly after the first scan's start second and no more than 60 seconds ahead. Undated rows and activity in the startup second can therefore be missed. Replacement files and restarts establish a new baseline. Counters show activity since launch. They do not backfill downtime.
+
 ## Activity and quota
 
-For a Codex file belonging to one known profile, set `codex_quota = true` or pass `--codex-quota`. This opts into the local account scope. The exporter reads passive snapshots only. Omit the setting when multiple accounts share the file. `quota_ttl` defaults to 300 seconds. Stale observations retain their timestamp and availability flag while their ratio and exhaustion state disappear. No provider commands run.
+For a Codex file or sessions root belonging to one known profile, set `codex_quota = true` or pass `--codex-quota`. This opts into the local account scope. The exporter reads passive snapshots only. Omit the setting when multiple accounts share the input. `quota_ttl` defaults to 300 seconds. Stale observations retain their timestamp and availability flag while their ratio and exhaustion state disappear. No provider commands run.
 
 Use the [activity and capability metrics](metrics.md#agent-activity-versions-and-capabilities) to distinguish observed support from configuration. A malformed quota can fail a quota check while verified token collection continues. A zero activity count with an up reader indicates no recorded starts or completions since baseline. It says nothing about how many agents remain open.
 
@@ -103,7 +118,7 @@ The reader examines at most 512 rows and 1 MiB plus one lookahead byte per sourc
 
 On upgrade, existing two-field Codex checkpoints still supply output and reasoning. Newly tracked fields need a baseline before their first increment. A missing field interrupts that field’s deltas. Its previous maximum survives restarts to reject stale observations. A copied Claude request with additional previously untracked fields can register a discrepancy against an old fingerprint without receiving fresh credit. Restore the pre-upgrade state backup if rolling back, as older readers cannot decode all newer checkpoint shapes.
 
-All bytes present on first open, restart, detected truncation or rotation form a baseline, including any row already started. This prevents import spikes and can miss activity across gaps. A keyed 256-byte cursor guard detects many same-inode replacements. Arbitrary in-place edits with an unchanged guard are outside the append-only contract. Timestamped records older than startup or over 60 seconds ahead receive no credit. Undated, previously unseen historical rows appended to active files cannot be distinguished from live usage. Keep imports separate. An unseen series may be absent until the first observation. Counters reset with the process. A crash between commit and delivery can lose an increment. Acknowledgment proves only receiver acceptance.
+For individually selected files, all bytes present on first open, restart, detected truncation or rotation form a baseline, including any row already started. This prevents import spikes and can miss activity across gaps. A keyed 256-byte cursor guard detects many same-inode replacements. Arbitrary in-place edits with an unchanged guard are outside the append-only contract. Timestamped records older than startup or over 60 seconds ahead receive no credit. Undated, previously unseen historical rows appended to individually selected files cannot be distinguished from live usage. Keep imports separate. An unseen series may be absent until the first observation. Counters reset with the process. A crash between commit and delivery can lose an increment. Acknowledgment proves only receiver acceptance.
 
 ## Build evidence
 

@@ -159,7 +159,7 @@ impl Quota {
         store
     }
 
-    pub fn update(&self, reading: Reading) -> bool {
+    pub fn update(&self, reading: Reading, historical: bool) -> bool {
         let Ok(mut values) = self.0.lock() else {
             return false;
         };
@@ -167,8 +167,11 @@ impl Quota {
             if *previous == reading {
                 return true;
             }
-            if reading.observed <= previous.observed || reading.reset < previous.reset {
-                return false;
+            // The reset is an estimate, not a sequence number. A newer
+            // observation can legitimately move it earlier. History across
+            // files has no chronological ordering and cannot replace live data.
+            if reading.observed <= previous.observed {
+                return historical && reading.observed < previous.observed;
             }
         }
         values.insert(reading.bucket, reading);

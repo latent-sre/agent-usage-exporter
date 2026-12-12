@@ -68,6 +68,9 @@ pub struct Source {
     cursor: Cursor,
     baseline: Option<u64>,
     started: i64,
+    new_after_start: bool,
+    watched: bool,
+    next_poll: Option<std::time::Instant>,
     token_valid: bool,
     partial: Option<(u64, u64, u64, i64, i64)>,
 }
@@ -82,7 +85,7 @@ pub(crate) struct Batch {
     pub(crate) new_session: bool,
     pub(crate) activity: Vec<(Activity, Key, bool)>,
     pub(crate) version: Option<String>,
-    pub(crate) quotas: Vec<quota::Reading>,
+    pub(crate) quotas: Vec<(quota::Reading, bool)>,
     quota_invalid: Vec<&'static str>,
     pub(crate) token_seen: bool,
     pub(crate) baselines: u64,
@@ -108,8 +111,18 @@ impl Source {
             cursor: Cursor::default(),
             baseline: None,
             started: crate::now() as i64,
+            new_after_start: false,
+            watched: false,
+            next_poll: None,
             partial: None,
             token_valid: true,
+        }
+    }
+    pub fn watch(&mut self, started: Option<i64>) {
+        self.watched = true;
+        if let Some(start) = started {
+            self.started = start;
+            self.new_after_start = true;
         }
     }
     pub fn id(&self) -> Key {
@@ -193,7 +206,15 @@ impl Source {
                 guard: key(secret, &[b""]),
                 ..Cursor::default()
             };
-            self.baseline = Some(m.len());
+            // A file discovered after the first successful directory scan can
+            // already contain a complete turn. Require fresh source timestamps.
+            self.baseline = Some(
+                if self.new_after_start && self.baseline.is_none() && !self.tracked() {
+                    0
+                } else {
+                    m.len()
+                },
+            );
         }
         let boundary = *self.baseline.get_or_insert(m.len());
         let len = (m.len() - c.offset).min((LIMIT + 1) as u64) as usize;
@@ -227,11 +248,14 @@ impl Source {
                 continue;
             }
             let eligible = |time: Option<i64>| {
-                live && time.is_none_or(|t| t >= self.started && t <= crate::now() as i64 + 60)
+                live && (!self.watched || time.is_some_and(|t| t > self.started))
+                    && time.is_none_or(|t| t >= self.started && t <= crate::now() as i64 + 60)
             };
             if quota_enabled && self.agent == Agent::Codex && quota::present(line) {
                 match quota::decode(line) {
-                    Ok(readings) => batch.quotas.extend(readings),
+                    Ok(readings) => batch
+                        .quotas
+                        .extend(readings.into_iter().map(|r| (r, self.watched && !live))),
                     Err(reason) => batch.quota_invalid.push(reason),
                 }
             }
@@ -284,6 +308,40 @@ impl Source {
         metrics: &Metrics,
         writer: bool,
     ) -> Result<bool> {
+        if self
+            .next_poll
+            .is_some_and(|t| std::time::Instant::now() < t)
+        {
+            return Ok(true);
+        }
+        self.next_poll = None;
+        // Session copies can advance the same watermark. Only look it up
+        // before decoding new bytes, never for an unchanged idle file.
+        if self.watched && self.baseline.is_some() && self.cursor.context.session.is_some() {
+            let mut file = open(&self.path)?;
+            let m = file.metadata()?;
+            let c = &self.cursor;
+            if m.dev() == c.device
+                && m.ino() == c.inode
+                && m.len() == c.offset
+                && guard(&mut file, c.offset, &state.secret)? == c.guard
+            {
+                self.next_poll =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
+                return Ok(true);
+            }
+        }
+        if self.watched
+            && let Some(session) = self.cursor.context.session
+        {
+            let saved: Option<String> = sqlx::query_scalar("SELECT totals FROM streams WHERE id=?")
+                .bind(session.to_vec())
+                .fetch_optional(&mut state.db)
+                .await?;
+            if let Some(saved) = saved {
+                self.cursor.context.previous = Some(serde_json::from_str(&saved)?);
+            }
+        }
         let (mut c, mut batch, ready) =
             tokio::task::block_in_place(|| self.read(&state.secret, metrics.quota.is_some()))?;
         if c.offset == self.cursor.offset
@@ -291,6 +349,10 @@ impl Source {
             && c.device == self.cursor.device
             && c.guard == self.cursor.guard
         {
+            if self.watched && ready {
+                self.next_poll =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
+            }
             return Ok(ready);
         }
         let mut tx = state.db.begin().await?;
@@ -368,8 +430,8 @@ impl Source {
         }
         if let Some(quota) = &metrics.quota {
             let mut observed = false;
-            for reading in batch.quotas {
-                if quota.update(reading) {
+            for (reading, historical) in batch.quotas {
+                if quota.update(reading, historical) {
                     observed = true;
                 } else {
                     batch.quota_invalid.push("out_of_order")

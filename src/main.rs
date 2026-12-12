@@ -17,6 +17,7 @@ mod reader;
 mod receiver;
 mod state;
 mod tokens;
+mod watch;
 
 use axum::{Router, routing::get};
 use clap::{Parser, Subcommand};
@@ -304,6 +305,11 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     if args.otlp_grpc.is_some() {
         metrics.enable_destination("grpc", args.queue_points)
     }
+    let mut directories: Vec<_> = args.watch.selected().map(watch::Directory::new).collect();
+    for dir in &directories {
+        metrics.enable_source(dir.agent, native == Some(dir.agent), true);
+        metrics.scan(dir.agent, 0, 0, 0, 0, 0);
+    }
     for source in &sources {
         metrics.enable_source(source.agent(), native == Some(source.agent()), true);
         if let Some(version) = source.version() {
@@ -349,16 +355,30 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
         let _ = axum::serve(listener, app).await;
     });
     println!("http://{addr}/metrics");
+    let mut next_discovery = std::time::Instant::now();
     loop {
+        if std::time::Instant::now() >= next_discovery {
+            for dir in &mut directories {
+                dir.healthy = dir.refresh(&mut state).await.is_ok();
+            }
+            next_discovery =
+                std::time::Instant::now() + Duration::from_millis(args.poll_ms.max(1000));
+        }
         let mut busy = false;
         let mut usable = true;
         for agent in [Agent::Claude, Agent::Codex, Agent::Agy] {
-            let mut enabled = false;
-            let mut healthy = true;
+            let directory = directories.iter_mut().find(|d| d.agent == agent);
+            let mut enabled = directory.is_some();
+            let mut healthy = directory.as_ref().is_none_or(|d| d.healthy);
+            let watched = directory.into_iter().flat_map(|d| d.sources.values_mut());
             let mut valid = true;
             let mut discovered = 0;
             let mut tracked = 0;
-            for source in sources.iter_mut().filter(|s| s.agent() == agent) {
+            for source in sources
+                .iter_mut()
+                .filter(|s| s.agent() == agent)
+                .chain(watched)
+            {
                 enabled = true;
                 match source
                     .poll(&mut state, &metrics, native != Some(agent))
