@@ -37,6 +37,8 @@ The [stack check](../examples/README.md) completed the second set of sequential 
 
 ## 3. Expand from live measurements to historical accounting
 
+The [stack replay](../examples/README.md) at `4d88258` on 2026-12-12, Linux x86-64 and Rust 1.100.1, matched Claude +1,105, Codex +1,080 via histogram sums and agy +1,031 via streaming headless JSON. Eighteen synthetic process tests passed. The agy run used one fresh conversation. Resumed headless conversations cannot be separated reliably.
+
 - [ ] Build the [synthetic replay example](accounting.md) in a Rust test harness. Prove a naïve per-file sum fails. Compare adapter output against independent expected numbers.
 - [ ] Support recursive Claude history, archived and forked Codex history, interactive and headless agy inputs, and explicit generic OTel mappings. Publish a per-version capability matrix and report unsupported shapes.
 - [ ] Detect sources without modifying them. Implement a bounded incremental reader, safe incomplete-line handling, corrections, project aliases and attribution for available workload types.

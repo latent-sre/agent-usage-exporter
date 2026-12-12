@@ -10,3 +10,17 @@ ignore = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+
+# The PostgreSQL TLS dependency chain. Keep these exceptions package-specific.
+[[licenses.exceptions]]
+name = "ring"
+allow = ["ISC"]
+[[licenses.exceptions]]
+name = "untrusted"
+allow = ["ISC"]
+[[licenses.exceptions]]
+name = "rustls-webpki"
+allow = ["ISC"]
+[[licenses.exceptions]]
+name = "webpki-roots"
+allow = ["CDLA-Permissive-2.0"]

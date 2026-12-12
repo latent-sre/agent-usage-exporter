@@ -4,3 +4,4 @@
 
 /exporter.toml
 *.token
+/history/

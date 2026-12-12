@@ -184,6 +184,7 @@ impl Receiver {
                 self.0.metrics.usage(
                     agent,
                     &Usage {
+                        span: None,
                         id,
                         model,
                         tokens: kind.tokens(value),

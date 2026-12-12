@@ -1,0 +1,257 @@
+//! Offline history. No path from these transactions to the live SDK instruments.
+mod changes;
+pub use changes::{Correct, Sync};
+mod report;
+mod store;
+use crate::{
+    Result,
+    config::Inputs,
+    provider::{Agent, Key, Model, key},
+    reader::{self, Source},
+    tokens::Tokens,
+};
+pub use report::Report;
+use serde::{Deserialize, Serialize};
+use sqlx::AnyConnection;
+use std::{
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
+use store::Applied;
+pub use store::Storage;
+
+fn hex(k: Key) -> String {
+    blake3::Hash::from_bytes(k).to_hex().to_string()
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Fact {
+    agent: Agent,
+    model: Model,
+    at: Option<i64>,
+    tokens: Tokens,
+    parser: u16,
+    project: Option<String>,
+    task: Option<String>,
+    deleted: bool,
+    span: Option<crate::tokens::Span>,
+}
+
+#[derive(clap::Args)]
+pub struct Import {
+    #[command(flatten)]
+    storage: Storage,
+    #[command(flatten)]
+    inputs: Inputs,
+    /// Explicit recursive Claude roots, including nested agents.
+    #[arg(long)]
+    claude_root: Vec<PathBuf>,
+    /// Repeat for Codex sessions and archives.
+    #[arg(long)]
+    codex_root: Vec<PathBuf>,
+    /// Operator-assigned alias, stored as a private keyed reference.
+    #[arg(long)]
+    project: Option<String>,
+    #[arg(long)]
+    task: Option<String>,
+}
+
+type Paths = Vec<(Agent, PathBuf, String)>;
+fn walk(
+    agent: Agent,
+    dir: &Path,
+    depth: u32,
+    paths: &mut Paths,
+    remaining: &mut usize,
+) -> Result<()> {
+    use rustix::fs::{Dir, FileType};
+    if depth > 24 {
+        return Err("nesting too deep".into());
+    }
+    for entry in Dir::read_from(reader::directory(dir)?)? {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if matches!(name, b"." | b"..") {
+            continue;
+        }
+        *remaining = remaining.checked_sub(1).ok_or("too many entries")?;
+        let path = dir.join(OsStr::from_bytes(name));
+        match entry.file_type() {
+            FileType::Directory => walk(agent, &path, depth + 1, paths, remaining)?,
+            FileType::RegularFile if name.ends_with(b".jsonl") => {
+                paths.push((agent, path, String::new()))
+            }
+            FileType::Unknown => return Err("unknown file type".into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Default)]
+struct Summary {
+    files: u64,
+    rows: u64,
+    accepted: u64,
+    repeats: u64,
+    baselines: u64,
+    conflicts: u64,
+    invalid: u64,
+    ambiguous: u64,
+    ignored: u64,
+}
+
+impl Import {
+    fn paths(&self) -> Result<Paths> {
+        let mut paths = self.inputs.clone().paths();
+        let mut remaining = 100_000;
+        for (agent, roots) in [
+            (Agent::Claude, &self.claude_root),
+            (Agent::Codex, &self.codex_root),
+        ] {
+            for root in roots {
+                walk(agent, root, 0, &mut paths, &mut remaining)?
+            }
+        }
+        if paths.is_empty() {
+            return Err("no source".into());
+        }
+        paths.sort_by(|a, b| a.1.cmp(&b.1));
+        Ok(paths)
+    }
+    pub async fn run(self, scan: bool) -> Result<()> {
+        let paths = self.paths()?;
+        let mut store = if scan {
+            None
+        } else {
+            Some(self.storage.open(false).await?)
+        };
+        let mut summary = Summary::default();
+        let mut ephemeral = [0; 32];
+        getrandom::fill(&mut ephemeral).map_err(|_| "random")?;
+        let secret = store.as_ref().map_or(ephemeral, |s| s.secret);
+        let alias = |label: &[u8], value: &Option<String>| {
+            value
+                .as_ref()
+                .map(|s| hex(key(&secret, &[label, s.as_bytes()])))
+        };
+        let project = alias(b"project", &self.project);
+        let task = alias(b"task", &self.task);
+        for (agent, path, scope) in paths {
+            let mut source = Source::new(agent, path, &scope, &secret);
+            let host = store.as_ref().map_or("", |s| s.installation.as_str());
+            let id = hex(key(
+                &secret,
+                &[
+                    b"file",
+                    host.as_bytes(),
+                    self.storage.profile.as_bytes(),
+                    &source.id(),
+                ],
+            ));
+            if let Some(db) = &mut store {
+                let cursor: Option<String> = sqlx::query_scalar(
+                    "SELECT checkpoint FROM aue_sources WHERE scope=$1 AND source=$2",
+                )
+                .bind(&db.scope)
+                .bind(&id)
+                .fetch_optional(&mut db.db)
+                .await?;
+                if let Some(c) = cursor {
+                    source.resume(serde_json::from_str(&c)?)
+                }
+            }
+            summary.files += 1;
+            loop {
+                // Read the session watermark and publish the next one under the
+                // same account lock. File copies can omit intermediate totals.
+                let mut writer = match store.as_mut() {
+                    Some(db) => Some(db.writer().await?),
+                    None => None,
+                };
+                if let Some(w) = &mut writer
+                    && let Some(session) = source.context().session
+                {
+                    let saved: Option<String> = sqlx::query_scalar(
+                        "SELECT totals FROM aue_streams WHERE scope=$1 AND session_id=$2",
+                    )
+                    .bind(w.scope)
+                    .bind(hex(session))
+                    .fetch_optional(&mut *w.tx)
+                    .await?;
+                    if let Some(saved) = saved {
+                        source.context().previous = Some(serde_json::from_str(&saved)?);
+                    }
+                }
+                let (cursor, batch, done) =
+                    tokio::task::block_in_place(|| source.read(&secret, false))?;
+                let invalid = batch.invalid + batch.huge;
+                let baselines = batch.baselines;
+                summary.rows += batch.rows;
+                summary.ambiguous += batch.ambiguous;
+                summary.invalid += invalid;
+                summary.baselines += baselines;
+                summary.repeats += batch.duplicates;
+                summary.ignored += batch.rows.saturating_sub(
+                    batch.usage.len() as u64
+                        + batch.ambiguous
+                        + invalid
+                        + baselines
+                        + batch.duplicates,
+                );
+                if batch.rows == 0 && done {
+                    break;
+                }
+                if let Some(mut writer) = writer {
+                    if let (Some(session), Some(totals)) =
+                        (cursor.context.session, cursor.context.previous)
+                    {
+                        sqlx::query("INSERT INTO aue_streams VALUES($1,$2,$3) ON CONFLICT(scope,session_id) DO UPDATE SET totals=excluded.totals")
+                            .bind(writer.scope).bind(hex(session)).bind(serde_json::to_string(&totals)?).execute(&mut *writer.tx).await?;
+                    }
+                    let mut repeats = batch.duplicates;
+                    for (u, _) in batch.usage {
+                        let fact = Fact {
+                            agent,
+                            model: u.model,
+                            at: u.time,
+                            tokens: u.tokens,
+                            parser: 1,
+                            project: project.clone(),
+                            task: task.clone(),
+                            deleted: false,
+                            span: u.span,
+                        };
+                        match writer.apply(&hex(u.id), 1, &fact).await? {
+                            Applied::New => summary.accepted += 1,
+                            Applied::Conflict => summary.conflicts += 1,
+                            _ => {
+                                repeats += 1;
+                                summary.repeats += 1;
+                            }
+                        }
+                    }
+                    sqlx::query("INSERT INTO aue_sources VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                        ON CONFLICT(scope,source) DO UPDATE SET checkpoint=excluded.checkpoint,
+                        scanned=aue_sources.scanned+excluded.scanned,invalid=aue_sources.invalid+excluded.invalid,
+                        ambiguous=aue_sources.ambiguous+excluded.ambiguous,repeats=aue_sources.repeats+excluded.repeats,
+                        baselines=aue_sources.baselines+excluded.baselines,updated=excluded.updated")
+                        .bind(writer.scope).bind(&id).bind(serde_json::to_string(&cursor)?)
+                        .bind(batch.rows as i64).bind(invalid as i64).bind(batch.ambiguous as i64)
+                        .bind(repeats as i64).bind(baselines as i64).bind(crate::now() as i64).execute(&mut *writer.tx).await?;
+                    writer.tx.commit().await?;
+                } else {
+                    summary.accepted += batch.usage.len() as u64;
+                }
+                source.resume(cursor);
+                if done {
+                    break;
+                }
+            }
+        }
+        println!("{}", serde_json::to_string(&summary)?);
+        Ok(())
+    }
+}
