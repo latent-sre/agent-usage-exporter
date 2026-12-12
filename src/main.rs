@@ -1,3 +1,9 @@
+// Source data and exporter failures must not panic the long-running process.
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 mod metrics;
 mod output;
 mod provider;

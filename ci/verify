@@ -4,4 +4,5 @@ cd "$(dirname "$0")/.."
 rustc --version --verbose
 cargo fmt --check
 cargo clippy --locked --all-features --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features --document-private-items
 cargo test --locked --all-features
