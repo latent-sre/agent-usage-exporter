@@ -1271,3 +1271,39 @@ async fn explicit_native_mappings_require_matching_shape_and_unit() {
         assert!(!body.contains("ai_turns_total{"));
     }
 }
+
+#[tokio::test]
+async fn late_rows_never_turn_back_freshness_and_unknown_time_stays_absent() {
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("source");
+    fs::write(&path, "").unwrap();
+    let server = Server::start(dir.path(), &["--claude", "source"]);
+    let body = server.expect(&[UP]).await;
+    assert!(!body.contains("ai_collector_last_event_timestamp_seconds"));
+    let t = OffsetDateTime::now_utc().unix_timestamp();
+    let mut rows = String::new();
+    for (id, seconds) in [("later", t + 2), ("earlier", t), ("old", t - 86400 * 90)] {
+        let stamp = OffsetDateTime::from_unix_timestamp(seconds)
+            .unwrap()
+            .format(&Rfc3339)
+            .unwrap();
+        rows.push_str(&row(id, 40).replacen('{', &format!(r#"{{"timestamp":"{stamp}","#), 1));
+    }
+    append(&path, &rows);
+    let body = server
+        .expect(&[
+            UP,
+            EIGHTY,
+            r#"ai_collector_records_processed_total{agent="claude"} 3"#,
+        ])
+        .await;
+    let expected = format!(
+        r#"ai_collector_last_event_timestamp_seconds{{agent="claude"}} {}"#,
+        t + 2
+    );
+    assert!(
+        body.lines().any(|s| s == expected),
+        "latest source timestamp regressed"
+    );
+}

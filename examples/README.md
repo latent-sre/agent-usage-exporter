@@ -23,3 +23,7 @@ Add `--native` to send four synthetic Claude cumulative streams from a second Op
 The exporter runs from a private TOML file. The direct check and Alloy use a temporary scrape credential. The test also checks a new Codex session and a repeated completion, plus 35% remaining on a weekly primary and 75% on a five-hour secondary quota. Run with `--native --alloy` to relay both OTLP input transports and both output transports through Alloy. The output collectors still write independent files. Keep test traffic separate from production collectors.
 
 Run with `--native codex` or `--native codex --alloy` for the alternative histogram fixture. Six synthetic Codex histograms advance from one to three observations. Their sums add 1,000 inclusive input and 80 inclusive output. The reported total rises independently by 1,080. The native subtotal panel should show 600 cache reads, zero cache writes and 30 reasoning tokens. This variant skips the warm-up token and the total-only interval. The matching Codex file still supplies turns, sessions and quota.
+
+### Offline failure exercise
+
+On Linux with Bubblewrap, Python 3 and unprivileged network namespaces available, run `python3 examples/offline.py` after a release build. The harness exposes the binary, test script and system tools with no home directory, credentials or outside network. It fills a separate 1 MiB tmpfs, checks failure before credit, frees space and expects one +80. After killing the process it checks the scrape, diagnostics and remaining database files for the synthetic marker.

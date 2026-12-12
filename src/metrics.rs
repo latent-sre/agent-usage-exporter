@@ -31,6 +31,7 @@ pub struct Metrics {
     up: Gauge<u64>,
     success: Gauge<u64>,
     event: Gauge<u64>,
+    latest: std::sync::Mutex<[u64; 3]>,
     rows: Counter<u64>,
     invalid: Counter<u64>,
     duplicates: Counter<u64>,
@@ -68,6 +69,7 @@ impl Metrics {
             unclassified_records: counter("ai_collector_unclassified_records", "{record}"),
             up: gauge("ai_collector_up", "1"),
             success: gauge("ai_collector_last_success_timestamp_seconds", "s"),
+            latest: std::sync::Mutex::default(),
             event: gauge("ai_collector_last_event_timestamp_seconds", "s"),
             rows: counter("ai_collector_records_processed", "{record}"),
             invalid: counter("ai_collector_parse_errors", "{record}"),
@@ -195,8 +197,16 @@ impl Metrics {
         if u.model == Model::Unknown {
             self.unknown.add(1, std::slice::from_ref(&label));
         }
-        if let Some(time) = u.time.filter(|t| live && *t >= 0) {
-            self.event.record(time as u64, std::slice::from_ref(&label))
+        if let Some(time) = u.time.filter(|t| live && *t >= 0)
+            && let Ok(mut latest) = self.latest.lock()
+        {
+            let last = match agent {
+                Agent::Claude => &mut latest[0],
+                Agent::Codex => &mut latest[1],
+                Agent::Agy => &mut latest[2],
+            };
+            *last = (*last).max(time as u64);
+            self.event.record(*last, std::slice::from_ref(&label))
         }
         let model = KeyValue::new("model", u.model.name());
         for (kind, n) in u.tokens.classified() {
