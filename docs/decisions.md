@@ -40,8 +40,8 @@ Prefer incremental polling initially. Evaluate filesystem notifications only if 
 | --- | --- | --- |
 | Public identity and license | Keep this repo private during design. Check package names and third-party licenses before publishing | Owner chooses the public name, license and distribution policy. [AgentMeter](https://github.com/LyleMi/AgentMeter) already names a related project |
 | Safe correlation across machines | Require explicit shared account scope, test stable opaque identities and deletion on reconnect | If a safe cross-host match cannot be demonstrated, keep reports scoped and disclose overlap |
-| Native telemetry coverage | Require OTLP metrics input and output in v0.1. Keep log and trace handling off pending privacy tests | Sanitized interoperability tests can qualify additional signals |
-| Historical dashboards in standalone mode | Support local CLI and read-only API first | Repeated demand for offline charts could move an embedded UI forward |
+| Native telemetry coverage | Require OTLP metrics input and output in v0.1. Keep log and trace handling off pending privacy tests | Qualify opt-in traces and logs for v0.2 through privacy and interoperability tests |
+| Historical dashboards in standalone mode | Support local CLI and read-only API first | Test the planned v0.2 embedded UI against the same offline reports and scoped API |
 | Packaging | Test Linux binaries, containers and service examples first | Verified cross-platform discovery and packaging can qualify macOS and Windows |
 
-Track implementation in the [release plan](roadmap.md). An unchecked item is a goal and provides no evidence of support.
+Track implementation in the [v0.1 release plan](roadmap.md) and the [v0.2 proposal](v0.2.md). An unchecked item is a goal and provides no evidence of support.

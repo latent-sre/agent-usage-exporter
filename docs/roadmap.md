@@ -50,12 +50,6 @@ These are proposed budgets to validate on a reference machine. Record hardware, 
 | Scale | Import 10 GiB of synthetic history and query one million events |
 | Crash consistency | Zero missing acknowledged events or duplicate credits in the defined crash tests |
 
-## Follow-up candidates
+## Next release
 
-Prioritize from measured gaps and user demand. These items have no assigned release dates.
-
-- **More ways to inspect data** — embedded web dashboard, terminal UI, status line integrations, MCP, shell widgets, CSV alternatives such as Parquet and FinOps reports.
-- **Capacity planning** — quota forecasts with confidence intervals, exhaustion warnings, subscription comparisons, budgets, webhooks and anomaly detection. Keep automatic routing a separate decision.
-- **Broader sources** — Gemini CLI, OpenCode, Copilot CLI, Cursor, Aider, Cline, Roo Code, Kiro and Pi. Explore local inference, GPU and energy metrics.
-- **Team operations** — multi-tenant access control, hosted deployments, CI attribution and fleet packaging. Verify macOS and Windows before promising support.
-- **Execution analysis** — safe tool timing, failure patterns, subagent fan-out, context compaction, approval wait time and version comparisons. Do not turn activity counts into individual performance scores.
+The [v0.2 plan](v0.2.md) builds on this release with an embedded dashboard, capacity forecasts, read-only MCP tools, terminal integrations, execution analytics, opt-in traces and logs, and more providers. It separates core targets from follow-up work, experiments and longer-term ideas.
