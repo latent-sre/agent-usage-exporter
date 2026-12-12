@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Compare the PR merge to its base. Disabling rename detection checks both paths
+# when a build input is moved into the documentation tree.
+set -euo pipefail
+base=${1:?expected the PR base commit}
+docs=(':(exclude,glob)*.md' ':(exclude,glob)docs/**/*.md'
+      ':(exclude)examples/README.md' ':(exclude).github/pull_request_template.md')
+rust=(':(exclude,glob)src/**/*.rs' ':(exclude,glob)tests/**/*.rs')
+
+# A nonzero diff (including an unavailable base) never qualifies for a shortcut.
+if ! git rev-parse --verify --quiet "$base^{commit}" >/dev/null; then
+    echo full
+elif git diff --quiet --no-renames "$base" HEAD -- . "${docs[@]}"; then
+    echo docs
+elif git diff --quiet --no-renames "$base" HEAD -- . "${docs[@]}" "${rust[@]}"; then
+    echo rust
+else
+    echo full
+fi

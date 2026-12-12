@@ -9,6 +9,11 @@ on:
   schedule:
     - cron: '23 7 * * 1'
 
+# Supersede stale PRs only. Every main commit and tag gets its own build.
+concurrency:
+  group: exporter-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -24,27 +29,63 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+
+      - name: Select checks
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          mode=full
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            mode=$(./ci/pr-scope "$BASE_SHA")
+          fi
+          case "$mode" in
+            docs) git diff --check "$BASE_SHA" HEAD ;;
+            rust|full) ;;
+            *) exit 1 ;;
+          esac
+          echo "Checks: $mode"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo dependency downloads
+        if: steps.scope.outputs.mode != 'docs'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
 
       - name: Install checksum-pinned developer tools
+        if: steps.scope.outputs.mode != 'docs'
+        env:
+          MODE: ${{ steps.scope.outputs.mode }}
         run: |
-          ./ci/install-tools "$RUNNER_TEMP/exporter-tools"
+          ./ci/install-tools "$RUNNER_TEMP/exporter-tools" "$MODE"
           echo "$RUNNER_TEMP/exporter-tools" >> "$GITHUB_PATH"
 
       - name: Lint workflows and shell scripts, check dependencies and licenses
+        if: steps.scope.outputs.mode != 'docs'
         run: ./ci/lint
 
       - name: Check formatting, lint and replay synthetic usage
+        if: steps.scope.outputs.mode != 'docs'
         run: ./ci/verify
 
       - name: Install Linux packaging tools
+        if: steps.scope.outputs.mode == 'full'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends musl-tools skopeo umoci
 
       - name: Test the static executable and build the Docker archive
+        if: steps.scope.outputs.mode == 'full'
         run: ./ci/package-linux-amd64
 
       - name: Smoke test the packaged image without networking
+        if: steps.scope.outputs.mode == 'full'
         run: |
           set -euo pipefail
           docker load -i target/delivery/ai-exporter-linux-amd64.docker.tar
@@ -53,6 +94,7 @@ jobs:
           docker run --rm --network none --read-only "$image" --version
 
       - name: Record dependency inventory and build provenance
+        if: steps.scope.outputs.mode == 'full'
         run: ./ci/build-metadata
 
       - name: Retain private builds on main and version tags
