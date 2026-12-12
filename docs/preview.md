@@ -39,12 +39,37 @@ Run `ai-exporter serve --help`. The listener is IPv4 loopback only. Use one priv
 
 The [metrics catalog](metrics.md) defines units and labels. Only the output path, conditional reasoning, reader health, exclusions and push acknowledgments are implemented here. See [adapter allowlist](../src/provider.rs) for model aliases. Capability, account, quota, version, other token classes and cost coverage remain open.
 
+## Native Claude opt-in
+
+Select `--receive-http PORT`, `--receive-grpc PORT` or both, with `--receiver-token-file FILE`. Use distinct loopback ports for every listener and destination. The file must be owned by the process user with no group or other access. Supply a random 32–128 character printable ASCII token via protected runtime configuration. The sender must use Bearer authorization. A collector-only deployment can omit all file sources. Use [the synthetic example](../examples/README.md) to test without credentials or a provider login.
+
+This selects native telemetry as the **only live Claude writer** until shutdown. If also selected, Claude files continue to advance private checkpoints and reader health. A healthy file check cannot establish native availability. Watch received, rejected and duplicate point counters. There is no automatic fallback.
+
+The [Claude counter mapping](https://code.claude.com/docs/en/monitoring-usage) accepts uncompressed monotonic `claude_code.token.usage` sums in `tokens` with `type=output`, a session ID and nonnegative integral values. It needs valid start and end times. First cumulative points and resets establish zero-credit baselines. A delta must begin after startup. Exact repeats of the latest interval are acknowledged once per stream. Overlapping, reordered or unsupported points get partial rejection. Gaps can miss activity. Session, model, type, query source and effort identify a private stream. Keep a single producer per such combination. Multiple processes sharing a session or additional independent dimensions may collide. No request-level claims apply.
+
+The receivers limit messages to 256 KiB, process up to 512 points per request, restrict each point to 32 attributes and cap private stream state at 1,024 keys until restart. Neither traces nor logs are accepted. Native Codex histogram mapping and agy OTLP support are unverified. No receiver or outbound collector is enabled by default.
+
 ## Recovery boundaries
 
-The reader examines at most 512 rows and 1 MiB plus one lookahead byte per source per pass. It waits for a newline and skips oversized rows through the next newline. SQLite commits the cursor, provider context and keyed BLAKE3 replay evidence together before any live credit. No raw source lines, identifiers or paths are stored. Identity storage grows with the number of distinct records. Protect the database and its local key together.
+The reader examines at most 512 rows and 1 MiB plus one lookahead byte per source per pass. It waits for a newline and skips oversized rows through the next newline. SQLite commits the cursor, provider context and keyed BLAKE3 replay evidence together before any live credit. No raw source lines, identifiers or paths are stored. Running totals also have a session checkpoint so that a rotated Codex file missing an intermediate snapshot cannot lower its baseline. The streams table is added on first open. An older build will not maintain it. Back up private state with collection stopped before changing versions. Identity storage grows with the number of distinct records. Protect the database and its local key together.
 
 All bytes present on first open, restart, detected truncation or rotation form a baseline, including any row already started. This prevents import spikes and can miss activity across gaps. A keyed 256-byte cursor guard detects many same-inode replacements. Arbitrary in-place edits with an unchanged guard are outside the append-only contract. Timestamped records older than startup or over 60 seconds ahead receive no credit. Undated, previously unseen historical rows appended to active files cannot be distinguished from live usage. Keep imports separate. An unseen series may be absent until the first observation. Counters reset with the process. A crash between commit and delivery can lose an increment. Acknowledgment proves only receiver acceptance.
 
 ## Build evidence
 
 The direct dependency versions matched crates.io stable releases on 2026-12-12. The [lockfile](../Cargo.lock) uses MIT or Apache-2.0 compatible direct dependencies. Axum 0.8.9 pins matchit 0.8.4 exactly. Revisit on the next Axum upgrade. The two [trial graphs](../trials/compatibility/README.md) remain separate. The SDK's standard exporter in the trial returns success after logging partial rejection. The live push reader uses [official SDK conversion](https://docs.rs/opentelemetry-proto/0.33.1/opentelemetry_proto/) and generated messages directly so the [acknowledgment rules](https://opentelemetry.io/docs/specs/otlp/) can drive sent, rejected and error counts without logging receiver text.
+
+
+## Build a minimal image
+
+Use a static musl build on Linux amd64 with rustup and musl-gcc available. Copy only the release artifact and build instructions into the context. Keep image and native checksums together.
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --locked --release --target x86_64-unknown-linux-musl
+mkdir -p target/image
+cp Dockerfile .dockerignore target/x86_64-unknown-linux-musl/release/ai-exporter target/image/
+docker build --network=none -t ai-exporter:dev target/image
+```
+
+The [image](../Dockerfile) uses a numeric unprivileged user and a static binary. Use a dedicated read-only source mount and a separate private writable state directory owned by the selected UID. A neighboring collector must share the same isolated network namespace for loopback access. Publishing a port alone will not reach it. The container has no CLI tools, shell or provider credentials. See [packaging constraints](decisions.md) before testing. Docker runtime and arm64 qualification are still pending.
