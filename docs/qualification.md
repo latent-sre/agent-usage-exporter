@@ -1,6 +1,6 @@
 # Private candidate measurements
 
-All data were synthetic. These are development measurements on one Linux x86-64 VM on 2026-12-12. They do not measure installed provider behavior or a remote network. The VM reported Ubuntu 26.04.1, 10 vCPUs on a Ryzen 9 9900X and 18.96 GiB of memory. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
+The synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The separate provider check is identified explicitly. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
 
 ## One synthetic year
 
@@ -62,3 +62,15 @@ The first [hosted full workflow](https://github.com/latent-sre/agent-usage-expor
 The [next full run](https://github.com/latent-sre/agent-usage-exporter/actions/runs/48963784812) passed PostgreSQL and arm64, including Docker Compose. The amd64 musl test failed on the synthetic demo. A diagnostic build of `59a02fb` reproduced five SQLite busy errors in 300 runs on disk, using five concurrent demo processes restricted to two vCPUs. A tmpfs run had not exposed the issue. Each process had its own fixture and database.
 
 The importer now awaits rollback on an empty pass and waits for the SQLite worker to close before releasing the directory lock. The demo also closes both stores before cleanup. The same 300-run on-disk check passed without retries. The standard integration test retains the import, immediate reopen and delivery sequence.
+
+## Build paths and oversized records
+
+On Linux amd64 with Rust 1.100.1, the [path check](../SECURITY.md#build-path-privacy) rejected the previous local release executables. At `306d13b` it accepted the default release build and the amd64 and arm64 musl packages. The native and Docker bytes matched on both architectures. The cross-built arm64 demo ran under QEMU. Compiled C dependencies can retain paths in debug symbols. Keep debug builds out of distribution.
+
+The [live regression](../tests/live.rs) used synthetic rows larger than two input buffers. Before the change, two content rows marked token collection unhealthy. The revised reader counted the rows without decoding their bodies. An oversized usage event and an unknown event still triggered two errors. A subsequent valid snapshot recovered the reader and contributed exactly 80 tokens.
+
+## Antigravity CLI provider check
+
+On 2026-12-12, the Linux amd64 build at `306d13b` observed one fresh Antigravity CLI 1.5.29 print-mode turn using a synthetic prompt. The completed planner step and final result agreed on inclusive output. The watched transcript, authenticated scrape, Alloy, Prometheus and provisioned Grafana query all matched that increment. The transcript did not provide the full input breakdown.
+
+A separate isolated process replayed the final JSON result twice. The scrape and decoded cumulative OTLP/HTTP and OTLP/gRPC points matched the reported input, output and total once. These are alternative representations of the same turn. Never sum them. No provider-native OTLP signal, multi-turn recovery or other CLI version was tested.
