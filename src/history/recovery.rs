@@ -34,13 +34,13 @@ async fn snapshot(store: &mut Store, shared: bool) -> Result<Transaction<'_, Any
     Ok(tx)
 }
 async fn page(
-    tx: &mut Transaction<'_, Any>,
+    tx: &mut AnyConnection,
     scope: &str,
     after: &(String, i64, String),
 ) -> Result<Vec<Revision>> {
     Ok(sqlx::query_as("SELECT event_id,revision,digest,payload FROM aue_revisions
         WHERE scope=$1 AND (event_id,revision,digest)>($2,$3,$4) ORDER BY event_id,revision,digest LIMIT 256")
-        .bind(scope).bind(&after.0).bind(after.1).bind(&after.2).fetch_all(&mut **tx).await?)
+        .bind(scope).bind(&after.0).bind(after.1).bind(&after.2).fetch_all(&mut *tx).await?)
 }
 fn check_fact(secret: &Key, row: &Revision) -> Result<Fact> {
     let (id, rev, digest, payload) = row;
@@ -55,13 +55,19 @@ fn check_fact(secret: &Key, row: &Revision) -> Result<Fact> {
 }
 
 pub(super) async fn verify(store: &mut Store, shared: bool) -> Result<Manifest> {
-    let mut result = Manifest::default();
-    let mut checksum = blake3::Hasher::new_keyed(&store.secret);
     let scope = store.scope.clone();
     let secret = store.secret;
     let mut tx = snapshot(store, shared).await?;
+    let result = manifest(&mut tx, &scope, &secret).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<Manifest> {
+    let mut result = Manifest::default();
+    let mut checksum = blake3::Hasher::new_keyed(secret);
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM aue_scopes WHERE scope=$1")
-        .bind(&scope)
+        .bind(scope)
         .fetch_one(&mut *tx)
         .await?;
     if count != 1 {
@@ -70,12 +76,12 @@ pub(super) async fn verify(store: &mut Store, shared: bool) -> Result<Manifest> 
     let mut after = Default::default();
     let mut distinct = 0;
     loop {
-        let rows = page(&mut tx, &scope, &after).await?;
+        let rows = page(tx, scope, &after).await?;
         if rows.is_empty() {
             break;
         }
         for row in rows {
-            check_fact(&secret, &row)?;
+            check_fact(secret, &row)?;
             if row.0 != after.0 {
                 distinct += 1;
             }
@@ -90,7 +96,7 @@ pub(super) async fn verify(store: &mut Store, shared: bool) -> Result<Manifest> 
             "SELECT e.event_id,e.revision,e.digest,e.payload,e.conflicted,e.deleted FROM aue_events e
              JOIN aue_revisions r ON e.scope=r.scope AND e.event_id=r.event_id AND e.revision=r.revision AND e.digest=r.digest
              WHERE e.scope=$1 AND e.event_id>$2 ORDER BY e.event_id LIMIT 256")
-            .bind(&scope).bind(&cursor).fetch_all(&mut *tx).await?;
+            .bind(scope).bind(&cursor).fetch_all(&mut *tx).await?;
         if rows.is_empty() {
             break;
         }
@@ -98,7 +104,7 @@ pub(super) async fn verify(store: &mut Store, shared: bool) -> Result<Manifest> 
             cursor.clone_from(&id);
             checksum.update(digest.as_bytes());
             checksum.update(&conflict.to_le_bytes());
-            let fact = check_fact(&secret, &(id, rev, digest, payload))?;
+            let fact = check_fact(secret, &(id, rev, digest, payload))?;
             if fact.deleted != (deleted != 0) {
                 return Err("deletion mismatch".into());
             }
@@ -126,16 +132,15 @@ pub(super) async fn verify(store: &mut Store, shared: bool) -> Result<Manifest> 
     }
     let missing:i64=sqlx::query_scalar("SELECT COUNT(*) FROM aue_outbox q WHERE q.scope=$1 AND NOT EXISTS
         (SELECT 1 FROM aue_revisions r WHERE q.scope=r.scope AND q.event_id=r.event_id AND q.revision=r.revision AND q.digest=r.digest)")
-        .bind(&scope).fetch_one(&mut *tx).await?;
+        .bind(scope).fetch_one(&mut *tx).await?;
     if missing != 0 {
         return Err("missing pending revisions".into());
     }
     result.pending = sqlx::query_scalar("SELECT COUNT(*) FROM aue_outbox WHERE scope=$1")
-        .bind(&scope)
+        .bind(scope)
         .fetch_one(&mut *tx)
         .await?;
     result.digest = checksum.finalize().to_hex().to_string();
-    tx.commit().await?;
     Ok(result)
 }
 
@@ -223,44 +228,130 @@ pub struct Migrate {
     #[arg(long)]
     apply: bool,
 }
+// Revisions alone cannot reproduce which overlapping interval arrived first.
+// Copy the winning revision and conflict flag, plus the original span guards
+// (including those retained after deletion). Checkpoints and queues stay local.
+async fn copy_scope(
+    source: &mut AnyConnection,
+    dest: &mut AnyConnection,
+    scope: &str,
+    secret: &Key,
+) -> Result<()> {
+    let mut after = (String::new(), 0i64, String::new());
+    loop {
+        let rows: Vec<(String, i64, String, String, i64, i64)> = sqlx::query_as(
+            "SELECT r.event_id,r.revision,r.digest,r.payload,r.observed,COALESCE(e.conflicted,-1)
+             FROM aue_revisions r LEFT JOIN aue_events e
+               ON (e.scope,e.event_id,e.revision,e.digest)=(r.scope,r.event_id,r.revision,r.digest)
+             WHERE r.scope=$1 AND (r.event_id,r.revision,r.digest)>($2,$3,$4)
+             ORDER BY r.event_id,r.revision,r.digest LIMIT 256",
+        )
+        .bind(scope)
+        .bind(&after.0)
+        .bind(after.1)
+        .bind(&after.2)
+        .fetch_all(&mut *source)
+        .await?;
+        if rows.is_empty() {
+            break;
+        }
+        for (id, revision, digest, payload, observed, conflict) in rows {
+            let row = (id, revision, digest, payload);
+            let fact = check_fact(secret, &row)?;
+            sqlx::query(
+                "INSERT INTO aue_revisions VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+            )
+            .bind(scope)
+            .bind(&row.0)
+            .bind(revision)
+            .bind(&row.2)
+            .bind(&row.3)
+            .bind(observed)
+            .execute(&mut *dest)
+            .await?;
+            if conflict >= 0 {
+                sqlx::query(
+                    "INSERT INTO aue_events VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+                     ON CONFLICT(scope,event_id) DO UPDATE SET
+                       revision=excluded.revision,digest=excluded.digest,happened=excluded.happened,
+                       payload=excluded.payload,conflicted=excluded.conflicted,deleted=excluded.deleted
+                     WHERE aue_events.deleted=0",
+                )
+                .bind(scope).bind(&row.0).bind(revision).bind(&row.2).bind(fact.at)
+                .bind(&row.3).bind(conflict).bind(i64::from(fact.deleted))
+                .execute(&mut *dest).await?;
+            }
+            after = (row.0, revision, row.2);
+        }
+    }
+    sqlx::query("DELETE FROM aue_spans WHERE scope=$1")
+        .bind(scope)
+        .execute(&mut *dest)
+        .await?;
+    let mut cursor = (String::new(), 0i64, 0i64);
+    loop {
+        let spans: Vec<(String, i64, i64, i64, String)> = sqlx::query_as(
+            "SELECT session_id,basis,begin_at,finish,event_id FROM aue_spans
+             WHERE scope=$1 AND (session_id,basis,finish)>($2,$3,$4)
+             ORDER BY session_id,basis,finish LIMIT 256",
+        )
+        .bind(scope)
+        .bind(&cursor.0)
+        .bind(cursor.1)
+        .bind(cursor.2)
+        .fetch_all(&mut *source)
+        .await?;
+        if spans.is_empty() {
+            break;
+        }
+        for (session, basis, start, end, id) in spans {
+            sqlx::query("INSERT INTO aue_spans VALUES($1,$2,$3,$4,$5,$6)")
+                .bind(scope)
+                .bind(&session)
+                .bind(basis)
+                .bind(start)
+                .bind(end)
+                .bind(id)
+                .execute(&mut *dest)
+                .await?;
+            cursor = (session, basis, end);
+        }
+    }
+    Ok(())
+}
+
 impl Migrate {
     pub async fn run(mut self) -> Result<()> {
         let to_pg = matches!(self.to, Destination::Postgres);
         self.storage.hybrid = true;
         let mut source = self.storage.connect(!to_pg, false).await?;
-        let expected = verify(&mut source, !to_pg).await?;
+        let scope = source.scope.clone();
+        let secret = source.secret;
+        let mut tx = snapshot(&mut source, !to_pg).await?;
+        let expected = manifest(&mut tx, &scope, &secret).await?;
         if !self.apply {
+            tx.commit().await?;
             println!("{}", serde_json::json!({"applied":false,"source":expected}));
             return Ok(());
         }
         let mut dest = self.storage.open(to_pg).await?;
-        if dest.scope != source.scope {
+        if dest.scope != scope {
             return Err("scope mismatch".into());
         }
         dest.enqueue = false;
-        let scope = source.scope.clone();
-        let secret = source.secret;
-        let mut tx = snapshot(&mut source, !to_pg).await?;
-        let mut after = Default::default();
-        loop {
-            let rows = page(&mut tx, &scope, &after).await?;
-            if rows.is_empty() {
-                break;
-            }
-            let mut w = dest.writer().await?;
-            for row in rows {
-                let fact = check_fact(&secret, &row)?;
-                w.apply(&row.0, row.1, &fact).await?;
-                after = (row.0, row.1, row.2);
-            }
-            w.commit().await?;
-        }
+        let mut writer = dest.writer().await?;
+        copy_scope(&mut tx, &mut writer.tx, &scope, &secret).await?;
         tx.commit().await?;
-        let actual = verify(&mut dest, to_pg).await?;
+        let actual = manifest(&mut writer.tx, &scope, &secret).await?;
         let matched = actual.digest == expected.digest && actual.tokens == expected.tokens;
+        if matched {
+            writer.commit().await?;
+        } else {
+            writer.tx.rollback().await?;
+        }
         println!(
             "{}",
-            serde_json::json!({"applied":true,"matched":matched,"source":expected,"destination":actual})
+            serde_json::json!({"applied":matched,"matched":matched,"source":expected,"destination":actual})
         );
         if !matched {
             return Err("discrepancy".into());

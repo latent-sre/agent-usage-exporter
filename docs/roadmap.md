@@ -6,6 +6,8 @@ The checklist distinguishes the private candidate from provider-account and publ
 
 **Current scope.** Keep the private candidate in the [single release PR](../CONTRIBUTING.md#v01-release-work) and use synthetic fixtures in the repository and CI. The owner separately authorized passive collection for one private installation. Controlled signed-in turns, quota-consuming trials and publication remain deferred. The license, public identity and security contact are open.
 
+**PR #5 review checks.** The [history suite](../tests/history.rs) covers unchanged Codex snapshots at an attribution boundary and [migration](history.md#recovery-commands) of overlapping replica intervals, including retries and rollback. The [live suite](../tests/live.rs) checks quota updates within one second. The [dashboard test](../examples/README.md) checks that a partial Claude request hides the cache share after a complete one.
+
 ## 1. Get one real measurement through both outputs
 
 **Development progress.** The [local binary](preview.md) now has a [synthetic replay suite](../tests/live.rs) and a [GitHub Actions workflow](../.github/workflows/verify.yml). Native Claude, Codex and agy readers share a checkpoint and output path. The [reader comparison](../trials/parser-comparison/README.md) includes Codex inheritance and interactive agy coverage. Real turn verification and public release remain deferred.

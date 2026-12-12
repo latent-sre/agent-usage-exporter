@@ -315,14 +315,15 @@ fn replicas_cannot_add_overlapping_codex_intervals() {
     let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
     let tmp = tempdir().unwrap();
     let root = tmp.path();
-    fixture(root);
+    // Fixed correlation key makes the wider interval sort before the credited one.
+    private(root, "key", &"04".repeat(32));
     let header = json!({"type":"session_meta","payload":{"id":"PRIVATE"}});
     let token = |n| json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":n,"total_tokens":n}}}});
     let mut args = vec![
         "--postgres-file",
         &uri,
         "--account",
-        "one",
+        "overlap",
         "--key-file",
         "key",
         "--hybrid",
@@ -345,6 +346,37 @@ fn replicas_cannot_add_overlapping_codex_intervals() {
     let report = run(root, &args, &["report", "--fleet"]);
     assert_eq!(report["total"]["tokens"], 80);
     assert_eq!(report["conflicts"], 1);
+    args[10] = "restored";
+    for to in ["sqlite", "sqlite", "postgres"] {
+        let migrated = run(root, &args, &["migrate", "--to", to, "--apply"]);
+        assert_eq!(migrated["matched"], true);
+        assert_eq!(migrated["destination"]["tokens"], 80);
+        assert_eq!(migrated["destination"]["conflicts"], 1);
+    }
+    // A new copy with an unseen endpoint inside the restored interval
+    // must still be quarantined after the migration and its retry.
+    fs::write(
+        root.join("later"),
+        format!("{header}\n{}\n{}\n", token(120), token(160)),
+    )
+    .unwrap();
+    assert_eq!(
+        run(root, &args, &["import", "--codex", "later"])["conflicts"],
+        1
+    );
+    assert_eq!(run(root, &args, &["report"])["total"]["tokens"], 80);
+
+    // A divergent destination must retain its original events and pending work.
+    args[10] = "divergent";
+    fs::write(root.join("extra"), row("extra", START, 50)).unwrap();
+    run(root, &args, &["import", "--claude", "extra"]);
+    let before = run(root, &args, &["verify"]);
+    assert!(
+        !command(root, &args, &["migrate", "--to", "sqlite", "--apply"])
+            .status
+            .success()
+    );
+    assert_eq!(run(root, &args, &["verify"]), before);
 }
 
 #[test]
@@ -762,4 +794,32 @@ fn explain_accounts_for_every_row_without_retaining_input() {
         r["lifetime_reconciliation"]["legacy_rows_without_detail"],
         0
     );
+}
+
+#[test]
+fn repeated_codex_snapshot_establishes_an_attribution_boundary() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let boundary = "2026-03-09T00:00:00Z";
+    let token = |t, n| json!({"timestamp":t,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":n}}}});
+    let file = root.join("rollout");
+    let mut rows = format!(
+        "{}\n{}\n{}\n",
+        json!({"type":"session_meta","payload":{"id":"a"}}),
+        token("2026-03-08T23:59:00Z", 100),
+        token(boundary, 100)
+    );
+    fs::write(&file, &rows).unwrap();
+    let import = ["import", "--codex", "rollout", "--since", boundary];
+    assert_eq!(run(root, &[], &import)["accepted"], 0);
+    // Resume the checkpoint and encounter an older copy of the same total.
+    rows.push_str(&format!(
+        "{}\n{}\n",
+        token("2026-03-08T23:59:30Z", 100),
+        token("2026-03-09T00:01:00Z", 180)
+    ));
+    fs::write(&file, rows).unwrap();
+    assert_eq!(run(root, &[], &import)["outside_window"], 0);
+    assert_eq!(run(root, &[], &import)["rows"], 0);
+    assert_eq!(run(root, &[], &["report"])["total"]["tokens"], 80);
 }

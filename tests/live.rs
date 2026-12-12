@@ -94,14 +94,18 @@ async fn live_claude() {
     let args = ["--claude", "PRIVATE.jsonl"];
     let server = Server::start(dir.path(), &args);
     let zero = r#"ai_tokens_total{agent="claude",model="demo",type="output"} 0"#;
-    server.expect(&[UP, zero]).await;
+    server
+        .expect(&[UP, zero, r#"ai_input_breakdown_complete{agent="claude"} 1"#])
+        .await;
     let new = row("new", 80);
     let (a, b) = new.split_at(41);
     append(&path, a);
     tokio::time::sleep(Duration::from_millis(150)).await;
     server.expect(&[zero]).await;
     append(&path, b);
-    server.expect(&[EIGHTY]).await;
+    server
+        .expect(&[EIGHTY, r#"ai_input_breakdown_complete{agent="claude"} 0"#])
+        .await;
     append(
         &path,
         &format!("{new}{}{}PRIVATE\n", row("new", 12), row("new", 100)),
@@ -1526,4 +1530,30 @@ async fn watched_quota_uses_observation_time_even_if_reset_moves_earlier() {
     assert!(!body.contains(r#"reason="out_of_order""#));
     append(&path, &limits(now - 1, "codex", 15, 20, now + 897));
     server.expect(&[r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.85"#]).await;
+}
+
+#[tokio::test]
+async fn quota_orders_snapshots_within_one_second() {
+    let dir = tempdir().unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp() - 1;
+    let snapshot = |fraction: &str, used| {
+        limits(now, "codex", used, 10, now + 500).replace("Z\"", &format!(".{fraction}Z\""))
+    };
+    fs::write(
+        dir.path().join("session"),
+        format!(
+            "{}{}{}{}",
+            snapshot("100", 20),
+            snapshot("900", 100),
+            snapshot("900", 100),
+            snapshot("400", 30)
+        ),
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &["--codex", "session", "--codex-quota"]);
+    server.expect(&[
+        r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0"#,
+        r#"ai_quota_exhausted{agent="codex",bucket="primary",scope="local",window="weekly"} 1"#,
+        &format!(r#"ai_quota_last_observation_timestamp_seconds{{agent="codex",bucket="primary",scope="local",window="weekly"}} {now}"#),
+    ]).await;
 }
