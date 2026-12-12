@@ -169,9 +169,28 @@ impl Storage {
         let installation = hex(key(&secret, &[b"host", machine.as_bytes()]));
         let mut tx = db.begin().await?;
         if write {
-            sqlx::raw_sql(include_str!("schema.sql"))
-                .execute(&mut *tx)
+            let mut initialize = true;
+            if direct {
+                // PostgreSQL IF NOT EXISTS cannot arbitrate two concurrent
+                // catalog inserts. Release this database-local lock at commit,
+                // before any source reads or per-account transactions.
+                sqlx::query("SELECT 1::bigint FROM pg_advisory_xact_lock(1096107313, 1)")
+                    .execute(&mut *tx)
+                    .await?;
+                // Reissuing CREATE INDEX on an existing database can deadlock
+                // with a writer holding the scope row while adding its events.
+                let exists: i64 = sqlx::query_scalar(
+                    "SELECT CASE WHEN to_regclass('aue_schema') IS NULL THEN 0 ELSE 1 END::bigint",
+                )
+                .fetch_one(&mut *tx)
                 .await?;
+                initialize = exists == 0;
+            }
+            if initialize {
+                sqlx::raw_sql(include_str!("schema.sql"))
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         let versions: Vec<i64> = sqlx::query_scalar("SELECT version FROM aue_schema")
             .fetch_all(&mut *tx)
