@@ -7,7 +7,7 @@ enum Format {
     Csv,
 }
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Clone)]
 pub struct Report {
     #[command(flatten)]
     storage: Storage,
@@ -80,6 +80,10 @@ impl Group {
 }
 impl Report {
     pub async fn run(self, explain: bool) -> Result<()> {
+        println!("{}", self.render(explain).await?);
+        Ok(())
+    }
+    async fn render(&self, explain: bool) -> Result<String> {
         let prices = crate::prices::Book::load(self.prices.as_deref())?;
         let zone = TimeZone::get(&self.zone)?;
         let today = Timestamp::now().to_zoned_datetime(zone.clone()).date();
@@ -177,22 +181,141 @@ impl Report {
         match self.format {
             Format::Json => {
                 let rows:Vec<_>=groups.into_iter().map(|((date,agent,model),v)|serde_json::json!({"date":date,"agent":agent,"model":model,"usage":v})).collect();
-                println!(
-                    "{}",
-                    serde_json::json!({"unit":"token","pricing_version":prices.as_ref().map(|b|b.version),"zone":self.zone,"since":start.map(|v|v.to_string()),"until":end.map(|v|v.to_string()),
+                let shared =
+                    self.fleet || self.storage.postgres_file.is_some() && !self.storage.hybrid;
+                let report = serde_json::json!({
+                    "unit":"token",
+                    "pricing_version":prices.as_ref().map(|b|b.version),
+                    "zone":self.zone,
+                    "since":start.map(|v|v.to_string()),
+                    "until":end.map(|v|v.to_string()),
                     "attribution":if self.storage.account.is_some(){"configured"}else{"unknown"},
-                    "scope":if self.fleet||self.storage.postgres_file.is_some()&&!self.storage.hybrid{"shared"}else{"local"},
-                    "total":total,"groups":rows,"unknown_time":unknown_time,"excluded_undated":bounded,"conflicts":conflicts,"deleted":deleted,
-                    "pending":pending,"source_lifetime":{"scanned":coverage.0,"invalid":coverage.1,"ambiguous":coverage.2,"repeats":coverage.3,"baselines":coverage.4,"last_import":(coverage.5!=0).then_some(coverage.5)},"sample":sample})
-                );
+                    "scope":if shared{"shared"}else{"local"},
+                    "total":total,
+                    "groups":rows,
+                    "unknown_time":unknown_time,
+                    "excluded_undated":bounded,
+                    "conflicts":conflicts,
+                    "deleted":deleted,
+                    "pending":pending,
+                    "source_lifetime":{
+                        "scanned":coverage.0,"invalid":coverage.1,"ambiguous":coverage.2,
+                        "repeats":coverage.3,"baselines":coverage.4,
+                        "last_import":(coverage.5!=0).then_some(coverage.5)
+                    },
+                    "sample":sample
+                });
+                Ok(serde_json::to_string(&report)?)
             }
             Format::Csv => {
-                println!("date,agent,model,events,tokens");
+                use std::fmt::Write;
+                let mut out = String::from("date,agent,model,events,tokens");
                 for ((day, agent, model), v) in groups {
-                    println!("{day},{agent},{model},{},{}", v.events, v.tokens)
+                    write!(out, "\n{day},{agent},{model},{},{}", v.events, v.tokens)?;
                 }
+                Ok(out)
             }
         }
+    }
+}
+
+#[derive(clap::Args)]
+pub struct Api {
+    /// Owner-only bearer token dedicated to this report scope.
+    #[arg(long)]
+    token_file: PathBuf,
+    #[arg(long, default_value_t = 9109)]
+    port: u16,
+    #[command(flatten)]
+    report: Report,
+}
+
+impl Api {
+    pub async fn run(mut self) -> Result<()> {
+        use axum::{
+            Router,
+            http::{HeaderMap, StatusCode, Uri},
+            routing::get,
+        };
+        use std::sync::Arc;
+        use tokio::sync::Semaphore;
+        let token = crate::access::Bearer::read(&self.token_file)?;
+        self.report.daily = true;
+        if !matches!(self.report.format, Format::Json) {
+            return Err("JSON only".into());
+        }
+        if !self.report.today {
+            let (Some(a), Some(b)) = (self.report.since, self.report.until) else {
+                return Err("choose dates".into());
+            };
+            let seconds = |d: Date| {
+                d.at(0, 0, 0, 0)
+                    .in_tz("UTC")
+                    .map(|z| z.timestamp().as_second())
+            };
+            if !(1..=31 * 86400).contains(&(seconds(b)? - seconds(a)?)) {
+                return Err("interval too long".into());
+            }
+        }
+        let report = Arc::new(self.report);
+        // Fail before binding for unknown accounts, invalid prices or bad zones.
+        let mut store = report.storage.connect(report.fleet, false).await?;
+        TimeZone::get(&report.zone)?;
+        crate::prices::Book::load(report.prices.as_deref())?;
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM aue_scopes WHERE scope=$1")
+            .bind(&store.scope)
+            .fetch_one(&mut store.db)
+            .await?;
+        if count != 1 {
+            return Err("unknown scope".into());
+        }
+        drop(store);
+        let permits = Arc::new(Semaphore::new(1));
+        let handler = move |headers: HeaderMap, uri: Uri| {
+            let report = report.clone();
+            let permits = permits.clone();
+            async move {
+                let response = |status, body: String| {
+                    (
+                        status,
+                        [
+                            ("content-type", "application/json"),
+                            ("cache-control", "no-store"),
+                        ],
+                        body,
+                    )
+                };
+                if !token.accepts(headers.get("authorization").map(|h| h.as_bytes())) {
+                    return response(
+                        StatusCode::UNAUTHORIZED,
+                        r#"{"error":"unauthorized"}"#.into(),
+                    );
+                }
+                if uri.query().is_some() {
+                    return response(StatusCode::BAD_REQUEST, r#"{"error":"fixed scope"}"#.into());
+                }
+                let Ok(_permit) = permits.try_acquire() else {
+                    return response(StatusCode::TOO_MANY_REQUESTS, r#"{"error":"busy"}"#.into());
+                };
+                match tokio::time::timeout(std::time::Duration::from_secs(5), report.render(false))
+                    .await
+                {
+                    Ok(Ok(body)) if body.len() <= 512 * 1024 => response(StatusCode::OK, body),
+                    _ => response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        r#"{"error":"report unavailable"}"#.into(),
+                    ),
+                }
+            }
+        };
+        let app = Router::new().route("/api/v1/usage/daily", get(handler));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", self.port)).await?;
+        println!("http://{}/api/v1/usage/daily", listener.local_addr()?);
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await?;
         Ok(())
     }
 }

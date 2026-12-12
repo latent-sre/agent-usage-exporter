@@ -113,7 +113,7 @@ Storage and collector modes are independent. For a collector, `passive` reads lo
 
 ## Read-only HTTP API
 
-Publish an OpenAPI contract before freezing the interface. Keep query access private by default. Restrict remote clients to authorized accounts, enforce request limits, paginate long intervals and return structured errors without filesystem details. Never expose a SQL console, raw transcripts or configuration mutations.
+The [private daily report](history.md#private-report-endpoint) implements one bounded route. Additional routes below remain proposals. Keep query access private by default. Restrict remote clients to authorized accounts, enforce request limits, paginate long intervals and return structured errors without filesystem details. Never expose a SQL console, raw transcripts or configuration mutations.
 
 | Route | Proposed answer |
 | --- | --- |
