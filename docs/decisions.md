@@ -24,11 +24,21 @@ A subsequent metadata check found no obvious account field in the Claude and agy
 
 Use the [accounting example](accounting.md) to test historical corrections after live export works. Record formats and quota features vary by version. A previous [Codex fork accounting report](https://github.com/ccusage/ccusage/issues/897) offers another useful reproduction pattern.
 
-## Reader options to compare on the first export
+## Reader selection
+
+**Recommended sequence.** Build our own incremental Claude path first. Own the cursor, durable request identity, corrections, privacy filter and export lifecycle regardless of who supplies each parser. Keep the [synthetic comparison](../trials/parser-comparison/README.md) repeatable and retain a single live writer per source.
+
+1. Start with one append-only Claude stream. Turn the trial reader into a bounded, restart-safe adapter before it touches real history. Verify truncation, incomplete lines, copied sessions, downward revisions and missing identity. The control's largest-seen count rule is limited to the synthetic fixture.
+2. Evaluate Tokscale Core separately for Codex and agy as we add them. Try its per-file API first where fork handling or decoding SQLite generation records would otherwise require another custom reader. Compare on the same inputs in isolation. Never send both results into the same live total.
+3. Keep the native Claude reader if it remains accurate and inexpensive. Adopt a Tokscale adapter for a specific provider when it passes the same accuracy, privacy, recovery and resource checks and reduces maintenance or provides better coverage. Switch at a verified baseline and retain the previous reader until a replay proves rollback. There is no scheduled wholesale migration.
+
+On a synthetic Claude append the native reader read about 16 KiB and the Tokscale per-file wrapper read about 32 MiB. The wrapper used less peak memory. Both recognized a copied request. The benchmark gives no performance ranking for Codex or agy.
+
+### Alternatives and open questions
 
 | Project | What it makes possible | Question to resolve |
 | --- | --- | --- |
-| [VCT Core](https://docs.rs/vct-core/latest/vct_core/) | Usage-only parsing of all three initial provider formats passed the synthetic trial | Can it preserve event identity across files and avoid rescanning history within the resource budget? |
+| [VCT Core](https://docs.rs/vct-core/latest/vct_core/) | Usage-only parsing of all three initial provider formats passed the synthetic trial | The tested aggregate double-counted a cross-session copy. Can verified per-request identity be recovered before aggregation? |
 | [Tokscale](https://github.com/junhoyeo/tokscale) | Rust parsing across many tools, including local Antigravity CLI databases | Can its library parse incremental input with a stable, compatible license and no unexpected egress? |
 | [ai-token-exporter](https://github.com/jimyag/ai-token-exporter) | One Prometheus scrape for multiple providers with compact labels | How do snapshot gauges behave after files disappear or nested sessions move? |
 | [token-exporter](https://github.com/xavier-niu/token-exporter) | Persistent offsets, pricing and project attribution | Can the same workflow avoid project names in exported labels? |
@@ -50,7 +60,7 @@ Use the [locked Rust trial](../trials/compatibility/README.md) as the starting p
 | v0.1 core | Rust 2024, Tokio, Axum, Tower, Clap, Serde, serde_json, TOML, thiserror, tracing, tracing-subscriber and walkdir | Keep blocking reads off runtime workers. Add tower-http or anyhow only for a specific use |
 | v0.1 metrics | Official OpenTelemetry Rust SDK with a Prometheus registry and OTLP exporters | One normalized instrument feeds all outputs. Preserve incoming aggregates without inventing individual observations |
 | v0.1 OTLP receiver | Official opentelemetry-proto service and message types with Tonic, Prost and Axum | Own input limits, privacy and duplicate handling. Keep a separate receiver test for each transport |
-| v0.1 provider trial | VCT Core behind an optional adapter | Qualify incremental parsing and privacy before adoption. Keep Tokscale in a separate comparison process |
+| v0.1 readers | Native Claude first, Tokscale per-file adapters under evaluation for Codex and agy | Keep VCT as an independent reference. Its SQLite dependency conflicts with Tokscale in one Cargo graph |
 | v0.1 storage | SQLx with SQLite and PostgreSQL | Share a single native SQLite binding with the parser. Recheck the feature graph on upgrades. Implement shared storage after the first export |
 | Later v0.1 | Assess chrono and chrono-tz, rust_decimal, CSV and utoipa when implementing reports and API documentation | Outside the current compatibility build |
 | v0.2 candidates | Reuse the HTTP stack for sync. Evaluate rmcp for MCP, rust-embed for the UI and separate OTel trace and log features | Test these extensions independently. Do not add them to the first exporter by default |

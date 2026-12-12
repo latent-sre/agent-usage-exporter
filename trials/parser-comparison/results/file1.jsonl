@@ -1,0 +1,10 @@
+{"parser": "file", "phase": "first", "expected": 10485760, "total": 10485760, "ms": 756.576, "inner_ms": 756.064, "read": 2147489873, "peak_kib": 20560}
+{"parser": "file", "phase": "repeat", "expected": 10485760, "total": 10485760, "ms": 0.146, "inner_ms": 0.108, "read": 5, "peak_kib": 20560}
+{"parser": "file", "phase": "repeat", "expected": 10485760, "total": 10485760, "ms": 0.123, "inner_ms": 0.085, "read": 5, "peak_kib": 20560}
+{"parser": "file", "phase": "repeat", "expected": 10485760, "total": 10485760, "ms": 0.129, "inner_ms": 0.098, "read": 5, "peak_kib": 20560}
+{"parser": "file", "phase": "append", "expected": 10485840, "total": 10485840, "ms": 11.497, "inner_ms": 11.459, "read": 33570821, "peak_kib": 20560}
+{"parser": "file", "phase": "append", "expected": 10485920, "total": 10485920, "ms": 11.503, "inner_ms": 11.445, "read": 33587205, "peak_kib": 20560}
+{"parser": "file", "phase": "append", "expected": 10486000, "total": 10486000, "ms": 11.582, "inner_ms": 11.517, "read": 33603589, "peak_kib": 20560}
+{"parser": "file", "phase": "same_file_repeat", "expected": 10486000, "total": 10486000, "ms": 11.447, "inner_ms": 11.387, "read": 33619973, "peak_kib": 20560}
+{"parser": "file", "phase": "cross_file_copy", "expected": 10486000, "total": 10486000, "ms": 0.162, "inner_ms": 0.122, "read": 16389, "peak_kib": 20560}
+{"parser": "file", "phase": "updated", "expected": 10486010, "total": 10486010, "ms": 11.423, "inner_ms": 11.378, "read": 33636357, "peak_kib": 20560}

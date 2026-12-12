@@ -1,0 +1,60 @@
+# Choosing a live usage reader
+
+**Start with our own incremental Claude reader.** Keep the exporter responsible for file positions, request identity, corrections, privacy and delivery. Qualify Tokscale's per-file readers for other providers as each one comes online. The choice can differ by provider. The full-history scan remains useful for offline verification.
+
+## Evidence from the 2026-12-12 trial
+
+The [original measurements](results/) used synthetic data and separate Rust 1.100.1 release builds on Linux x86-64. Each benchmark process began with 64 freshly generated 32 MiB Claude files, totaling 131,072 records and 2 GiB. They could be in the OS page cache. Each record was 16 KiB. The times below are wall-clock medians over three initial scans, nine unchanged scans and nine single-record appends per reader. Peak RSS is the largest observed process high-water mark. These figures describe the reader probes, excluding the telemetry service and fixture generator.
+
+| Reader | Initial scan | Unchanged | Append | Logical bytes read per append | Peak RSS | Cross-file copy |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| [Native byte offsets](../compatibility/native.rs) | 524 ms | 0.144 ms | 0.143 ms | 16 KiB | 31.0 MiB | Correct |
+| [Tokscale per file with our change detector and deduplication](examples/bench-file.rs) | 737 ms | 0.138 ms | 11.503 ms | 32 MiB | 20.2 MiB | Correct |
+| [Tokscale unified history with persistent cache](examples/bench-tok.rs) | 1,262 ms | 198.780 ms | 213.721 ms | 50.6 MiB | 197.4 MiB | Correct |
+| [VCT aggregate with persistent ledger](../compatibility/examples/bench-vct.rs) | 570 ms | 0.355 ms | 15.590 ms | 32.1 MiB | 8.2 MiB | +80 tokens |
+
+The native reader consumed roughly the newly appended bytes. The per-file wrapper reopened the entire changed file but used less peak memory. The readers perform different work. Tokscale's unified API returns individual messages, VCT aggregates by model and the native control extracts only the keys and output count it needs. Logical reads are Linux process `rchar` differences, including other reads and the scan trigger. They do not measure physical disk I/O.
+
+**Accuracy.** All readers started at 10,485,760 output tokens. Three new requests added 240 tokens. A duplicate in the same file correctly added zero. Copying that response into a second session should leave 10,486,000. VCT reported 10,486,080 in all three runs. The same +80 discrepancy remained after a later upward revision from 80 to 90. This concerns VCT's aggregate API on this fixture. Both custom controls assume append-only inputs and use the largest observed count per identity. Neither rule is safe for arbitrary corrections.
+
+**Scope.** The large benchmark covers Claude only. It says nothing about Codex fork baselines or live agy databases. The test readers have no durable recovery, account partitioning or general rotation logic. Keep them out of production. A different reader can replace one provider when it preserves the same identities, units and privacy, handles ambiguous or decreasing counts, and meets the target on representative data.
+
+## Reproduce the comparison
+
+Run from this directory with Linux, Python 3, bubblewrap with working network namespaces, Rust via rustup, a C/C++ toolchain, OpenSSL development files and system CA certificates. Use a clean shell without personal telemetry overrides. The benchmarks run with an isolated home, synthetic files, two Rayon threads and a separate network namespace. Cargo fetches dependencies at build time. Budget space for release builds plus one generated history at a time.
+
+Only Python is required to read the archived results.
+
+```sh
+python3 compare.py --summary results/*.jsonl
+```
+
+Build both independent graphs and run a small comparison. Use a shared target directory for the example executables. The two packages have separate locks because the parsers require incompatible native SQLite bindings.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target"
+for package in ../compatibility .; do
+  (cd "$package" && cargo build --locked --all-features --release --examples)
+done
+python3 compare.py --target "$CARGO_TARGET_DIR" > "$CARGO_TARGET_DIR/small.jsonl"
+python3 compare.py --summary "$CARGO_TARGET_DIR/small.jsonl"
+```
+
+For the full comparison, add `--full` to the generation command. Expect 120 observations across four readers. Each run ends with the same-file repeat, cross-file copy and correction. The summary prints discrepancies, including the known VCT overcount. Check correctness before comparing timings. The original trial ran the file wrapper separately after rotating the other three readers. The packaged runner rotates all four and shares the native trial reader with the wire test. Expect timing variation.
+
+## End-to-end counter checks
+
+```sh
+(cd ../compatibility && cargo test --locked)
+(cd ../compatibility && cargo test --locked --all-features)
+cargo test --locked --all-features
+```
+
+The [shared wire check](../common/mod.rs) serves the Prometheus scrape and receives OTLP HTTP/protobuf and gRPC on loopback. It verifies the same cumulative counter and bounded labels on all three outputs.
+
+- The native control reads a partially written record, its completion, same-file and cross-file duplicates, and a second distinct request. Expect two contributions of 80 and a final cumulative sum of 160.
+- VCT Core 3.8.0 and [Tokscale Core 4.25.0](https://github.com/junhoyeo/tokscale/tree/292f84c4881560a3a77c492b2409b45fa56ac4a1/crates/tokscale-core) both delivered Claude 80, Codex 17 and agy 31. VCT reads an interactive agy transcript. Tokscale reads an independently generated SQLite fixture with protobuf generation data. Its additional test reads committed rows while a WAL writer remains open and checks 31 visible and 7 reasoning tokens separately.
+- The SQLite reopen check passed with each graph. The optional PostgreSQL server check is excluded from the comparison. See the [original dependency trial](../compatibility/README.md) for its separate procedure.
+- In an isolated filesystem without the trust directory, the VCT graph failed to construct the HTTP client. Restoring system CA roots allowed both graphs to pass even though the tested endpoints were plain loopback HTTP. Include trust roots in packaging tests.
+
+[Original wire output](results/wire.log) predates the shared test module. This trial covers synthetic data. A real source, crash recovery, privacy validation and a Grafana backend readback remain [release checks](../../docs/roadmap.md).

@@ -1,0 +1,19 @@
+testing compatibility-e4bc73614b105313
+
+running 2 tests
+test storage::sqlite_checkpoint_survives_reopen ... ok
+test one_counter_three_outputs ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.06s
+
+testing compatibility-ec3099b120b88ab5
+
+running 3 tests
+test storage::sqlite_checkpoint_survives_reopen ... ok
+test agy_after_append ... ok
+claude messages=1 with_key=1 output=80
+codex messages=1 with_key=1 output=17
+agy messages=1 with_key=1 output=31
+test one_counter_three_outputs ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.05s
