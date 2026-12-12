@@ -8,15 +8,15 @@ Start with a workflow from the [v0.1 release plan](docs/roadmap.md) or the [v0.2
 
 ### v0.1 release work
 
-Use the existing branch `feat/token-accounting` and [draft PR #4](https://github.com/latent-sre/agent-usage-exporter/pull/4) for **all remaining v0.1 milestones**. Keep this PR open through the release. Push each verified milestone as a separate commit, update the [roadmap](docs/roadmap.md) with its evidence and address review findings on this branch. Merge new work from `origin/main` when needed. Preserve other contributors’ commits and avoid force pushes.
+Use the existing branch `release/v0.1` and [draft PR #5](https://github.com/latent-sre/agent-usage-exporter/pull/5) for **all remaining v0.1 milestones**. Keep this PR open through the release. Commit verified milestones locally, update the [roadmap](docs/roadmap.md) with its evidence and address review findings on this branch. Merge new work from `origin/main` when needed. Preserve other contributors’ commits and avoid force pushes. Push the accumulated commits once the private v0.1 candidate is complete.
 
 ```sh
 git fetch origin
-git switch feat/token-accounting
-git merge --ff-only origin/feat/token-accounting
+git switch release/v0.1
+git merge --ff-only origin/release/v0.1
 # Commit the intended changes and verify the milestone.
 ./ci/verify
-git push origin HEAD:refs/heads/feat/token-accounting
+# Keep local commits here until the private candidate is complete.
 ```
 
 ### Other changes
@@ -68,7 +68,7 @@ Draft PRs report `Draft checks`. Marking a PR ready for review starts `Verify an
 
 Run `./ci/check-content` offline to check the dashboard structure, Python syntax and inline local Markdown links, including simple heading anchors. It never runs example programs or follows external links. Use the [stack check](examples/README.md) for live panel behavior.
 
-For a full build while the PR stays in draft, select **Actions → Exporter → Run workflow**, choose the topic branch and run it. For v0.1, the CLI equivalent is `gh workflow run verify.yml --ref feat/token-accounting`. The manual job leaves the merge check to the ready PR and uploads no artifacts.
+For a full build while the PR stays in draft, select **Actions → Exporter → Run workflow**, choose the topic branch and run it. For v0.1, the CLI equivalent is `gh workflow run verify.yml --ref release/v0.1`. The manual job leaves the merge check to the ready PR and uploads no artifacts.
 
 CI caches Cargo downloads and compiled dependencies. Draft and full builds use separate compiled caches keyed by runner platform, toolchain, manifests, lockfile, Cargo configuration and CI inputs. CI removes the application from newly compiled caches before saving. Weekly verification skips the compiled cache.
 
