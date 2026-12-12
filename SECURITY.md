@@ -1,6 +1,6 @@
 # Privacy and security requirements
 
-The [local preview](docs/preview.md) is qualified only with synthetic fixtures. These protections must be verified before shipping. Until a private reporting channel is established, send sensitive findings directly to the repository owner through an existing private channel. Never attach a live transcript, database, credential or unredacted diagnostic to an issue.
+The [local preview](docs/preview.md) uses synthetic regression fixtures. [Qualification notes](docs/qualification.md) distinguish these checks from limited provider observations. These protections must be verified before shipping. Until a private reporting channel is established, send sensitive findings directly to the repository owner through an existing private channel. Never attach a live transcript, database, credential or unredacted diagnostic to an issue.
 
 ## Trust boundaries
 
