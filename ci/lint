@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 # Include embedded shell in workflows and check the standalone scripts too.
 shellcheck .githooks/pre-push ci/*
 actionlint
+./ci/test-pr-scope
 
 # The independent trial packages intentionally retain their own dependencies.
 cargo machete --skip trials --skip-target-dir
