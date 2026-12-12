@@ -100,6 +100,8 @@ enum Command {
         #[command(flatten)]
         inputs: Inputs,
     },
+    /// Preview, apply or roll back a passive provider integration.
+    Configure(config::Configure),
     /// Validate configuration, source permissions and local collector connections.
     Doctor {
         #[arg(long, default_value = "exporter.toml")]
@@ -180,6 +182,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 .ok_or("Select readable regular files without symlinks.");
         }
         Command::Init { config, inputs } => return config::init(&config, inputs),
+        Command::Configure(args)=>return args.run().map_err(|_|"Check source, provider mode and private config. Preserve existing rollback and concurrent edits."),
         Command::ConfigSchema => return config::schema(),
         Command::Doctor { config } => return config::load(&config)?.doctor().await,
         Command::Serve(args) => match &args.config {

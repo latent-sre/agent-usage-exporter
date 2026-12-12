@@ -176,7 +176,10 @@ pub fn schema() -> Check<()> {
 pub fn load(path: &Path) -> Check<Serve> {
     let contents = access::private_text(path, 65536)
         .map_err(|_| "Use a private owner-only regular config file up to 64 KiB.")?;
-    let mut s: Serve = toml::from_str(&contents)
+    resolve(path, &contents)
+}
+fn resolve(path: &Path, contents: &str) -> Check<Serve> {
+    let mut s: Serve = toml::from_str(contents)
         .map_err(|_| "Invalid TOML configuration. Check keys against config-schema.")?;
     let dir = path.parent().ok_or("Invalid configuration location.")?;
     for file in s
@@ -313,5 +316,141 @@ impl Serve {
         }
         ok.then_some(())
             .ok_or("Check source access, state permissions and local collector availability.")
+    }
+}
+
+#[derive(Args)]
+pub struct Configure {
+    #[arg(value_enum)]
+    agent: Agent,
+    #[arg(long, default_value = "exporter.toml")]
+    config: PathBuf,
+    /// Passive input file relative to the configuration directory.
+    #[arg(
+        long,
+        required_unless_present = "rollback",
+        conflicts_with = "rollback"
+    )]
+    source: Option<PathBuf>,
+    /// Local conversation alias for an interactive agy source.
+    #[arg(long, conflicts_with = "rollback")]
+    conversation: Option<String>,
+    /// Explicit preview. This is the default.
+    #[arg(long, conflicts_with = "apply")]
+    dry_run: bool,
+    /// Switch the exporter configuration. No provider settings are modified.
+    #[arg(long)]
+    apply: bool,
+    /// Restore the previous exporter config if the applied version is unchanged.
+    #[arg(long)]
+    rollback: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Previous {
+    agent: Agent,
+    original: String,
+    installed_hash: String,
+}
+
+impl Configure {
+    pub fn run(self) -> crate::Result<()> {
+        let parent = self
+            .config
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let dir = reader::directory(parent)?;
+        let meta = dir.metadata()?;
+        if meta.uid() != rustix::process::getuid().as_raw() || meta.mode() & 0o022 != 0 {
+            return Err("unsafe configuration directory".into());
+        }
+        dir.try_lock()?;
+        let original = access::private_text(&self.config, 65536)?;
+        let mut current: Serve = toml::from_str(&original)?;
+        let mut side = self.config.as_os_str().to_owned();
+        side.push(".rollback");
+        let backup = PathBuf::from(side);
+        let action = if self.rollback { "restore" } else { "select" };
+        let next = if self.rollback {
+            let previous: Previous =
+                serde_json::from_str(&access::private_text(&backup, 512 * 1024)?)?;
+            if previous.agent != self.agent
+                || previous.installed_hash != blake3::hash(original.as_bytes()).to_hex().as_str()
+            {
+                return Err("changed configuration".into());
+            }
+            let _: Serve = toml::from_str(&previous.original)?;
+            previous.original
+        } else {
+            let source = self.source.ok_or("source required")?;
+            reader::open(&parent.join(&source))?;
+            if current.receiver_token_file.is_some()
+                && current.native_mapping.unwrap_or_default().agent() == self.agent
+            {
+                return Err("native writer selected".into());
+            }
+            if self.conversation.is_some() != (self.agent == Agent::Agy) {
+                return Err("check conversation".into());
+            }
+            match self.agent {
+                Agent::Claude => {
+                    if current.inputs.claude.contains(&source) {
+                        return Err("already selected".into());
+                    }
+                    current.inputs.claude.push(source)
+                }
+                Agent::Codex => current.inputs.codex = Some(source),
+                Agent::Agy => {
+                    current.inputs.agy = Some(source);
+                    current.inputs.conversation = self.conversation;
+                }
+            }
+            let text = toml::to_string_pretty(&current)?;
+            if text.len() > 65536 {
+                return Err("too large".into());
+            }
+            resolve(&self.config, &text)?.validate()?;
+            if backup.try_exists()? {
+                return Err("retain or roll back existing change first".into());
+            }
+            text
+        };
+        if self.apply {
+            let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+            temp.write_all(next.as_bytes())?;
+            temp.as_file().sync_all()?;
+            if access::private_text(&self.config, 65536)? != original {
+                return Err("concurrent change".into());
+            }
+            if !self.rollback {
+                let previous = Previous {
+                    agent: self.agent,
+                    original,
+                    installed_hash: blake3::hash(next.as_bytes()).to_hex().to_string(),
+                };
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&backup)?;
+                serde_json::to_writer(&mut file, &previous)?;
+                file.sync_all()?;
+                dir.sync_all()?;
+            }
+            temp.persist(&self.config)?;
+            dir.sync_all()?;
+            if self.rollback {
+                std::fs::remove_file(backup)?;
+                dir.sync_all()?;
+            }
+        }
+        println!(
+            "{}",
+            serde_json::json!({"agent":self.agent,"mode":"passive","action":action,
+            "applied":self.apply,"provider_settings_changed":false,"restart_required":self.apply})
+        );
+        Ok(())
     }
 }
