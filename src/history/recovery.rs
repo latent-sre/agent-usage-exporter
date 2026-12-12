@@ -339,7 +339,24 @@ impl Migrate {
             return Err("scope mismatch".into());
         }
         dest.enqueue = false;
+        let installation = dest.installation.clone();
         let mut writer = dest.writer().await?;
+        if !to_pg {
+            // A restored hybrid writer must never reuse a sequence that its
+            // PostgreSQL peer already acknowledged for this installation.
+            let last: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(seq),0) FROM aue_receipts WHERE scope=$1 AND installation=$2",
+            )
+            .bind(&scope)
+            .bind(&installation)
+            .fetch_one(&mut *tx)
+            .await?;
+            sqlx::query("UPDATE aue_scopes SET generation=$2 WHERE scope=$1 AND generation<$2")
+                .bind(&scope)
+                .bind(last)
+                .execute(&mut *writer.tx)
+                .await?;
+        }
         copy_scope(&mut tx, &mut writer.tx, &scope, &secret).await?;
         tx.commit().await?;
         let actual = manifest(&mut writer.tx, &scope, &secret).await?;

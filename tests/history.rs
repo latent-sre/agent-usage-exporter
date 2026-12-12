@@ -518,6 +518,16 @@ fn scoped_bidirectional_migration_and_pending_replay() {
     assert_eq!(back["destination"]["tokens"], 1090);
     assert_eq!(back["destination"]["events"], 1);
     assert_eq!(back["destination"]["digest"], preview["source"]["digest"]);
+
+    // Resume the installation that already has receipts 1 and 2 in PostgreSQL.
+    store.extend(["--hybrid", "--history-dir", "empty"]);
+    run(root, &store, &["import", "--claude", "outside"]);
+    assert_eq!(run(root, &store, &["sync"])["acknowledged"], 1);
+    assert_eq!(run(root, &store, &["sync"])["acknowledged"], 0);
+    assert_eq!(
+        run(root, &store, &["report", "--fleet"])["total"]["tokens"],
+        3080
+    );
 }
 
 #[test]
