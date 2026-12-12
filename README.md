@@ -2,7 +2,7 @@
 
 A local-first Rust application for understanding what AI coding agents consume, how much subscription capacity remains, and how reliable those numbers are.
 
-**Development preview.** [Build and run the local exporter](docs/preview.md) with synthetic Claude Code, Codex and Antigravity CLI JSONL. The binary serves Prometheus and sends OTLP over HTTP/protobuf and gRPC. The remaining workflows below are planned. See [roadmap progress](docs/roadmap.md) for evidence and limits. The project is private pending licensing and a public name.
+**Development preview.** [Build and run the local exporter](docs/preview.md) with synthetic Claude Code, Codex and Antigravity CLI JSONL. The binary serves Prometheus and sends OTLP over HTTP/protobuf and gRPC. Use the [disposable stack](examples/README.md) to check the live Grafana panel. The broader workflows below are planned. See [roadmap progress](docs/roadmap.md) for evidence and limits. The project is private pending licensing and a public name.
 
 ## First milestone — see real usage in Grafana
 

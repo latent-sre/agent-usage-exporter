@@ -271,6 +271,7 @@ async fn three_agents_over_both_protocols() {
         .expect(&[
             UP,
             r#"ai_collector_up{agent="agy"} 1"#,
+            r#"ai_exporter_export_errors_total{destination="grpc",reason="transport"} 0"#,
             r#"ai_collector_up{agent="codex"} 1"#,
         ])
         .await;
@@ -314,10 +315,12 @@ async fn three_agents_over_both_protocols() {
     for rx in [&mut hr, &mut gr] {
         tokens(rx, &expected).await
     }
-    let body = server.expect(&[EIGHTY]).await;
-    assert!(
-        body.contains(r#"ai_exporter_metrics_dropped_total{destination="http",reason="rejected"}"#)
-    );
+    server
+        .expect(&[
+            EIGHTY,
+            r#"ai_exporter_metrics_dropped_total{destination="http",reason="rejected"} >0"#,
+        ])
+        .await;
     http_task.abort();
     append(&c, &row("another", 80));
     let mut next = expected;
