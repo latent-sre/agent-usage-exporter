@@ -9,6 +9,7 @@ mod config;
 mod metrics;
 mod output;
 mod provider;
+mod quota;
 mod reader;
 mod receiver;
 mod state;
@@ -162,9 +163,13 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     }
     let sdk = builder.build();
     let meter = sdk.meter("agent-usage-exporter");
-    let metrics = Arc::new(Metrics::new(&meter));
+    let metrics = Arc::new(Metrics::new(
+        &meter,
+        args.codex_quota.then_some(args.quota_ttl),
+    ));
     let mut servers = tokio::task::JoinSet::new();
     if let Some(auth) = access.receiver {
+        metrics.enable_source(Agent::Claude, true);
         receiver::start(
             ports,
             auth,
@@ -184,6 +189,10 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
         metrics.enable_destination("grpc", args.queue_points)
     }
     for source in &sources {
+        metrics.enable_source(source.agent(), native);
+        if let Some(version) = source.version() {
+            metrics.version(source.agent(), version)
+        }
         metrics.scan(source.agent(), 0, 0, 0, 0, 0)
     }
     let ready = Arc::new(AtomicBool::default());
@@ -230,6 +239,9 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
         for agent in [Agent::Claude, Agent::Codex, Agent::Agy] {
             let mut enabled = false;
             let mut healthy = true;
+            let mut valid = true;
+            let mut discovered = 0;
+            let mut tracked = 0;
             for source in sources.iter_mut().filter(|s| s.agent() == agent) {
                 enabled = true;
                 match source
@@ -237,6 +249,8 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                     .await
                 {
                     Ok(ready) => {
+                        discovered += 1;
+                        valid &= source.valid();
                         busy |= !ready;
                         healthy &= ready
                     }
@@ -244,10 +258,11 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                         healthy = false;
                     }
                 }
+                tracked += u64::from(source.tracked());
             }
             if enabled {
                 usable &= healthy;
-                metrics.health(agent, healthy)
+                metrics.health(agent, healthy, valid, discovered, tracked, native)
             }
         }
         ready.store(usable, Ordering::Relaxed);

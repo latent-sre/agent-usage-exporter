@@ -995,3 +995,118 @@ async fn blocked_destination_retries_identical_snapshot_and_bounds_queue() {
         .await;
     task.abort();
 }
+
+fn limits(timestamp: i64, pool: &str, primary: u32, secondary: u32, reset: i64) -> String {
+    let timestamp = time::OffsetDateTime::from_unix_timestamp(timestamp)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    format!(
+        "{}\n",
+        serde_json::json!({"type":"event_msg","timestamp":timestamp,
+        "payload":{"type":"token_count","rate_limits":{"limit_id":pool,"limit_name":"PRIVATE",
+          "primary":{"window_minutes":10080,"used_percent":primary,"resets_at":reset},
+          "secondary":{"window_minutes":300,"used_percent":secondary,"resets_at":reset}
+        }}})
+    )
+}
+
+#[tokio::test]
+async fn independent_quota_slots_expire_and_lifecycle_replay_is_suppressed() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    fs::write(&path, "").unwrap();
+    let server = Server::start(
+        dir.path(),
+        &["--codex", "session", "--codex-quota", "--quota-ttl", "15"],
+    );
+    server
+        .expect(&[r#"ai_collector_up{agent="codex"} 1"#])
+        .await;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let header = r#"{"type":"session_meta","payload":{"id":"PRIVATE","cli_version":"0.177.3","creator_user_id":"PRIVATE"}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"PRIVATE","last_agent_message":"PRIVATE"}}
+"#;
+    append(&path, &header.repeat(2));
+    append(&path, &limits(now - 3, "codex", 65, 110, now + 2));
+    append(&path, &limits(now - 3, "codex_spark", 50, 5, now + 80));
+    let first=server.expect(&[
+        r#"ai_agent_build_info{agent="codex",version="0.177.3"} 1"#,
+        r#"ai_sessions_started_total{agent="codex"} 1"#,
+        r#"ai_turns_total{agent="codex"} 1"#,
+        r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.35"#,
+        r#"ai_quota_remaining_ratio{agent="codex",bucket="secondary",scope="local",window="five_hour"} 0"#,
+        r#"ai_quota_exhausted{agent="codex",bucket="secondary",scope="local",window="five_hour"} 1"#,
+        r#"ai_quota_remaining_ratio{agent="codex",bucket="spark_primary",scope="local",window="weekly"} 0.5"#,
+        r#"ai_quota_remaining_ratio{agent="codex",bucket="spark_secondary",scope="local",window="five_hour"} 0.95"#,
+    ]).await;
+    assert_eq!(
+        first
+            .lines()
+            .filter(|s| s.starts_with("ai_quota_available{"))
+            .count(),
+        4
+    );
+    append(&path, &limits(now - 2, "codex", 55, 100, now + 2));
+    append(&path, &limits(now - 4, "codex", 90, 95, now + 2));
+    server.expect(&[
+        r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.45"#,
+        r#"ai_collector_feature_up{agent="codex",feature="quota"} 0"#]).await;
+    let expired=server.expect(&[
+        r#"ai_quota_available{agent="codex",bucket="primary",scope="local",window="weekly"} 0"#,
+        r#"ai_quota_available{agent="codex",bucket="spark_primary",scope="local",window="weekly"} 1"#]).await;
+    assert!(!expired.contains(r#"ai_quota_remaining_ratio{agent="codex",bucket="primary""#));
+    assert!(!expired.contains(r#"ai_quota_exhausted{agent="codex",bucket="secondary""#));
+    append(&path, &limits(now + 2, "codex", 0, 0, now + 5000));
+    server.expect(&[r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 1"#]).await;
+    drop(server);
+    let server = Server::start(dir.path(), &["--codex", "session"]);
+    server
+        .expect(&[r#"ai_collector_up{agent="codex"} 1"#])
+        .await;
+    append(
+        &path,
+        &format!("{header}{}", limits(now, "PRIVATE", 0, 0, now + 5000)),
+    );
+    let body = server
+        .expect(&[
+            r#"ai_sessions_started_total{agent="codex"} 0"#,
+            r#"ai_turns_total{agent="codex"} 0"#,
+            r#"ai_collector_duplicates_suppressed_total{agent="codex"} 1"#,
+        ])
+        .await;
+    assert!(!body.contains("ai_quota_"));
+}
+
+#[tokio::test]
+async fn malformed_quota_does_not_hide_valid_tokens() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    fs::write(
+        &path,
+        format!(
+            "{}{}",
+            r#"{"type":"session_meta","payload":{"id":"private","cli_version":"0.1.0-PRIVATE"}}
+"#,
+            codex(20, 0)
+        ),
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &["--codex", "session", "--codex-quota"]);
+    server
+        .expect(&[r#"ai_collector_up{agent="codex"} 1"#])
+        .await;
+    append(
+        &path,
+        &codex(100, 0).replace("\"info\"", r#""rate_limits":{"limit_id":"PRIVATE"},"info""#),
+    );
+    let body = server
+        .expect(&[
+            r#"ai_tokens_total{agent="codex",model="unknown",type="output"} 80"#,
+            r#"ai_collector_feature_enabled{agent="codex",feature="quota"} 1"#,
+            r#"ai_collector_feature_up{agent="codex",feature="tokens"} 1"#,
+            r#"ai_collector_feature_up{agent="codex",feature="quota"} 0"#,
+        ])
+        .await;
+    assert!(!body.contains("ai_agent_build_info") && !body.contains("ai_quota_"));
+}

@@ -84,6 +84,13 @@ pub struct Serve {
     #[arg(long,default_value_t=1024,value_parser=clap::value_parser!(u32).range(32..=65536))]
     #[schemars(range(min = 32, max = 65536))]
     pub queue_points: u32,
+    /// This profile represents one local Codex account. Read its quota snapshots.
+    #[arg(long)]
+    pub codex_quota: bool,
+    /// Quota freshness in seconds. Readings also expire at their reset.
+    #[arg(long, default_value_t = 300)]
+    #[schemars(range(min = 1, max = 86400))]
+    pub quota_ttl: u64,
     /// Select native Claude token sums over loopback OTLP HTTP/protobuf.
     #[arg(long, requires = "receiver_token_file")]
     pub receive_http: Option<u16>,
@@ -106,6 +113,8 @@ impl Default for Serve {
             poll_ms: 1000,
             export_ms: 5000,
             queue_points: 1024,
+            codex_quota: false,
+            quota_ttl: 300,
             otlp_http: None,
             otlp_grpc: None,
             receive_http: None,
@@ -172,7 +181,11 @@ pub fn load(path: &Path) -> Check<Serve> {
 
 impl Serve {
     pub fn validate(&self) -> Check<Access> {
+        if self.codex_quota && self.inputs.codex.is_none() {
+            return Err("Select a Codex file before enabling local quota.");
+        }
         if self.version != 1
+            || !(1..=86400).contains(&self.quota_ttl)
             || !(50..=60000).contains(&self.poll_ms)
             || !(100..=60000).contains(&self.export_ms)
             || !(32..=65536).contains(&self.queue_points)

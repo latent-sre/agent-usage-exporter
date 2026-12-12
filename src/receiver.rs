@@ -185,6 +185,10 @@ impl Receiver {
         let result = advance(&mut streams, id, interval, self.0.started);
         if let Outcome::Credit(value) = result {
             *field = Some(value);
+            self.0.metrics.feature(Agent::Claude, "tokens", true);
+            self.0.metrics.feature(Agent::Claude, "native_otlp", true);
+            self.0.metrics.supported(Agent::Claude, "tokens");
+            self.0.metrics.supported(Agent::Claude, "native_otlp");
             self.0.metrics.usage(
                 Agent::Claude,
                 &Usage {

@@ -62,6 +62,28 @@
       "targets": [{"refId": "A", "expr": "ai_unclassified_tokens_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{model}}"}],
       "options": {"graphMode": "none", "textMode": "value_and_name"},
       "fieldConfig": {"defaults": {"thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}]}, "decimals": 0}}
+    },
+    {
+      "id": 8, "type": "stat", "title": "Local quota remaining · fresh observations",
+      "gridPos": {"x": 0, "y": 18, "w": 12, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_quota_remaining_ratio", "instant": true, "range": false, "legendFormat": "{{agent}} · {{bucket}} · {{window}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "percentunit", "noValue": "Unknown", "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "orange", "value": 0.05}, {"color": "green", "value": 0.2}]}}}
+    },
+    {
+      "id": 9, "type": "stat", "title": "Sessions started",
+      "gridPos": {"x": 12, "y": 18, "w": 6, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_sessions_started_total", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"}
+    },
+    {
+      "id": 10, "type": "stat", "title": "Completed turns",
+      "gridPos": {"x": 18, "y": 18, "w": 6, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_turns_total", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"}
     }
   ]
 }

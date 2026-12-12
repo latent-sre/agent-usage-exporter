@@ -71,6 +71,8 @@ pub struct Context {
     pub session: Option<Key>,
     pub previous: Option<Baseline>,
     fork: bool,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 pub struct Usage {
     pub id: Key,
@@ -85,7 +87,16 @@ pub enum Failure {
 
 pub enum Record {
     Ignore,
-    SessionStart,
+    SessionStart {
+        time: Option<i64>,
+        version: Option<String>,
+        start: Option<Key>,
+    },
+    Turn {
+        time: Option<i64>,
+        id: Key,
+    },
+    Baseline,
     Repeat,
     Usage(Usage),
 }
@@ -194,6 +205,9 @@ impl Context {
             model: Option<String>,
             r#type: Option<String>,
             info: Option<Info>,
+            cli_version: Option<String>,
+            turn_id: Option<String>,
+            rate_limits: Option<serde::de::IgnoredAny>,
         }
         #[derive(Deserialize)]
         struct Info {
@@ -214,7 +228,12 @@ impl Context {
                         fork: p.forked_from_id.is_some(),
                         ..Self::default()
                     };
-                    return Ok(Record::SessionStart);
+                    self.version = p.cli_version.filter(|value| valid_version(value));
+                    return Ok(Record::SessionStart {
+                        time,
+                        version: self.version.clone(),
+                        start: (!self.fork).then(|| key(secret, &[b"session-start", &session])),
+                    });
                 }
                 self.fork |= p.forked_from_id.is_some();
                 return Ok(Record::Ignore);
@@ -223,6 +242,17 @@ impl Context {
                 self.model = Model::parse(p.model.as_deref());
                 return Ok(Record::Ignore);
             }
+            _ if matches!(p.r#type.as_deref(), Some("task_complete" | "turn_complete")) => {
+                let session = self
+                    .session
+                    .filter(|_| !self.fork)
+                    .ok_or(Failure::Ambiguous)?;
+                let turn = identity(p.turn_id.as_deref()).ok_or(Failure::Ambiguous)?;
+                return Ok(Record::Turn {
+                    time,
+                    id: key(secret, &[b"turn", &session, turn]),
+                });
+            }
             _ if p.r#type.as_deref() != Some("token_count") => return Ok(Record::Ignore),
             _ => {}
         }
@@ -230,11 +260,14 @@ impl Context {
         if self.fork {
             return Err(Failure::Ambiguous);
         }
+        if p.info.is_none() && p.rate_limits.is_some() {
+            return Ok(Record::Ignore);
+        }
         let total = p.info.ok_or(Failure::Invalid)?.total_token_usage;
         total.validate()?;
         let Some(old) = &mut self.previous else {
             self.previous = Some(Baseline::new(total));
-            return Ok(Record::Ignore);
+            return Ok(Record::Baseline);
         };
         if old.last == total {
             return Ok(Record::Repeat);
@@ -253,4 +286,11 @@ impl Context {
             time,
         }))
     }
+}
+
+pub fn valid_version(value: &str) -> bool {
+    value.split('.').count() == 3
+        && value
+            .split('.')
+            .all(|n| !n.is_empty() && n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit()))
 }
