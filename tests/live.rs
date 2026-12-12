@@ -904,3 +904,94 @@ async fn codex_rejects_impossible_deltas_and_preserves_zero() {
         ])
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_destination_retries_identical_snapshot_and_bounds_queue() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let (tx, mut rx) = mpsc::channel(64);
+    let count = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/v1/metrics",
+        post(move |body: Bytes| async move {
+            let attempt = count.fetch_add(1, Ordering::SeqCst);
+            tx.send((Instant::now(), body)).await.unwrap();
+            if attempt == 0 {
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    [("retry-after", "1")],
+                    vec![],
+                )
+            } else if attempt == 2 {
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    [("content-type", "application/x-protobuf")],
+                    vec![],
+                )
+            } else {
+                (
+                    axum::http::StatusCode::OK,
+                    [("content-type", "application/x-protobuf")],
+                    Ack::default().encode_to_vec(),
+                )
+            }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("source");
+    fs::write(&path, row("old", 10)).unwrap();
+    let server = Server::start(
+        dir.path(),
+        &[
+            "--claude",
+            "source",
+            "--otlp-http",
+            &port,
+            "--export-ms",
+            "100",
+            "--queue-points",
+            "64",
+        ],
+    );
+    let (started, first) = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    append(&path, &row("live", 80));
+    server
+        .expect(&[
+            EIGHTY,
+            r#"ai_exporter_queue_capacity{destination="http"} 64"#,
+            r#"ai_exporter_queue_size{destination="http"} >0"#,
+            r#"ai_exporter_metrics_dropped_total{destination="http",reason="queue_full"} >0"#,
+        ])
+        .await;
+    let (retried, second) = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(retried.duration_since(started) >= Duration::from_millis(950));
+    assert_eq!(
+        Batch::decode(first).unwrap(),
+        Batch::decode(second).unwrap()
+    );
+    // An invalid request is terminal. The following queued snapshot is different.
+    let (_, third) = rx.recv().await.unwrap();
+    let (_, fourth) = rx.recv().await.unwrap();
+    assert_ne!(third, fourth);
+    server
+        .expect(&[
+            EIGHTY,
+            r#"ai_exporter_export_retries_total{destination="http"} 1"#,
+            r#"ai_exporter_metrics_dropped_total{destination="http",reason="rejected"} >0"#,
+            r#"ai_exporter_metrics_sent_total{destination="http"} >0"#,
+            r#"ai_exporter_last_success_timestamp_seconds{destination="http"} >0"#,
+        ])
+        .await;
+    task.abort();
+}
