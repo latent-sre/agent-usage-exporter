@@ -331,8 +331,19 @@ codex = "codex"
                      "provisioned dashboard")
     queries = {p["id"]: p["targets"][0]["expr"] for p in dashboard["panels"]}
 
+    def frames(query):
+        response = read(ui + "/api/ds/query", dict(
+            queries=[dict(refId="A", datasource=dict(type="prometheus", uid="agent-prom"),
+                          expr=query, instant=True, range=False, intervalMs=1000)],
+            **{"from": "now-5m", "to": "now"}))
+        return json.loads(response)["results"]["A"]["frames"]
+
+    def cache_ratio():
+        return [f["data"]["values"][-1][-1] for f in frames(queries[14])
+                if f["data"]["values"] and f["data"]["values"][-1]]
+
     def check(panel_id, family, expected, dimensions=("agent", "model", "type"), gauge=False):
-        query = queries[panel_id]
+        query = queries[panel_id] if panel_id else family
         prom_name = family if gauge else family + "_total"
 
         def raw():
@@ -354,13 +365,8 @@ codex = "codex"
             return {labels(r["metric"]): float(r["value"][1]) for r in result} == expected
 
         def panel():
-            response = read(ui + "/api/ds/query", dict(
-                queries=[dict(refId="A", datasource=dict(type="prometheus", uid="agent-prom"),
-                              expr=query, instant=True, range=False, intervalMs=1000)],
-                **{"from": "now-5m", "to": "now"}))
-            frames = json.loads(response)["results"]["A"]["frames"]
             return {labels(f["schema"]["fields"][-1]["labels"]):
-                    f["data"]["values"][-1][-1] for f in frames} == expected
+                    f["data"]["values"][-1][-1] for f in frames(query)} == expected
 
         def collector(transport):
             lines = (work / (transport + ".jsonl")).read_text().splitlines()
@@ -405,6 +411,7 @@ codex = "codex"
     else:
         usage([0, 0, 0, 0, 0, 0, 1, 0, 0])
         totals(1, 0)
+    assert cache_ratio() == [], "zero classified input must hide the ratio"
     start_time = time.monotonic()
     append(fixture(1, 200 if codex_native else 201))
     append(fixture(1, 200 if codex_native else 201))
@@ -440,6 +447,25 @@ codex = "codex"
                                       ("agy", "unknown", None): 1031 if args.headless else 31})
     check(9, "ai_sessions_started", {("codex",): 1}, ("agent",))
     check(10, "ai_turns", {("codex",): 1}, ("agent",))
+    def coverage(value):
+        check(None, "ai_input_breakdown_complete", {("claude",): value}, ("agent",), gauge=True)
+
+    coverage(0 if args.native == "claude" else 1)
+    if args.native == "claude":
+        assert cache_ratio() == [], "independent native streams cannot prove aligned observations"
+    else:
+        wait(lambda: cache_ratio() == [600 / 1025], "complete Claude input breakdown")
+        if not args.hold:
+            # Earlier complete rows leave all three series present. A later
+            # missing write count makes the combined denominator unknown.
+            partial = fixture(2, 0)[0]
+            del partial["message"]["usage"]["cache_creation_input_tokens"]
+            with sources[0].open("a") as out:
+                print(json.dumps(partial), file=out)
+            wait(lambda: any(f["data"]["values"][-1][-1] == 1200 for f in frames(
+                'ai_tokens_total{agent="claude",type="cache_read"}')), "second Claude request")
+            coverage(0)
+            assert cache_ratio() == [], "missing cache creation must hide the ratio"
     amount = "1080" if codex_native else "1117 (37 unclassified)"
     print(f"Verified Claude +1105, Codex +{amount}, agy +{1031 if args.headless else 31}", ui + "/d/agent-live", flush=True)
     if args.hold:

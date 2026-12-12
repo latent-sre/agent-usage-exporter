@@ -119,10 +119,10 @@
       "id": 14,
       "type": "stat",
       "title": "Claude cache reads · share of classified input",
-      "description": "A ratio for the disjoint Claude input classes. Missing for inclusive input.",
+      "description": "Since startup. Requires a positive denominator and a complete, aligned input breakdown on every credited Claude request. Independent native streams cannot establish coverage.",
       "gridPos": {"x": 12, "y": 27, "w": 12, "h": 4},
       "datasource": {"type": "prometheus", "uid": "agent-prom"},
-      "targets": [{"refId": "A", "expr": "sum by (agent) (ai_tokens_total{agent=\"claude\",type=\"cache_read\"}) / sum by (agent) (ai_tokens_total{agent=\"claude\",type=~\"input|cache_read|cache_write\"})", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
+      "targets": [{"refId": "A", "expr": "sum by (agent) (ai_tokens_total{agent=\"claude\",type=\"cache_read\"}) / (sum by (agent) (ai_tokens_total{agent=\"claude\",type=~\"input|cache_read|cache_write\"}) > 0) and on (agent) (min by (agent) (ai_input_breakdown_complete{agent=\"claude\"}) == 1)", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
       "options": {"graphMode": "none", "textMode": "value_and_name"},
       "fieldConfig": {"defaults": {"unit": "percentunit", "noValue": "Unknown", "decimals": 1}}
     },

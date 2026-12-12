@@ -29,6 +29,7 @@ pub struct Metrics {
     estimated: Counter<f64>,
     unpriced: Counter<u64>,
     tokens: Counter<u64>,
+    input_complete: Gauge<u64>,
     reported: Counter<u64>,
     unclassified: Counter<u64>,
     unclassified_records: Counter<u64>,
@@ -75,6 +76,7 @@ impl Metrics {
                 .build(),
             unpriced: counter("ai_unpriced_tokens", "{token}"),
             tokens: counter("ai_tokens", "{token}"),
+            input_complete: gauge("ai_input_breakdown_complete", "1"),
             reported: counter("ai_reported_tokens", "{token}"),
             unclassified: counter("ai_unclassified_tokens", "{token}"),
             unclassified_records: counter("ai_collector_unclassified_records", "{record}"),
@@ -104,6 +106,11 @@ impl Metrics {
                 &[labels[0].clone(), KeyValue::new("feature", feature)],
             )
         };
+        // Native counters are independent streams without per-request alignment.
+        if agent == Agent::Claude {
+            self.input_complete
+                .record(u64::from(file && !native), &labels);
+        }
         enabled("tokens", true);
         enabled("account_attribution", false);
         enabled("quota", agent == Agent::Codex && self.quota.is_some());
@@ -215,6 +222,16 @@ impl Metrics {
     }
     pub fn usage(&self, agent: Agent, u: &Usage, live: bool) {
         let label = KeyValue::new("agent", agent.name());
+        // Once an input class is missing, the cumulative denominator stays
+        // incomplete until these counters reset, even if later rows are complete.
+        if live
+            && agent == Agent::Claude
+            && (u.tokens.input.is_none()
+                || u.tokens.cache_read.is_none()
+                || u.tokens.cache_write.is_none())
+        {
+            self.input_complete.record(0, std::slice::from_ref(&label));
+        }
         if u.model == Model::Unknown {
             self.unknown.add(1, std::slice::from_ref(&label));
         }

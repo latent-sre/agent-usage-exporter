@@ -35,7 +35,7 @@ struct Payload {
 pub struct Reading {
     bucket: &'static str,
     window: &'static str,
-    observed: u64,
+    observed: OffsetDateTime,
     duration: u64,
     reset: u64,
     remaining: f64,
@@ -44,7 +44,7 @@ pub struct Reading {
 impl Reading {
     fn fresh(&self, age: u64) -> bool {
         let time = now();
-        time < self.reset && time.saturating_sub(self.observed) < age
+        time < self.reset && time.saturating_sub(self.observed.unix_timestamp() as u64) < age
     }
     fn labels(&self) -> [KeyValue; 4] {
         [
@@ -65,13 +65,11 @@ pub fn decode(row: &[u8]) -> Result<Vec<Reading>, &'static str> {
         _ => return Err("unknown_bucket"),
     };
     let timestamp = event.timestamp.ok_or("timestamp")?;
-    let observed = u64::try_from(
-        OffsetDateTime::parse(&timestamp, &Rfc3339)
-            .map_err(|_| "timestamp")?
-            .unix_timestamp(),
-    )
-    .map_err(|_| "timestamp")?;
-    if observed > now() + 60 {
+    // Keep the provider's precision for ordering. TTL, reset and exported
+    // timestamps use whole seconds.
+    let observed = OffsetDateTime::parse(&timestamp, &Rfc3339).map_err(|_| "timestamp")?;
+    let seconds = u64::try_from(observed.unix_timestamp()).map_err(|_| "timestamp")?;
+    if seconds > now() + 60 {
         return Err("timestamp");
     }
     let mut result = Vec::new();
@@ -86,8 +84,8 @@ pub fn decode(row: &[u8]) -> Result<Vec<Reading>, &'static str> {
         };
         if !w.used_percent.is_finite()
             || w.used_percent < 0.0
-            || w.resets_at <= observed
-            || w.resets_at - observed > u64::from(w.window_minutes) * 60 + 60
+            || w.resets_at <= seconds
+            || w.resets_at - seconds > u64::from(w.window_minutes) * 60 + 60
         {
             return Err("invalid_value");
         }
@@ -133,7 +131,7 @@ impl Quota {
         register(
             "ai_quota_last_observation_timestamp_seconds",
             "s",
-            |r, _| Some(r.observed),
+            |r, _| Some(r.observed.unix_timestamp() as u64),
         );
         register("ai_quota_reset_timestamp_seconds", "s", |r, f| {
             f.then_some(r.reset)

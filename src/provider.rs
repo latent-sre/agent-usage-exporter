@@ -366,6 +366,8 @@ impl Context {
             return Ok(Record::Baseline);
         };
         if old.last == total {
+            // An unchanged snapshot still narrows the next usage interval.
+            old.observed = old.observed.max(time);
             return Ok(Record::Repeat);
         }
         // Never advance a checkpoint for a regression or impossible subtotal.
