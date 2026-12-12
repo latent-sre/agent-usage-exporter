@@ -1,14 +1,63 @@
+---
+# Keep workflow name, job ID and filename stable once required on main.
 name: Verify exporter
-on: [push, pull_request]
+"on":
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
   replay:
     runs-on: docker
-    container: rust:1.100.1-bookworm
+    timeout-minutes: 35
+    container:
+      # Both checkout and artifact upload require Node in the job container.
+      image: docker.io/library/node:24-bookworm@sha256:2eff7bfe375e165896a9398f15ec98647a1882909c9fb31fca16dd3e1dfe3624
+    env:
+      CARGO_BUILD_JOBS: "3"
     steps:
-      - uses: https://github.com/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Check out the event revision
+        uses: https://data.forgejo.org/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: rustup component add rustfmt clippy
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-features --all-targets -- -D warnings
-      - run: cargo test --locked --all-features
+
+      - name: Install build tools in the disposable Linux amd64 container
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          apt-get update -qq
+          apt-get install -y --no-install-recommends musl-tools skopeo umoci
+          temp=$(mktemp -d)
+          installer=$temp/rustup-init
+          trap 'rm -- "$installer" && rmdir "$temp"' EXIT
+          curl -fsSL https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init -o "$installer"
+          echo "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  $installer" | sha256sum -c
+          chmod +x "$installer"
+          "$installer" -y --no-modify-path --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Check Rust and replay synthetic usage
+        run: ./ci/verify
+
+      - name: Test the static executable and verify the Docker archive
+        run: ./ci/package-linux-amd64
+
+      - name: Retain private main builds for 14 days
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        # Forgejo 17 requires its patched artifact action.
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e
+        with:
+          name: ai-exporter-linux-amd64-${{ github.sha }}
+          path: |
+            target/delivery/ai-exporter-linux-amd64.tar.gz
+            target/delivery/ai-exporter-linux-amd64.docker.tar
+            target/delivery/REVISION
+            target/delivery/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
