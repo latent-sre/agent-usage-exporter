@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+rustc --version --verbose
+cargo fmt --check
+cargo clippy --locked --all-features --all-targets -- -D warnings
+cargo test --locked --all-features
