@@ -6,7 +6,7 @@ This is a plan. Check boxes only after recording the tested revision, environmen
 
 ## 1. Get one real measurement through both outputs
 
-**Development progress.** The [local binary](preview.md) now has a [synthetic replay suite](../tests/live.rs) and a Forgejo workflow. Native Claude, Codex and agy readers share a checkpoint and output path. The [reader comparison](../trials/parser-comparison/README.md) includes Codex inheritance and interactive agy coverage. Real turn verification, the complete privacy suite and the release gates below remain open.
+**Development progress.** The [local binary](preview.md) now has a [synthetic replay suite](../tests/live.rs) and a [GitHub Actions workflow](../.github/workflows/verify.yml). Native Claude, Codex and agy readers share a checkpoint and output path. The [reader comparison](../trials/parser-comparison/README.md) includes Codex inheritance and interactive agy coverage. Real turn verification, the complete privacy suite and the release gates below remain open.
 
 - [x] Verify synthetic file and protocol deltas. On 2026-12-12, Linux x86-64 with Rust 1.100.1, revision `74f8261` passed four process tests including a kill/restart, incomplete lines, duplicates, a failed HTTP sink and decoded OTLP/gRPC and HTTP points. The [disposable dashboard test](../examples/README.md) on that revision matched Claude +80, Codex +80 and agy +31 through Alloy 1.22.1, Prometheus 3.17.0, Grafana 13.4.0 and separate Collector 0.167.0 pipelines. Chromium displayed 80, 81 (one warm-up token) and 31. The first browser pass exposed absent push error series before the first failure.
 - [ ] Start the Rust binary with our own incremental Claude reader, one explicitly selected read-only source and a synthetic fixture. Use a bounded reader, approved measurements and labels, local checkpoint state and a loopback scrape endpoint. Run the synthetic replay in CI from the first change. Establish a baseline before accepting live increments. Pass the [privacy checks](../SECURITY.md) with synthetic inputs before using real records.
@@ -16,7 +16,7 @@ This is a plan. Check boxes only after recording the tested revision, environmen
 
 ## 2. Make export reliable and diagnosable
 
-**Tested preview.** On 2026-12-12, `d0d9802` passed six Linux process tests. The Codex 120 → 200, rotate to 120, then 280 regression previously credited 240. Session checkpoints reduced it to the expected 160. Unauthorized input, overlap, out-of-order points, reset, replay and partial rejection were also exercised. The [checkpoint abort test](../tests/live.rs) against this binary then verified rollback before publication and a single +80 after recovery. The [Forgejo workflow](../.forgejo/workflows/verify.yml) is committed. Remote execution is unconfirmed.
+**Tested preview.** On 2026-12-12, `d0d9802` passed six Linux process tests. The Codex 120 → 200, rotate to 120, then 280 regression previously credited 240. Session checkpoints reduced it to the expected 160. Unauthorized input, overlap, out-of-order points, reset, replay and partial rejection were also exercised. The [checkpoint abort test](../tests/live.rs) against this binary then verified rollback before publication and a single +80 after recovery. The original Forgejo workflow was tested locally. Its remote execution was unconfirmed before the move to GitHub.
 
 The [stack check](../examples/README.md) completed the second set of sequential comparisons within 0.81 seconds in one local file run and one native-input run. This includes polling and backend query time. Browser refresh is separate. Chromium on `536d87e` showed all three readers up, numeric freshness and zero errors for each healthy destination. No end-to-end latency percentile or real provider coverage follows from these runs.
 
@@ -58,6 +58,8 @@ The [stack check](../examples/README.md) completed the second set of sequential 
 - [ ] Define opt-in trace and log processing interfaces. Ship each signal only after proving privacy and interoperability. Keep it disabled otherwise and document the coverage.
 
 ## 6. Package, benchmark and qualify upgrades
+
+The [private build workflow](../CONTRIBUTING.md#verification-and-private-delivery) targets Linux amd64. Its lockfile SBOM and unsigned provenance are preliminary evidence. Signed releases and arm64 qualification remain open.
 
 - [ ] Run portable CI checks for formatting, linting, synthetic replays, storage conformance, OTLP interoperability, dependencies, licenses and release artifacts. Keep the same commands usable locally.
 - [ ] Preview upgrades with old configuration, database, sync peer, dashboard and collector versions. Report incompatible schemas and unsupported combinations before writing changes.

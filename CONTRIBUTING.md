@@ -1,8 +1,44 @@
 # Contributing
 
-Run the [local preview](docs/preview.md) and `cargo test --locked --all-features` from the root. The [stack check](examples/README.md) verifies the panel and both Collector outputs.
+Run the [local preview](docs/preview.md) and `./ci/verify` from the root. The [stack check](examples/README.md) verifies the panel and both Collector outputs.
 
 Start with a workflow from the [v0.1 release plan](docs/roadmap.md) or the [v0.2 proposal](docs/v0.2.md). Describe who needs it, what the source actually exposes and how to tell whether the result is correct. Capture the smallest synthetic example that distinguishes a correct implementation from a plausible wrong one.
+
+## Branches and pull requests
+
+Keep `main` releasable. Start a short-lived branch from the latest remote main for each change. Use a descriptive name such as `feat/claude-cache`, `fix/codex-replay`, `ci/static-build` or `docs/quickstart`.
+
+```sh
+git fetch origin
+git switch --no-track -c fix/codex-replay origin/main
+# Make the change and commit the intended files.
+./ci/verify
+git push -u origin HEAD
+```
+
+Open a GitHub pull request against `main`. Describe operator impact and verification in the [PR template](.github/pull_request_template.md). Resolve review findings, update the branch if the base changes, and wait for the current revision to pass. Prefer squash merge for a single change. Keep independently useful milestones as separate commits. Delete the topic branch after merge. Use a new PR for follow-up work or a revert.
+
+To catch accidental direct pushes locally, optionally copy the [pre-push check](.githooks/pre-push) into an unused hooks directory. Check `git config --get core.hooksPath` and existing hooks first. For a standard clone without a custom hook, use the following commands.
+
+```sh
+hook=$(git rev-parse --git-path hooks/pre-push)
+test ! -e "$hook" && install -m 755 .githooks/pre-push "$hook"
+```
+
+### Verification and private delivery
+
+The [GitHub Actions workflow](.github/workflows/verify.yml) runs on PRs targeting `main`, pushes to `main`, version tags matching `v*`, manual dispatch and a weekly schedule. It uses GitHub-hosted Linux amd64 runners and the [pinned Rust toolchain](rust-toolchain.toml). The workflow has read-only repository access. It needs no provider credentials or registry login.
+
+1. Cargo Audit checks the application lockfile against RustSec. [Verification](ci/verify) checks formatting, Clippy and the locked synthetic suite.
+2. [Packaging](ci/package-linux-amd64) repeats the tests in release mode for musl. It builds a single-layer Docker archive from that executable using umoci and Skopeo, then verifies the platform, unprivileged user, entrypoint, revision and binary bytes. The hosted job loads the archive in Docker and runs the version command with a read-only filesystem and networking disabled.
+3. [Build metadata](ci/build-metadata) uses Syft to inventory the application lockfile, including development and platform-specific dependencies. It excludes the separate trial graphs. The unsigned provenance file identifies the source revision, workflow run, compiler, target and artifact digests.
+4. Successful pushes to `main` and version tags retain a private Actions artifact named `ai-exporter-linux-amd64-<commit>` for 14 days. Extract it into an empty directory and run `sha256sum -c SHA256SUMS`. Compare `REVISION` with the intended commit. Use `docker load -i ai-exporter-linux-amd64.docker.tar` for the image or unpack the native tarball to preserve executable permissions. These are development builds. Publishing or deploying requires separate authorization.
+
+To reproduce locally on Linux amd64, install rustup, a C toolchain, musl-tools, Python 3.11+, umoci, Skopeo and Syft. Run `./ci/verify`, `./ci/package-linux-amd64` and `./ci/build-metadata` on a clean checkout of the same revision. [Dependabot](.github/dependabot.yml) checks the application Cargo project, GitHub Actions and Docker weekly. Keep changes to historical trials intentional.
+
+### Maintainer setup
+
+The main branch requires pull requests with resolved discussions. A solo maintainer can merge a passing PR without a second approver. Keep the `Verify and package` check name stable. Before retiring a required check, run its replacement on a PR and update the branch rule. Keep action references pinned to full commit hashes.
 
 ## Adding a provider
 
