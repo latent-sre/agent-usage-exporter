@@ -324,7 +324,7 @@ impl Import {
                         .bind(writer.scope).bind(&id).bind(serde_json::to_string(&cursor)?)
                         .bind(batch.rows as i64).bind(invalid as i64).bind(batch.ambiguous as i64)
                         .bind(repeats as i64).bind(baselines as i64).bind(crate::now() as i64).execute(&mut *writer.tx).await?;
-                    writer.tx.commit().await?;
+                    writer.commit().await?;
                 } else {
                     summary.accepted += batch.usage.len() as u64;
                 }
