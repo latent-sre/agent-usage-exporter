@@ -67,12 +67,12 @@ pub fn key(secret: &Key, parts: &[&[u8]]) -> Key {
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Context {
     model: Model,
-    session: Option<Key>,
-    previous: Option<Totals>,
+    pub session: Option<Key>,
+    pub previous: Option<Totals>,
     fork: bool,
 }
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
-struct Totals {
+pub struct Totals {
     output_tokens: u64,
     reasoning_output_tokens: Option<u64>,
 }
@@ -86,6 +86,7 @@ pub struct Usage {
 }
 pub enum Record {
     Ignore,
+    SessionStart,
     Invalid,
     Ambiguous,
     Repeat,
@@ -223,7 +224,9 @@ impl Context {
                         fork: p.forked_from_id.is_some(),
                         ..Self::default()
                     };
+                    return Ok(Record::SessionStart);
                 }
+                self.fork |= p.forked_from_id.is_some();
                 return Ok(Record::Ignore);
             }
             "turn_context" => {
@@ -234,6 +237,9 @@ impl Context {
             _ => {}
         }
         let session = self.session.ok_or(Record::Ambiguous)?;
+        if self.fork {
+            return Err(Record::Ambiguous);
+        }
         let total = p.info.ok_or(Record::Invalid)?.total_token_usage;
         if total
             .reasoning_output_tokens
@@ -264,9 +270,6 @@ impl Context {
             _ => None,
         };
         self.previous = Some(total);
-        if self.fork {
-            return Err(Record::Ambiguous);
-        }
         Ok(Record::Usage(Usage {
             id: key(secret, &[&session, &total.output_tokens.to_le_bytes()]),
             model: self.model,

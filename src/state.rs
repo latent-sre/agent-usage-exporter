@@ -50,6 +50,7 @@ impl State {
         let mut tx = db.begin().await?;
         sqlx::raw_sql("CREATE TABLE IF NOT EXISTS settings(version INTEGER PRIMARY KEY, secret BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS cursors(source BLOB PRIMARY KEY, cursor TEXT NOT NULL) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS streams(id BLOB PRIMARY KEY, totals TEXT NOT NULL) WITHOUT ROWID;
  CREATE TABLE IF NOT EXISTS seen(id BLOB PRIMARY KEY, evidence BLOB NOT NULL) WITHOUT ROWID;").execute(&mut *tx).await?;
         let secret =
             match sqlx::query_as::<_, (i64, Vec<u8>)>("SELECT version, secret FROM settings")

@@ -432,3 +432,246 @@ async fn codex_inheritance_and_restart() {
         ])
         .await;
 }
+
+fn native(start: u64, end: u64, tokens: i64, temp: AggregationTemporality) -> Batch {
+    use opentelemetry_proto::tonic::{
+        common::v1::{AnyValue, KeyValue},
+        metrics::v1::{Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum},
+    };
+    let attributes = [
+        ("session.id", "PRIVATE"),
+        ("model", "demo"),
+        ("type", "output"),
+        ("untrusted", "PRIVATE"),
+    ]
+    .into_iter()
+    .map(|(k, v)| KeyValue {
+        key: k.into(),
+        value: Some(AnyValue {
+            value: Some(StringValue(v.into())),
+        }),
+        ..Default::default()
+    })
+    .collect();
+    let point = NumberDataPoint {
+        attributes,
+        start_time_unix_nano: start,
+        time_unix_nano: end,
+        value: Some(Value::AsInt(tokens)),
+        ..Default::default()
+    };
+    let metric = Metric {
+        name: "claude_code.token.usage".into(),
+        unit: "tokens".into(),
+        data: Some(Data::Sum(Sum {
+            data_points: vec![point],
+            is_monotonic: true,
+            aggregation_temporality: temp as i32,
+        })),
+        ..Default::default()
+    };
+    let scope = ScopeMetrics {
+        metrics: vec![metric],
+        ..Default::default()
+    };
+    Batch {
+        resource_metrics: vec![ResourceMetrics {
+            scope_metrics: vec![scope],
+            ..Default::default()
+        }],
+    }
+}
+
+#[tokio::test]
+async fn native_writer_authenticated_replay_and_overlap() {
+    use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
+    use std::{
+        os::unix::fs::OpenOptionsExt,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("claude");
+    fs::write(&path, "").unwrap();
+    let token = blake3::hash(&getrandom::u64().unwrap().to_le_bytes())
+        .to_hex()
+        .to_string();
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.path().join("auth"))
+        .unwrap()
+        .write_all(token.as_bytes())
+        .unwrap();
+    let h = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let g = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hp = h.local_addr().unwrap().port().to_string();
+    let gp = g.local_addr().unwrap().port().to_string();
+    drop((h, g));
+    let server = Server::start(
+        dir.path(),
+        &[
+            "--claude",
+            "claude",
+            "--receive-http",
+            &hp,
+            "--receive-grpc",
+            &gp,
+            "--receiver-token-file",
+            "auth",
+        ],
+    );
+    server.expect(&[UP]).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = || {
+        client
+            .post(format!("http://127.0.0.1:{hp}/v1/metrics"))
+            .header("content-type", "application/x-protobuf")
+    };
+    assert_eq!(post().send().await.unwrap().status(), 401);
+    assert_eq!(
+        post()
+            .bearer_auth(&token)
+            .body(vec![255; 300000])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        413
+    );
+    assert_eq!(
+        post()
+            .bearer_auth(&token)
+            .body(vec![255])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let send = |batch: Batch| {
+        let req = post().bearer_auth(&token).body(batch.encode_to_vec());
+        async move {
+            Ack::decode(
+                req.send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap(),
+            )
+            .unwrap()
+        }
+    };
+    let mut rpc = MetricsServiceClient::connect(format!("http://127.0.0.1:{gp}"))
+        .await
+        .unwrap();
+    assert_eq!(
+        rpc.export(Batch::default()).await.unwrap_err().code(),
+        tonic::Code::Unauthenticated
+    );
+    let start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let cumulative = |end, value| {
+        native(
+            start,
+            start + end,
+            value,
+            AggregationTemporality::Cumulative,
+        )
+    };
+    assert!(send(cumulative(1, 120)).await.partial_success.is_none());
+    append(&path, &row("matched", 80));
+    let body = server
+        .expect(&[
+            r#"ai_collector_records_processed_total{agent="claude"} 1"#,
+            r#"ai_tokens_total{agent="claude",model="demo",type="output"} 0"#,
+        ])
+        .await;
+    assert!(!body.contains("PRIVATE"));
+    let mut req = Request::new(cumulative(2, 200));
+    req.metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    assert!(
+        rpc.export(req)
+            .await
+            .unwrap()
+            .into_inner()
+            .partial_success
+            .is_none()
+    );
+    assert!(send(cumulative(2, 200)).await.partial_success.is_none());
+    assert_eq!(
+        send(cumulative(1, 120))
+            .await
+            .partial_success
+            .unwrap()
+            .rejected_data_points,
+        1
+    );
+    let delta = |a, b| native(start + a, start + b, 80, AggregationTemporality::Delta);
+    assert!(send(delta(1, 3)).await.partial_success.is_some());
+    server
+        .expect(&[
+            EIGHTY,
+            r#"ai_otlp_duplicate_points_total{transport="http"} 1"#,
+            r#"ai_otlp_out_of_order_points_total{transport="http"} 1"#,
+        ])
+        .await;
+    assert!(send(delta(2, 3)).await.partial_success.is_none());
+    assert!(send(delta(2, 3)).await.partial_success.is_none());
+    let mut echo = delta(3, 4);
+    echo.resource_metrics[0].scope_metrics[0].metrics[0].name = "ai_tokens".into();
+    assert!(send(echo).await.partial_success.is_some());
+    assert!(
+        send(native(
+            start + 3,
+            start + 4,
+            999,
+            AggregationTemporality::Cumulative
+        ))
+        .await
+        .partial_success
+        .is_none()
+    );
+    server
+        .expect(&[
+            r#"ai_tokens_total{agent="claude",model="demo",type="output"} 160"#,
+            r#"ai_exporter_metrics_rejected_total{reason="invalid",source="otlp"} 3"#,
+        ])
+        .await;
+}
+
+#[tokio::test]
+async fn rotated_codex_missing_intermediate_snapshot() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    let base = format!(
+        "{}{}",
+        r#"{"type":"session_meta","payload":{"id":"PRIVATE"}}
+"#,
+        codex(120, 10)
+    );
+    fs::write(&path, &base).unwrap();
+    let server = Server::start(dir.path(), &["--codex", "session"]);
+    server
+        .expect(&[r#"ai_collector_up{agent="codex"} 1"#])
+        .await;
+    append(&path, &codex(200, 10));
+    server
+        .expect(&[r#"ai_tokens_total{agent="codex",model="unknown",type="output"} 80"#])
+        .await;
+    fs::rename(&path, dir.path().join("previous")).unwrap();
+    fs::write(&path, &base).unwrap();
+    server
+        .expect(&[r#"ai_collector_records_processed_total{agent="codex"} 5"#])
+        .await;
+    append(&path, &codex(280, 10));
+    server
+        .expect(&[r#"ai_tokens_total{agent="codex",model="unknown",type="output"} 160"#])
+        .await;
+}

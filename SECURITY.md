@@ -1,6 +1,6 @@
 # Privacy and security requirements
 
-This is a design-stage project. These protections must be verified before shipping. Until a private reporting channel is established, send sensitive findings directly to the repository owner through an existing private channel. Never attach a live transcript, database, credential or unredacted diagnostic to an issue.
+The [local preview](docs/preview.md) is qualified only with synthetic fixtures. These protections must be verified before shipping. Until a private reporting channel is established, send sensitive findings directly to the repository owner through an existing private channel. Never attach a live transcript, database, credential or unredacted diagnostic to an issue.
 
 ## Trust boundaries
 

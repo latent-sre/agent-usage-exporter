@@ -71,6 +71,7 @@ struct Batch {
     ambiguous: u64,
     duplicates: u64,
     usage: Vec<(Usage, bool)>,
+    new_session: bool,
 }
 
 fn guard(file: &mut File, offset: u64, secret: &Key) -> io::Result<Key> {
@@ -87,13 +88,30 @@ impl Source {
             &state.secret,
             &[&scope, path.as_os_str().as_encoded_bytes()],
         );
-        let cursor = sqlx::query_scalar::<_, String>("SELECT cursor FROM cursors WHERE source=?")
-            .bind(source.to_vec())
-            .fetch_optional(&mut state.db)
-            .await?
-            .map(|data| serde_json::from_str(&data))
-            .transpose()?
-            .unwrap_or_default();
+        let mut cursor: Cursor =
+            sqlx::query_scalar::<_, String>("SELECT cursor FROM cursors WHERE source=?")
+                .bind(source.to_vec())
+                .fetch_optional(&mut state.db)
+                .await?
+                .map(|data| serde_json::from_str(&data))
+                .transpose()?
+                .unwrap_or_default();
+        // Import an existing v1 cursor on the first start with session checkpoints.
+        if let Some(session) = cursor.context.session {
+            let saved: Option<String> = sqlx::query_scalar("SELECT totals FROM streams WHERE id=?")
+                .bind(session.to_vec())
+                .fetch_optional(&mut state.db)
+                .await?;
+            if let Some(data) = saved {
+                cursor.context.previous = Some(serde_json::from_str(&data)?);
+            } else if let Some(total) = cursor.context.previous {
+                sqlx::query("INSERT INTO streams VALUES(?,?)")
+                    .bind(session.to_vec())
+                    .bind(serde_json::to_string(&total)?)
+                    .execute(&mut state.db)
+                    .await?;
+            }
+        }
         Ok(Self {
             agent,
             path,
@@ -166,6 +184,11 @@ impl Source {
             }
             match c.context.parse(self.agent, secret, &self.scope, line) {
                 Record::Ignore => {}
+                Record::SessionStart => {
+                    // Resume the session before decoding any running totals.
+                    batch.new_session = true;
+                    break;
+                }
                 Record::Invalid => batch.invalid += 1,
                 Record::Repeat => batch.duplicates += 1,
                 Record::Ambiguous => batch.ambiguous += 1,
@@ -180,7 +203,8 @@ impl Source {
         if consumed > 0 {
             c.guard = guard(&mut file, c.offset, secret)?;
         }
-        let caught_up = c.offset == m.len() || (len <= LIMIT && batch.rows < BATCH as u64);
+        let caught_up = c.offset == m.len()
+            || (!batch.new_session && len <= LIMIT && batch.rows < BATCH as u64);
         Ok((c, batch, caught_up))
     }
 
@@ -190,7 +214,7 @@ impl Source {
         metrics: &Metrics,
         writer: bool,
     ) -> Result<bool> {
-        let (c, mut batch, ready) = tokio::task::block_in_place(|| self.read(&state.secret))?;
+        let (mut c, mut batch, ready) = tokio::task::block_in_place(|| self.read(&state.secret))?;
         if c.offset == self.cursor.offset
             && c.inode == self.cursor.inode
             && c.device == self.cursor.device
@@ -199,6 +223,22 @@ impl Source {
             return Ok(ready);
         }
         let mut tx = state.db.begin().await?;
+        if let Some(session) = c.context.session {
+            if batch.new_session {
+                let saved: Option<String> =
+                    sqlx::query_scalar("SELECT totals FROM streams WHERE id=?")
+                        .bind(session.to_vec())
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                c.context.previous = saved.map(|s| serde_json::from_str(&s)).transpose()?;
+            } else if let Some(total) = c.context.previous {
+                sqlx::query("INSERT OR REPLACE INTO streams VALUES(?,?)")
+                    .bind(session.to_vec())
+                    .bind(serde_json::to_string(&total)?)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
         let mut accepted = Vec::new();
         for (usage, live) in batch.usage {
             let evidence = key(

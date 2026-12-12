@@ -2,6 +2,7 @@ mod metrics;
 mod output;
 mod provider;
 mod reader;
+mod receiver;
 mod state;
 
 use axum::{Router, routing::get};
@@ -94,6 +95,15 @@ struct Serve {
     otlp_grpc: Option<u16>,
     #[arg(long,default_value_t=5000,value_parser=clap::value_parser!(u64).range(100..=60000))]
     export_ms: u64,
+    /// Select native Claude output sums over loopback OTLP HTTP/protobuf.
+    #[arg(long, requires = "receiver_token_file")]
+    receive_http: Option<u16>,
+    /// Select native Claude output sums over loopback OTLP gRPC.
+    #[arg(long, requires = "receiver_token_file")]
+    receive_grpc: Option<u16>,
+    /// Private file containing the receiver bearer token.
+    #[arg(long)]
+    receiver_token_file: Option<PathBuf>,
 }
 
 #[tokio::main(worker_threads = 2)]
@@ -140,7 +150,17 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     {
         return Err("A conversation alias is required.");
     }
-    if paths.is_empty() || paths.len() > 32 {
+    let ports = [args.receive_http, args.receive_grpc];
+    let native = ports.iter().any(Option::is_some);
+    if native != args.receiver_token_file.is_some()
+        || ports
+            .iter()
+            .flatten()
+            .any(|p| *p == 0 || Some(*p) == args.otlp_http || Some(*p) == args.otlp_grpc)
+    {
+        return Err("Use distinct receiver and export ports and a private receiver token file.");
+    }
+    if (paths.is_empty() && !native) || paths.len() > 32 {
         return Err("Select 1 to 32 files.");
     }
     let mut state = State::open(&args.state_dir).await.map_err(
@@ -185,7 +205,21 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
         }
     }
     let sdk = builder.build();
-    let metrics = Arc::new(Metrics::new(&sdk.meter("agent-usage-exporter")));
+    let meter = sdk.meter("agent-usage-exporter");
+    let metrics = Arc::new(Metrics::new(&meter));
+    let mut servers = tokio::task::JoinSet::new();
+    if let Some(path) = args.receiver_token_file {
+        receiver::start(
+            ports,
+            &path,
+            state.secret,
+            &meter,
+            metrics.clone(),
+            &mut servers,
+        )
+        .await
+        .map_err(|_| "Check OTLP receiver ports and private token file.")?;
+    }
     let _ = observer.set(Arc::downgrade(&metrics));
     if args.otlp_http.is_some() {
         metrics.enable_destination("http")
@@ -211,7 +245,9 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     );
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| "Cannot handle shutdown.")?;
-    let mut server = tokio::spawn(async move { axum::serve(listener, app).await });
+    servers.spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
     println!("http://{addr}/metrics");
     loop {
         let mut busy = false;
@@ -220,7 +256,10 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             let mut healthy = true;
             for source in sources.iter_mut().filter(|s| s.agent() == agent) {
                 enabled = true;
-                match source.poll(&mut state, &metrics, true).await {
+                match source
+                    .poll(&mut state, &metrics, !(native && agent == Agent::Claude))
+                    .await
+                {
                     Ok(ready) => {
                         busy |= !ready;
                         healthy &= ready
@@ -237,11 +276,11 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
         tokio::select! {
         _=tokio::signal::ctrl_c()=>break,
         _=term.recv()=>break,
-        _=&mut server=>return Err("Scrape listener failed."),
+        _=servers.join_next()=>return Err("Listener failed."),
         _=tokio::time::sleep(Duration::from_millis(if busy{1}else{args.poll_ms}))=>{}
         }
     }
-    server.abort();
+    servers.shutdown().await;
     tokio::task::spawn_blocking(move || sdk.shutdown())
         .await
         .map_err(|_| "Shutdown failed.")?

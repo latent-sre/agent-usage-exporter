@@ -50,7 +50,7 @@ def ports(count):
 
 
 def run(work, processes, args):
-    scrape, prom, graf, alloy, http, grpc = ports(6)
+    scrape, prom, graf, alloy, http, grpc, ingest, rh, rg = ports(9)
     backend = f"http://{LOCAL}:{prom}"
     ui = f"http://{LOCAL}:{graf}"
     metrics = f"http://{LOCAL}:{scrape}/metrics"
@@ -126,6 +126,57 @@ service:
       receivers: [otlp/grpc]
       exporters: [file/grpc]
 """)
+    receiver = []
+    if args.native:
+        # Feed the same intervals down both transports to test replay suppression.
+        token = secrets.token_hex(32)
+        auth = work / "auth"
+        auth.touch(mode=0o600)
+        auth.write_text(token)
+        receiver = ["--receive-http", str(rh), "--receive-grpc", str(rg),
+                    "--receiver-token-file", "auth"]
+        (work / "sender.yml").write_text(f"""receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: {LOCAL}:{ingest}
+exporters:
+  otlp_http:
+    endpoint: http://{LOCAL}:{rh}
+    compression: none
+    headers:
+      authorization: "Bearer ${{env:DEMO_TOKEN}}"
+  otlp_grpc:
+    endpoint: {LOCAL}:{rg}
+    compression: none
+    tls:
+      insecure: true
+    headers:
+      authorization: "Bearer ${{env:DEMO_TOKEN}}"
+service:
+  telemetry:
+    metrics:
+      level: none
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      exporters: [otlp_http, otlp_grpc]
+""")
+        start("sender.log", "otelcol", "--config=sender.yml", DEMO_TOKEN=token)
+
+    def native(value):
+        attrs = [dict(key=k, value=dict(stringValue=v)) for k, v in
+                 [("session.id", "synthetic"), ("type", "output"), ("model", "demo")]]
+        point = dict(attributes=attrs, asInt=str(value), startTimeUnixNano=str(origin),
+                     timeUnixNano=str(time.time_ns()))
+        metric = dict(name="claude_code.token.usage", unit="tokens",
+                      sum=dict(isMonotonic=True, aggregationTemporality=2, dataPoints=[point]))
+        batch = dict(resourceMetrics=[dict(scopeMetrics=[dict(metrics=[metric])])])
+        wait(lambda: read(f"http://{LOCAL}:{ingest}/v1/metrics", batch), "sender")
+        target = 2 if value == 120 else 4
+        wait(lambda: f'ai_exporter_metrics_received_total{{source="otlp"}} {target}' in read(metrics),
+             "matched native input on both transports")
+
     start("prom.log", "prometheus", "--config.file=prom.yml",
           f"--web.listen-address={LOCAL}:{prom}", "--web.enable-remote-write-receiver")
     start("collector.log", "otelcol", "--config=collector.yml")
@@ -162,8 +213,12 @@ service:
     start("exporter.log", str(args.binary.resolve()), "serve", "--state-dir", "state",
           "--claude", "claude", "--codex", "codex", "--agy", "agy", "--conversation", "demo",
           "--port", str(scrape), "--otlp-http", str(http), "--otlp-grpc", str(grpc),
-          "--poll-ms", "100", "--export-ms", "500")
-    wait(lambda: read(metrics).count('ai_collector_up{') == 3, "sources")
+          "--poll-ms", "100", "--export-ms", "500", *receiver)
+    wait(lambda: sum(line.startswith("ai_collector_up{") and line.endswith(" 1")
+                     for line in read(metrics).splitlines()) == 3, "sources")
+    origin = time.time_ns()
+    if args.native:
+        native(120)
     # Warm up a previously absent Codex series, then measure the next 80.
     append(fixture(0, 121))
     dashboard = wait(lambda: json.loads(read(ui + "/api/dashboards/uid/agent-live"))["dashboard"],
@@ -213,6 +268,8 @@ service:
     start_time = time.monotonic()
     append(fixture(1, 201))
     append(fixture(1, 201))
+    if args.native:
+        native(200)
     check(dict(zip(keys, [80, 81, 0, 31], strict=True)))
     print("Verified deltas 80, 80, 0, 31", ui + "/d/agent-live", flush=True)
     if args.hold:
@@ -223,6 +280,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, default=HERE.parent / "target/release/ai-exporter")
     parser.add_argument("--grafana-home", type=Path, required=True)
+    parser.add_argument("--native", action="store_true")
     parser.add_argument("--hold", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
@@ -231,7 +289,7 @@ if __name__ == "__main__":
             run(Path(directory), processes, args)
         except Exception:
             for log in Path(directory).glob("*.log"):
-                print(log.name, log.read_text()[-600:])
+                print(log.name, log.read_text()[-600:] if not args.native else "private log omitted")
             raise
         finally:
             for process in reversed(processes):
