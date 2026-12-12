@@ -44,6 +44,22 @@ Evaluate Serde for typed records, rusqlite for local state, a PostgreSQL driver 
 
 Prefer incremental polling initially. Prioritize active inputs, check recently closed files less often and reconcile archives separately. Measure the latency and I/O trade-off. Evaluate filesystem notifications only if benchmarks expose a latency or I/O problem. Use bounded work per source and fair scheduling so one large archive cannot starve live collection.
 
+## Packaging plan
+
+Build one Rust executable per operating system and architecture. Use the **same release artifact** for the native download and the corresponding image. One service process hosts the enabled agent readers, normalization, metrics endpoints, OTLP client and receiver, and local state. Invoke the same executable for one-shot CLI commands. The later embedded dashboard should ship with the binary. SQLite runs in process. A configured PostgreSQL server, Alloy, Prometheus, Grafana and other OTLP destinations remain independent. Do not bundle a monitoring stack into the exporter image.
+
+| Installation | Best fit | Access and operation |
+| --- | --- | --- |
+| Native binary, foreground or systemd user service | CLI sessions on the same machine | Start as the user with access to the selected usage files. Keep checkpoints private and listeners on loopback. Configure explicit paths for optional CLI helpers because a service may have a different environment |
+| Docker image with passive readers | Existing container-managed host | Use an unprivileged user with access to narrowly scoped [read-only bind mounts](https://docs.docker.com/engine/storage/bind-mounts/) and a separate persistent writable state volume. Verify the mounts and their subdirectories are read-only. Never mount the whole home directory, credential stores or the Docker socket |
+| Same image receiving OTLP only | Applications already sending metrics | Omit transcript mounts. Accept only explicitly configured inputs. No passive history, file-based usage or local quota commands are implied |
+
+For the first real CLI trial use the native user service. A container can read mounted records but does not inherit the host's installed CLIs or authenticated session. Mark any missing helper unavailable. Use a supported host-side integration if live quotas are needed. Keep only one active reader for a given source and a single owner for each checkpoint directory.
+
+A container's loopback is local to its own network namespace. Select an explicit reachable bind for a private container network. If a host process must reach a published port, restrict [host publishing](https://docs.docker.com/engine/network/port-publishing/) to loopback and verify reachability and isolation. Apply the [remote endpoint protections](../SECURITY.md) wherever the listener crosses a trust boundary.
+
+For each Linux target, check the executable digest in the image against the native release. Replay identical synthetic inputs and compare normalized metrics, including a restart with retained state, a missing helper and a failed destination. Verify the OTLP-only image operates with no provider mounts. Ship Compose as an optional demonstration of the surrounding services.
+
 ## Decisions still open
 
 | Decision | Recommendation | What could change it |
@@ -52,6 +68,6 @@ Prefer incremental polling initially. Prioritize active inputs, check recently c
 | Safe correlation across machines | Require explicit shared account scope, test stable opaque identities and deletion on reconnect | If a safe cross-host match cannot be demonstrated, keep reports scoped and disclose overlap |
 | Native telemetry coverage | Require OTLP metrics input and output in v0.1. Keep log and trace handling off pending privacy tests | Qualify opt-in traces and logs for v0.2 through privacy and interoperability tests |
 | Historical dashboards in standalone mode | Support local CLI and read-only API first | Test the planned v0.2 embedded UI against the same offline reports and scoped API |
-| Packaging | Test Linux binaries, containers and service examples first | Verified cross-platform discovery and packaging can qualify macOS and Windows |
+| Additional platforms | Qualify Linux amd64 and arm64 first | Verified cross-platform discovery and packaging can qualify macOS and Windows |
 
 Track implementation in the [v0.1 release plan](roadmap.md) and the [v0.2 proposal](v0.2.md). An unchecked item is a goal and provides no evidence of support.

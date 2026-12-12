@@ -55,22 +55,9 @@ Both Claude Code and Codex document delta defaults for their OTLP metrics. Suppo
 
 The live pipeline has one selected writer per measure and producer. The historical ledger follows [separate authority rules](accounting.md). Replaying a month of files must leave today's live consumption unchanged. Do not send two copies of a series into the same backend through a scrape and OTLP forwarding. On multiple hosts expose local activity per host and deduplicate shared quotas in the reporting layer.
 
-## Proposed instruments
+## Metric definitions
 
-| Instrument | Type and meaning |
-| --- | --- |
-| `ai_tokens_total{agent,model,type}` | Counter of live activity by disjoint token category where known |
-| `ai_sessions_active{agent}`, `ai_turns_total{agent}` | Current sessions and completed turns with reliable lifecycle data |
-| `ai_request_duration_seconds{agent,model}` | Histogram only where an actual duration is available |
-| `ai_estimated_cost_usd_total{agent,model}` | Live estimated USD value for priced observations only |
-| `ai_quota_remaining_ratio{agent,window}` | Fresh fraction in the range 0–1 for the selected scope |
-| `ai_quota_reset_timestamp_seconds{agent,window}` | Provider reset time in Unix seconds |
-| `ai_collector_up{agent}`, `ai_collector_last_success_timestamp_seconds{agent}` | Health and age by adapter |
-| `ai_collector_parse_errors_total{agent,reason}` | Counter with a fixed set of error classes |
-| `ai_sync_pending_events`, `ai_sync_oldest_pending_timestamp_seconds` | Local outbox size and age input |
-| `ai_sync_last_success_timestamp_seconds`, `ai_sync_reconciliation_discrepancies` | Last delivery and unresolved differences |
-
-For multiple accounts require an explicitly configured bounded scope alias or omit account-specific series. Limit models to a managed catalog with an unknown bucket. Add exporter self-observation for scan duration, ingest volume, rejected data, destination failures and queue pressure. Exclude self-instrumentation from agent totals.
+The [metrics catalog](metrics.md) defines the first preview, capability-dependent signals and later measurements. Use its sample label sets and type mappings for both outputs. Reconcile provider totals separately and include bucket identity even when several quota windows share a duration.
 
 ## Grafana experience
 
@@ -86,7 +73,7 @@ Ship a starter dashboard and advisory rules for Prometheus with optional shared 
 
 Use [restricted SQL readers](https://grafana.com/docs/grafana/latest/datasources/postgres/configure/) for PostgreSQL. SQLite users can access the same historical reports through CLI and API. Prometheus [range increases](https://prometheus.io/docs/prometheus/latest/querying/functions/) can be extrapolated, so label them as operational estimates.
 
-Proposed PromQL for live output tokens per minute, averaged over five minutes
+Proposed PromQL for live classified non-reasoning output tokens per minute, averaged over five minutes. Display inclusive-only sources separately.
 
 ```promql
 sum by (agent) (rate(ai_tokens_total{type="output"}[5m])) * 60
