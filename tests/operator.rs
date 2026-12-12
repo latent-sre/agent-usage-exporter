@@ -54,17 +54,23 @@ async fn private_configuration_diagnostics_and_scrape() {
     let token = blake3::hash(&getrandom::u64().unwrap().to_le_bytes())
         .to_hex()
         .to_string();
-    let auth = root.join("auth");
+    let credentials = root.join("credentials");
+    fs::create_dir(&credentials).unwrap();
+    let auth = credentials.join("auth");
     fs::write(&auth, &token).unwrap();
     fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
     let settings = format!(
-        "scrape_token_file='auth'\n{}",
+        "scrape_token_file='credentials/auth'\n{}",
         original
             .replace("port = 9108", "port = 0")
             .replace("poll_ms = 1000", "poll_ms = 50")
     );
     fs::write(&path, &settings).unwrap();
-    assert!(run(dir.path(), &doctor).status.success());
+    // A protected parent may allow traversal without directory listing.
+    fs::set_permissions(&credentials, fs::Permissions::from_mode(0o100)).unwrap();
+    let result = run(dir.path(), &doctor);
+    fs::set_permissions(&credentials, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(result.status.success());
     let mut server = Process(
         Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
             .current_dir(dir.path())
