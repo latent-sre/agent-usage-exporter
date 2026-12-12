@@ -16,7 +16,7 @@ use crate::{
 };
 pub use report::{Api, Report};
 use serde::{Deserialize, Serialize};
-use sqlx::AnyConnection;
+use sqlx::{AnyConnection, Connection};
 use std::{
     ffi::OsStr,
     os::unix::ffi::OsStrExt,
@@ -340,6 +340,12 @@ impl Import {
                     batch.ambiguous += held;
                 }
                 if batch.rows == 0 && done {
+                    // SQLx queues an implicit rollback on drop. A following
+                    // open can race the SQLite worker even after our file
+                    // lock is released. Complete the empty transaction here.
+                    if let Some(writer) = writer {
+                        writer.tx.rollback().await?;
+                    }
                     break;
                 }
                 if let Some(mut writer) = writer {
@@ -401,6 +407,10 @@ impl Import {
                     break;
                 }
             }
+        }
+        if let Some(store) = store {
+            // Keep the directory locked until the SQLite worker has exited.
+            store.db.close().await?;
         }
         Ok(summary)
     }

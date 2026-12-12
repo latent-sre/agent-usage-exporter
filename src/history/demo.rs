@@ -2,6 +2,7 @@
 //! disposable SQLite destination in place of a shared PostgreSQL server.
 use super::*;
 use serde_json::json;
+use sqlx::Connection;
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -142,8 +143,10 @@ conversation = "example"
         }
         let mut local = import.storage.open(false).await?;
         delivered.push(changes::deliver(&mut local, &mut destination, 8).await?);
+        local.db.close().await?;
     }
     let summary = recovery::verify(&mut destination, false).await?;
+    destination.db.close().await?;
     if summary.tokens != 33511 || summary.events != 32 {
         return Err("unexpected demo total".into());
     }
