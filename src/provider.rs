@@ -3,7 +3,8 @@ use crate::tokens::{Baseline, ClaudeUsage, Tokens, Totals};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Agent {
     Claude,
     Codex,
@@ -79,6 +80,7 @@ pub struct Usage {
     pub model: Model,
     pub tokens: Tokens,
     pub time: Option<i64>,
+    pub span: Option<crate::tokens::Span>,
 }
 pub enum Failure {
     Invalid,
@@ -161,6 +163,7 @@ impl Context {
                 let request = identity(c.request.as_deref()).ok_or(Failure::Ambiguous)?;
                 let message = identity(c.message.id.as_deref()).ok_or(Failure::Ambiguous)?;
                 Usage {
+                    span: None,
                     id: key(secret, &[b"claude", request, message]),
                     model: Model::parse(c.message.model.as_deref()),
                     tokens: c.message.usage.into(),
@@ -173,6 +176,7 @@ impl Context {
                     return Ok(Record::Ignore);
                 }
                 Usage {
+                    span: None,
                     id: key(
                         secret,
                         &[
@@ -283,6 +287,7 @@ impl Context {
             return Ok(Record::Repeat);
         }
         // Never advance a checkpoint for a regression or impossible subtotal.
+        let span = total.span(old.last, session);
         let tokens = old.advance(total)?;
         if tokens.classified().iter().all(|(_, n)| n.unwrap_or(0) == 0)
             && tokens.reported.unwrap_or(0) == 0
@@ -290,6 +295,7 @@ impl Context {
             return Ok(Record::Ignore);
         }
         Ok(Record::Usage(Usage {
+            span,
             id: total.identity(secret, &session),
             model: self.model,
             tokens,
@@ -341,6 +347,7 @@ fn headless(secret: &Key, row: &[u8]) -> Result<Record, Failure> {
         return Err(Failure::Ambiguous);
     }
     Ok(Record::Usage(Usage {
+        span: None,
         id: key(secret, &[b"agy-result", conversation]),
         model: Model::Unknown,
         time: None,

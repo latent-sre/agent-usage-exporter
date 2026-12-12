@@ -6,6 +6,7 @@
 
 mod access;
 mod config;
+mod history;
 mod mapping;
 mod metrics;
 mod output;
@@ -55,6 +56,20 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Read selected files without writing state. Counts candidates before cross-file reconciliation.
+    Scan(Box<history::Import>),
+    /// Import normalized historical facts without changing live metrics.
+    Import(Box<history::Import>),
+    /// Summarize reconciled usage across a half-open interval.
+    Report(Box<history::Report>),
+    /// Include private event references and revision evidence.
+    Explain(Box<history::Report>),
+    /// Preview or apply a revision to a private event.
+    Correct(Box<history::Correct>),
+    /// Drain a hybrid history outbox to its configured PostgreSQL account.
+    Sync(Box<history::Sync>),
+    /// Show the agreement for the bundled TLS trust data.
+    TrustDataLicense,
     /// Check explicitly selected JSONL files without reading their contents.
     Discover(Inputs),
     /// Create a private TOML config without touching provider files.
@@ -97,6 +112,33 @@ async fn main() -> ExitCode {
 }
 async fn run(command: Command) -> std::result::Result<(), &'static str> {
     let args = match command {
+        Command::Correct(args)=>return args.run().await.map_err(|_|"Check event reference, current revision and correction."),
+        Command::Sync(args)=>return args.run().await.map_err(|_|"Sync incomplete. Check hybrid settings, schema, receipts and destination. Retry to drain pending work."),
+        Command::TrustDataLicense => {
+            print!("{}", include_str!("history/webpki-roots.LICENSE"));
+            return Ok(());
+        }
+        Command::Import(args) => return args.run(false).await.map_err(
+            |_| "Import stopped. Check source access, protected history, queue capacity, credentials and schema.",
+        ),
+        Command::Scan(args) => {
+            return args
+                .run(true)
+                .await
+                .map_err(|_| "Check source selection and access.");
+        }
+        Command::Report(args) => {
+            return args
+                .run(false)
+                .await
+                .map_err(|_| "Check history access, schema, time zone and interval.");
+        }
+        Command::Explain(args) => {
+            return args
+                .run(true)
+                .await
+                .map_err(|_| "Check history access, schema, time zone and interval.");
+        }
         Command::Discover(inputs) => {
             let paths = inputs.paths();
             let mut ok = !paths.is_empty();

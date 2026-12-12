@@ -52,13 +52,13 @@ fn walk(path: &Path, directory: bool) -> io::Result<File> {
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
-struct Cursor {
+pub(crate) struct Cursor {
     device: u64,
     inode: u64,
     offset: u64,
     guard: Key,
     skip: bool,
-    context: Context,
+    pub(crate) context: Context,
 }
 pub struct Source {
     agent: Agent,
@@ -72,19 +72,20 @@ pub struct Source {
     partial: Option<(u64, u64, u64, i64, i64)>,
 }
 #[derive(Default)]
-struct Batch {
-    rows: u64,
-    invalid: u64,
-    huge: u64,
-    ambiguous: u64,
-    duplicates: u64,
-    usage: Vec<(Usage, bool)>,
-    new_session: bool,
-    activity: Vec<(Activity, Key, bool)>,
-    version: Option<String>,
-    quotas: Vec<quota::Reading>,
-    quota_invalid: u64,
-    token_seen: bool,
+pub(crate) struct Batch {
+    pub(crate) rows: u64,
+    pub(crate) invalid: u64,
+    pub(crate) huge: u64,
+    pub(crate) ambiguous: u64,
+    pub(crate) duplicates: u64,
+    pub(crate) usage: Vec<(Usage, bool)>,
+    pub(crate) new_session: bool,
+    pub(crate) activity: Vec<(Activity, Key, bool)>,
+    pub(crate) version: Option<String>,
+    pub(crate) quotas: Vec<quota::Reading>,
+    pub(crate) quota_invalid: u64,
+    pub(crate) token_seen: bool,
+    pub(crate) baselines: u64,
 }
 
 fn guard(file: &mut File, offset: u64, secret: &Key) -> io::Result<Key> {
@@ -95,16 +96,36 @@ fn guard(file: &mut File, offset: u64, secret: &Key) -> io::Result<Key> {
     Ok(key(secret, &[&buf[..len as usize]]))
 }
 impl Source {
-    pub async fn load(agent: Agent, path: PathBuf, scope: &str, state: &mut State) -> Result<Self> {
+    pub fn new(agent: Agent, path: PathBuf, scope: &str, secret: &Key) -> Self {
         let headless = agent == Agent::Agy && scope.is_empty();
-        let scope = key(&state.secret, &[agent.name().as_bytes(), scope.as_bytes()]);
-        let source = key(
-            &state.secret,
-            &[&scope, path.as_os_str().as_encoded_bytes()],
-        );
+        let scope = key(secret, &[agent.name().as_bytes(), scope.as_bytes()]);
+        let source = key(secret, &[&scope, path.as_os_str().as_encoded_bytes()]);
+        Self {
+            agent,
+            path,
+            source,
+            scope: (!headless).then_some(scope),
+            cursor: Cursor::default(),
+            baseline: None,
+            started: crate::now() as i64,
+            partial: None,
+            token_valid: true,
+        }
+    }
+    pub fn id(&self) -> Key {
+        self.source
+    }
+    pub fn context(&mut self) -> &mut Context {
+        &mut self.cursor.context
+    }
+    pub fn resume(&mut self, cursor: Cursor) {
+        self.cursor = cursor
+    }
+    pub async fn load(agent: Agent, path: PathBuf, scope: &str, state: &mut State) -> Result<Self> {
+        let mut input = Self::new(agent, path, scope, &state.secret);
         let mut cursor: Cursor =
             sqlx::query_scalar::<_, String>("SELECT cursor FROM cursors WHERE source=?")
-                .bind(source.to_vec())
+                .bind(input.source.to_vec())
                 .fetch_optional(&mut state.db)
                 .await?
                 .map(|data| serde_json::from_str(&data))
@@ -126,17 +147,8 @@ impl Source {
                     .await?;
             }
         }
-        Ok(Self {
-            agent,
-            path,
-            source,
-            scope: (!headless).then_some(scope),
-            cursor,
-            baseline: None,
-            started: crate::now() as i64,
-            partial: None,
-            token_valid: true,
-        })
+        input.resume(cursor);
+        Ok(input)
     }
     pub fn valid(&self) -> bool {
         self.token_valid
@@ -156,7 +168,11 @@ impl Source {
     }
     // A new file generation is a coverage boundary. Never assume a replacement
     // contains only fresh records, even if its length exceeds the previous one.
-    fn read(&mut self, secret: &Key, quota_enabled: bool) -> Result<(Cursor, Batch, bool)> {
+    pub(crate) fn read(
+        &mut self,
+        secret: &Key,
+        quota_enabled: bool,
+    ) -> Result<(Cursor, Batch, bool)> {
         let mut file = open(&self.path)?;
         let m = file.metadata()?;
         let mut c = self.cursor.clone();
@@ -227,7 +243,10 @@ impl Source {
                 Ok(Record::Turn { id, time }) => {
                     batch.activity.push((Activity::Turn, id, eligible(time)))
                 }
-                Ok(Record::Baseline) => batch.token_seen = true,
+                Ok(Record::Baseline) => {
+                    batch.token_seen = true;
+                    batch.baselines += 1
+                }
                 Ok(Record::SessionStart {
                     time,
                     start,

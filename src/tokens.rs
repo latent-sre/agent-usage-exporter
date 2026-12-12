@@ -3,7 +3,8 @@
 use crate::provider::{Failure, Key, key};
 use serde::{Deserialize, Serialize};
 
-#[derive(Default)]
+#[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Tokens {
     pub input: Option<u64>,
     pub input_inclusive: Option<u64>,
@@ -186,7 +187,34 @@ fn split(whole: Option<u64>, part: Option<u64>) -> Result<Split, Failure> {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Span {
+    pub session: Key,
+    pub basis: i64,
+    pub start: i64,
+    pub end: i64,
+}
 impl Totals {
+    pub fn span(self, old: Self, session: Key) -> Option<Span> {
+        for (basis, prior, current) in [
+            (0, old.total_tokens, self.total_tokens),
+            (1, old.output_tokens, self.output_tokens),
+            (2, old.input_tokens, self.input_tokens),
+        ] {
+            if let (Some(a), Some(b)) = (prior, current)
+                && b > a
+            {
+                return Some(Span {
+                    session,
+                    basis,
+                    start: a.try_into().ok()?,
+                    end: b.try_into().ok()?,
+                });
+            }
+        }
+        None
+    }
+
     pub fn validate(self) -> Result<(), Failure> {
         if self.input_tokens.is_none()
             && self.output_tokens.is_none()

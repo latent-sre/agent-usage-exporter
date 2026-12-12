@@ -1,0 +1,50 @@
+# Private history preview
+
+Use synthetic inputs. The live service and one-shot historical commands share the typed provider adapters, 1 MiB record limit, 512-row passes and file generation guards. They use **separate** checkpoints. Importing a file cannot update live counters. The historical commands do not contact a provider or start a listener.
+
+## Local replay
+
+Run in an empty private directory with the binary on PATH.
+
+```sh
+umask 077
+mkdir -p sample/child
+printf '%s\n' '{"type":"assistant","timestamp":"2026-03-08T06:00:00Z","requestId":"R","message":{"id":"M","model":"demo","usage":{"input_tokens":400,"cache_read_input_tokens":600,"output_tokens":80}}}' > sample/one.jsonl
+cp sample/one.jsonl sample/child/copy.jsonl
+ai-exporter scan --claude-root sample
+ai-exporter import --claude-root sample
+ai-exporter import --claude-root sample
+ai-exporter report --zone America/Chicago --daily --since 2026-03-08 --until 2026-03-09 --format csv
+ai-exporter explain
+```
+
+Scan decodes two candidates without opening history. The first import accepts one event and records one repeat. The second reads zero new rows. The report covers the 23-hour spring transition and returns one event with 1,080 tokens. JSON is the default. The CSV uses only dates, fixed names and numeric columns. Date filters use half-open calendar intervals in the selected IANA zone, UTC by default. Undated events appear in all-time reports and are excluded from date-filtered totals. Check the unknown-time count and lifetime source exclusions separately. A token event can represent an aggregate interval. Never read event count as a request count across all sources.
+
+Use the same explicit file switches as [serve](preview.md), or pass multiple `--claude-root` and `--codex-root` arguments for nested projects, active and archived sessions. Only regular `.jsonl` files under the selected directories are eligible for recursion. The walk skips links and limits discovery to 24 levels and 100,000 directory entries. An incomplete final row waits for the next import. Repeat the command after an interruption. A completed transaction includes the checkpoint, typed observations, exclusion counts and any pending deliveries. The initial Codex snapshot establishes a baseline. Fork history remains ambiguous until a verified boundary is available. The shared session checkpoint handles a rotated copy missing an intermediate total. Across independent replicas, intersecting intervals on the same cumulative basis are quarantined. Coverage remains uncertain if the reported basis changes.
+
+## Scope and corrections
+
+`--history-dir` defaults to `history`. Keep this owner-only directory separate from the service's state. Preserve its key and database together. Unknown payer history is local to `--profile`. Select `--account` only for an explicitly isolated set of sources. Use private opaque aliases for the account, profile, installation, project and task. Never put a provider credential or raw account identifier on the command line. A configured account claim applies to the entire selected input. A changed login cannot prove earlier ownership.
+
+`explain` samples up to 50 private references from the selection. Keep its output local. Repeated identities with different evidence at equal revision are excluded from totals. The correction command requires operator evidence. No transcript field can request a correction. Inspect the original date, before and after quantities and revision before repeating with `--apply`.
+
+```sh
+ai-exporter correct --event "$EVENT" --revision 1 --output 90
+ai-exporter correct --event "$EVENT" --revision 1 --output 90 --apply
+```
+
+For this example the original time bucket now holds 1,090. A stale revision cannot replace the correction. The output field means the recorded output class, preserving a separate reasoning component if present. A `--delete` revision permanently suppresses the event on replay. Earlier normalized evidence remains in the private revision log. This is logical suppression. It does not securely erase history or backups.
+
+## Shared durability
+
+The [disposable conformance suite](../ci/verify-postgres) creates a temporary private PostgreSQL cluster with only a Unix socket. Run it as a non-root user with PostgreSQL server tools on PATH. It runs the opt-in [database tests](../tests/history.rs) without contacting an existing database. The ordinary test suite exercises SQLite without PostgreSQL.
+
+Direct mode takes `--postgres-file` with an owner-only PostgreSQL URL file, `--key-file` with 32 random bytes encoded as 64 hex digits, `--account` and `--installation`. Require a dedicated test database. Use an explicit absolute socket directory in the URL's host query parameter for local tests. TCP requires `sslmode=verify-full`. Imports initialize tables and require schema privileges. Reports use read queries. The scope predicate is application-side isolation for trusted writers. Independent tenants need separate restricted databases and keys. Cross-host TLS, privileges and rotation still need qualification.
+
+Hybrid adds `--hybrid` and a dedicated local history directory per installation. Share the correlation key and account alias only across replicas of the same account. Keep each installation alias unique and stable. Explicitly select this mode on every command. Import and local reports work offline. Use `sync` with the same options to send normalized revisions in bounded batches of 128 by default. Inspect the local pending count. The default 100,000 pending revisions per scope can be changed with `--max-pending`. Hitting the ceiling rolls back the batch and cursor. Drain the queue or increase the limit before retrying. The limit counts revisions, so also monitor free disk space.
+
+The v1 receipt binds account, installation, sequence and a keyed digest covering the event, revision and normalized payload. A retry after a lost acknowledgment cannot add a second credit. The local queue clears only after remote commit. `report --fleet` queries the shared projection. Local and shared totals overlap. History synchronization is explicit and does not include quota, source files or raw provider identities. Pending data is durable across process restarts. A remote restore can lose previously acknowledged data.
+
+## Compatibility
+
+The [SQLx dependency trial](../trials/compatibility/README.md) informed the SQLite, PostgreSQL and Rustls features. Both drivers run the same SQLx 0.9.1 transactions via the runtime-selected driver. Jiff 1.1.1 supplies calendar conversions and a bundled time zone database for scratch images. The trust data license ships inside the binary and can be read with `ai-exporter trust-data-license`. The [license policy](../deny.toml) restricts additional permissions to the specific PostgreSQL TLS dependencies. These dependency decisions do not assign a project license.

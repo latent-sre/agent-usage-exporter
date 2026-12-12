@@ -101,7 +101,11 @@ jobs:
         if: steps.scope.outputs.mode == 'full'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends musl-tools skopeo umoci
+          sudo apt-get install -y --no-install-recommends musl-tools skopeo umoci postgresql
+
+      - name: Replay shared and hybrid accounting on an isolated PostgreSQL cluster
+        if: steps.scope.outputs.mode == 'full'
+        run: ./ci/verify-postgres
 
       - name: Test the static executable and build the Docker archive
         if: steps.scope.outputs.mode == 'full'

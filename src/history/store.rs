@@ -1,0 +1,342 @@
+//! The same transaction and revision rules apply to local and shared stores.
+use super::*;
+use sqlx::{
+    Connection,
+    any::AnyConnectOptions,
+    postgres::{PgConnectOptions, PgSslMode},
+};
+use std::{
+    fs::{self, File},
+    io::Write,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+};
+
+#[derive(clap::Args, Clone)]
+pub struct Storage {
+    /// Dedicated directory for local history. Never use the live checkpoint directory.
+    #[arg(long, default_value = "history")]
+    pub history_dir: PathBuf,
+    /// Explicit opaque account alias. Omit to keep a profile local and unattributed.
+    #[arg(long)]
+    pub account: Option<String>,
+    #[arg(long, default_value = "default")]
+    pub profile: String,
+    /// Private 64-hex-digit correlation key. Use the same key across replicas of an account.
+    #[arg(long)]
+    pub key_file: Option<PathBuf>,
+    /// Protected file with a PostgreSQL URL using verify-full or an explicit Unix socket.
+    #[arg(long,requires_all=["account","key_file","installation"])]
+    pub postgres_file: Option<PathBuf>,
+    /// Local durability with explicit delivery via sync.
+    #[arg(long, requires = "postgres_file")]
+    pub hybrid: bool,
+    /// Maximum unacknowledged revisions in this local account.
+    #[arg(long,default_value_t=100000,value_parser=clap::value_parser!(i64).range(1..=10000000))]
+    pub max_pending: i64,
+    /// Unique per installation. Must survive a restart.
+    #[arg(long)]
+    pub installation: Option<String>,
+}
+
+pub struct Store {
+    pub db: AnyConnection,
+    pub scope: String,
+    pub secret: Key,
+    pub installation: String,
+    pub enqueue: bool,
+    max_pending: i64,
+    _lock: Option<File>,
+}
+
+async fn local(path: &Path) -> Result<(AnyConnection, File)> {
+    let lock = crate::state::private_directory(path)?;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        if !meta.is_file()
+            || meta.mode() & 0o077 != 0
+            || meta.nlink() != 1
+            || meta.uid() != rustix::process::getuid().as_raw()
+            || !matches!(
+                entry.file_name().to_str(),
+                Some("ledger.sqlite" | "ledger.sqlite-journal" | "local.key")
+            )
+        {
+            return Err("dedicated history directory required".into());
+        }
+    }
+    let path = path.canonicalize()?.join("ledger.sqlite");
+    if !path.try_exists()? {
+        File::options()
+            .write(true)
+            .mode(0o600)
+            .create_new(true)
+            .open(&path)?;
+    }
+    let mut options: AnyConnectOptions = "sqlite:///ledger.sqlite".parse()?;
+    let name = path.to_str().ok_or("invalid path")?.replace('%', "%25");
+    options.database_url.set_path(&name);
+    Ok((AnyConnection::connect_with(&options).await?, lock))
+}
+fn read_key(path: &Path) -> Result<Key> {
+    let data = crate::access::private_text(path, 65)?;
+    Ok(*blake3::Hash::from_hex(data.trim_end())?.as_bytes())
+}
+async fn remote(path: &Path) -> Result<AnyConnection> {
+    let uri = crate::access::private_text(path, 4096)?;
+    let options: AnyConnectOptions = uri.trim().parse()?;
+    if !matches!(options.database_url.scheme(), "postgres" | "postgresql") {
+        return Err("PostgreSQL required".into());
+    }
+    let pg: PgConnectOptions = options.database_url.as_str().parse()?;
+    let explicit_socket = pg.get_socket().is_some_and(|p| p.is_absolute())
+        && options
+            .database_url
+            .query_pairs()
+            .any(|(k, v)| k == "host" && v.starts_with('/'));
+    if !explicit_socket && !matches!(pg.get_ssl_mode(), PgSslMode::VerifyFull) {
+        return Err("verified TLS required".into());
+    }
+    Ok(tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        AnyConnection::connect_with(&options),
+    )
+    .await??)
+}
+impl Storage {
+    pub async fn open(&self, fleet: bool) -> Result<Store> {
+        self.connect(fleet, true).await
+    }
+    pub async fn connect(&self, fleet: bool, write: bool) -> Result<Store> {
+        sqlx::any::install_default_drivers();
+        let direct = fleet || self.postgres_file.is_some() && !self.hybrid;
+        let (mut db, lock) = if direct {
+            (
+                remote(self.postgres_file.as_deref().ok_or("postgres required")?).await?,
+                None,
+            )
+        } else {
+            if !write && !self.history_dir.join("ledger.sqlite").is_file() {
+                return Err("history not initialized".into());
+            }
+            let (db, lock) = local(&self.history_dir).await?;
+            (db, Some(lock))
+        };
+        let master = match &self.key_file {
+            Some(file) => read_key(file)?,
+            None if self.postgres_file.is_none() => {
+                let path = self.history_dir.join("local.key");
+                if !path.try_exists()? {
+                    if fs::metadata(self.history_dir.join("ledger.sqlite"))?.len() > 0 {
+                        return Err("missing key".into());
+                    }
+                    let mut k = [0; 32];
+                    getrandom::fill(&mut k).map_err(|_| "random")?;
+                    let mut f = File::options()
+                        .write(true)
+                        .mode(0o600)
+                        .create_new(true)
+                        .open(&path)?;
+                    f.write_all(blake3::Hash::from_bytes(k).to_hex().as_bytes())?;
+                    f.sync_all()?;
+                }
+                read_key(&path)?
+            }
+            _ => return Err("shared key required".into()),
+        };
+        let (basis, alias) = match &self.account {
+            Some(account) => ("account", account),
+            None if !direct => ("unknown", &self.profile),
+            None => return Err("account required".into()),
+        };
+        let machine = self.installation.as_deref().unwrap_or("local");
+        if [alias, &self.profile, machine]
+            .iter()
+            .any(|s| s.trim().is_empty() || s.len() > 128)
+        {
+            return Err("invalid scope".into());
+        }
+        let secret = key(&master, &[basis.as_bytes(), alias.as_bytes()]);
+        let scope = hex(key(&secret, &[b"scope"]));
+        let installation = hex(key(&secret, &[b"host", machine.as_bytes()]));
+        let mut tx = db.begin().await?;
+        if write {
+            sqlx::raw_sql(include_str!("schema.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        let versions: Vec<i64> = sqlx::query_scalar("SELECT version FROM aue_schema")
+            .fetch_all(&mut *tx)
+            .await?;
+        if versions != [1] {
+            return Err("incompatible store".into());
+        }
+        if write {
+            sqlx::query("INSERT INTO aue_scopes(scope) VALUES($1) ON CONFLICT DO NOTHING")
+                .bind(&scope)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(Store {
+            db,
+            scope,
+            secret,
+            installation,
+            enqueue: self.hybrid && !direct,
+            max_pending: self.max_pending,
+            _lock: lock,
+        })
+    }
+}
+
+pub enum Applied {
+    New,
+    Repeat,
+    Conflict,
+    Revised,
+    Older,
+}
+pub struct Writer<'a> {
+    pub tx: sqlx::Transaction<'a, sqlx::Any>,
+    pub scope: &'a str,
+    installation: &'a str,
+    remaining: Option<i64>,
+    secret: &'a Key,
+}
+impl Store {
+    pub async fn writer(&mut self) -> Result<Writer<'_>> {
+        let mut tx = self.db.begin().await?;
+        // Serialize changes to a single scope even on concurrent PostgreSQL installations.
+        sqlx::query("UPDATE aue_scopes SET generation=generation WHERE scope=$1")
+            .bind(&self.scope)
+            .execute(&mut *tx)
+            .await?;
+        let remaining = if self.enqueue {
+            let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM aue_outbox WHERE scope=$1")
+                .bind(&self.scope)
+                .fetch_one(&mut *tx)
+                .await?;
+            Some(self.max_pending - pending)
+        } else {
+            None
+        };
+        Ok(Writer {
+            tx,
+            scope: &self.scope,
+            installation: &self.installation,
+            remaining,
+            secret: &self.secret,
+        })
+    }
+}
+
+impl Writer<'_> {
+    pub(super) async fn apply(&mut self, id: &str, revision: i64, fact: &Fact) -> Result<Applied> {
+        let payload = serde_json::to_string(fact)?;
+        let digest = fingerprint(self.secret, id, revision, &payload);
+        let now = crate::now() as i64;
+        let db = &mut *self.tx;
+        let insert = sqlx::query(
+            "INSERT INTO aue_revisions VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+        )
+        .bind(self.scope)
+        .bind(id)
+        .bind(revision)
+        .bind(&digest)
+        .bind(&payload)
+        .bind(now)
+        .execute(&mut *db)
+        .await?;
+        if insert.rows_affected() == 0 {
+            return Ok(Applied::Repeat);
+        }
+        let deleted = i64::from(fact.deleted);
+        let changed=sqlx::query("INSERT INTO aue_events VALUES($1,$2,$3,$4,$5,$6,0,$7)
+            ON CONFLICT(scope,event_id) DO UPDATE SET revision=excluded.revision,digest=excluded.digest,
+            happened=excluded.happened,payload=excluded.payload,conflicted=0,deleted=excluded.deleted
+            WHERE aue_events.deleted=0 AND (excluded.revision>aue_events.revision OR excluded.deleted=1)")
+            .bind(self.scope).bind(id).bind(revision).bind(&digest).bind(fact.at).bind(&payload).bind(deleted).execute(&mut *db).await?;
+        let mut result = if changed.rows_affected() == 1 {
+            if revision == 1 {
+                Applied::New
+            } else {
+                Applied::Revised
+            }
+        } else {
+            let conflict=sqlx::query("UPDATE aue_events SET conflicted=1 WHERE scope=$1 AND event_id=$2 AND revision=$3 AND deleted=0")
+                .bind(self.scope).bind(id).bind(revision).execute(&mut *db).await?;
+            if conflict.rows_affected() == 1 {
+                Applied::Conflict
+            } else {
+                Applied::Older
+            }
+        };
+        // Different machines can observe different intermediate totals. Keep
+        // already credited intervals and quarantine any intersecting new one.
+        if let Some(span) = &fact.span
+            && matches!(result, Applied::New | Applied::Revised)
+            && !fact.deleted
+        {
+            let session = hex(span.session);
+            let overlap:Option<i64>=sqlx::query_scalar("SELECT finish FROM aue_spans WHERE scope=$1 AND session_id=$2 AND basis=$3 AND begin_at<$4 AND finish>$5 AND event_id<>$6 LIMIT 1")
+                .bind(self.scope).bind(&session).bind(span.basis).bind(span.end).bind(span.start).bind(id).fetch_optional(&mut *db).await?;
+            if overlap.is_some() {
+                sqlx::query("UPDATE aue_events SET conflicted=1 WHERE scope=$1 AND event_id=$2")
+                    .bind(self.scope)
+                    .bind(id)
+                    .execute(&mut *db)
+                    .await?;
+                result = Applied::Conflict;
+            } else {
+                sqlx::query(
+                    "INSERT INTO aue_spans VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+                )
+                .bind(self.scope)
+                .bind(&session)
+                .bind(span.basis)
+                .bind(span.start)
+                .bind(span.end)
+                .bind(id)
+                .execute(&mut *db)
+                .await?;
+            }
+        }
+        if let Some(remaining) = &mut self.remaining {
+            if *remaining <= 0 {
+                return Err("pending limit".into());
+            }
+            *remaining -= 1;
+            let seq: i64 = sqlx::query_scalar(
+                "UPDATE aue_scopes SET generation=generation+1 WHERE scope=$1 RETURNING generation",
+            )
+            .bind(self.scope)
+            .fetch_one(&mut *db)
+            .await?;
+            sqlx::query("INSERT INTO aue_outbox VALUES($1,$2,$3,$4,$5,$6,$7)")
+                .bind(self.scope)
+                .bind(self.installation)
+                .bind(seq)
+                .bind(id)
+                .bind(revision)
+                .bind(&digest)
+                .bind(now)
+                .execute(&mut *db)
+                .await?;
+        }
+        Ok(result)
+    }
+}
+
+pub fn fingerprint(secret: &Key, id: &str, revision: i64, payload: &str) -> String {
+    hex(key(
+        secret,
+        &[
+            b"fact",
+            id.as_bytes(),
+            &revision.to_le_bytes(),
+            payload.as_bytes(),
+        ],
+    ))
+}

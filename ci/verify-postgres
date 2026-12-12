@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Run only against a disposable, socket-only PostgreSQL cluster under the CI user.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+work=$(mktemp -d)
+cleanup() {
+    if [[ -f "$work/data/postmaster.pid" ]]; then
+        pg_ctl -D "$work/data" -m fast -w stop
+    fi
+    rm -r -- "$work"
+}
+trap cleanup EXIT
+if ! command -v initdb >/dev/null; then
+    pg_bin=$(pg_config --bindir)
+    export PATH="$pg_bin:$PATH"
+fi
+initdb -D "$work/data" --no-locale -E UTF8 -U trial --auth-local=trust --auth-host=reject >"$work/init.log"
+pg_ctl -D "$work/data" -l "$work/log" -o "-c listen_addresses='' -c unix_socket_permissions=0700 -k $work" -w start
+printf 'postgresql://trial@localhost:5432/postgres?host=%s\n' "$work" >"$work/url"
+AUE_TEST_POSTGRES_FILE="$work/url" cargo test --locked --test history -- --ignored

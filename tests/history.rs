@@ -1,0 +1,382 @@
+//! Process boundary tests. Only explicitly selected synthetic roots are read.
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::Path,
+    process::{Command, Output},
+};
+use tempfile::tempdir;
+
+fn command(root: &Path, store: &[&str], args: &[&str]) -> Output {
+    let output = Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
+        .current_dir(root)
+        .args(args)
+        .args(store)
+        .output()
+        .unwrap();
+    for bytes in [&output.stdout, &output.stderr] {
+        assert!(!bytes.windows(7).any(|s| s == b"PRIVATE"))
+    }
+    output
+}
+fn run(root: &Path, store: &[&str], args: &[&str]) -> Value {
+    let output = command(root, store, args);
+    assert!(
+        output.status.success(),
+        "{} failed: {}",
+        args[0],
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+fn row(id: &str, at: &str, output: u32) -> String {
+    let data = json!({"timestamp":at,"type":"assistant","requestId":format!("PRIVATE-{id}"),
+    "message":{"id":id,"model":"demo","content":[{"text":"PRIVATE"}],
+    "usage":{"input_tokens":400,"cache_read_input_tokens":600,"output_tokens":output}}});
+    format!("{data}\n")
+}
+const START: &str = "2026-03-08T06:00:00Z";
+fn private(root: &Path, name: &str, contents: &str) {
+    let path = root.join(name);
+    fs::write(&path, contents).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+fn fixture(root: &Path) {
+    fs::create_dir_all(root.join("PRIVATE/subagents")).unwrap();
+    for name in ["PRIVATE/request.jsonl", "PRIVATE/subagents/copy.jsonl"] {
+        fs::write(root.join(name), row("R", START, 80)).unwrap()
+    }
+    fs::write(root.join("outside"), row("other", START, 990)).unwrap();
+    symlink(root.join("outside"), root.join("PRIVATE/link.jsonl")).unwrap();
+    let key = blake3::hash(&getrandom::u64().unwrap().to_le_bytes())
+        .to_hex()
+        .to_string();
+    private(root, "key", &key);
+}
+
+fn replay(root: &Path, store: &[&str]) {
+    let import = ["import", "--claude-root", "PRIVATE"];
+    let a = run(root, store, &import);
+    assert_eq!(a["files"], 2);
+    assert_eq!(a["rows"].as_u64().unwrap() * 1080, 2160); // naïve per-file sum
+    assert_eq!(a["accepted"], 1);
+    assert_eq!(a["repeats"], 1);
+    assert_eq!(run(root, store, &import)["rows"], 0);
+    let before = run(root, store, &["explain"]);
+    assert_eq!(before["total"]["events"], 1);
+    assert_eq!(before["total"]["tokens"], 1080);
+    let event = before["sample"][0]["event"].as_str().unwrap();
+    let mut correct = vec![
+        "correct",
+        "--event",
+        event,
+        "--revision",
+        "1",
+        "--output",
+        "90",
+    ];
+    let preview = run(root, store, &correct);
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["before"]["output"], 80);
+    assert_eq!(preview["after"]["output"], 90);
+    assert_eq!(run(root, store, &["report"])["total"]["tokens"], 1080);
+    correct.push("--apply");
+    assert_eq!(run(root, store, &correct)["revision"], 2);
+    assert!(!command(root, store, &correct).status.success());
+    fs::write(root.join("delayed"), row("R", START, 80)).unwrap();
+    assert_eq!(
+        run(root, store, &["import", "--claude", "delayed"])["accepted"],
+        0
+    );
+    let after = run(
+        root,
+        store,
+        &[
+            "report",
+            "--daily",
+            "--zone",
+            "America/Chicago",
+            "--since",
+            "2026-03-08",
+            "--until",
+            "2026-03-09",
+        ],
+    );
+    assert_eq!(after["groups"][0]["date"], "2026-03-08");
+    assert_eq!(after["total"]["tokens"], 1090);
+    assert_eq!(after["total"]["quantities"]["cache_read"], 600);
+}
+#[test]
+fn sqlite_replay_and_local_privacy() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let scan = run(root, &[], &["scan", "--claude-root", "PRIVATE"]);
+    assert_eq!(scan["rows"], 2);
+    assert!(!root.join("history").exists());
+    replay(root, &[]);
+    let b = run(root, &["--profile", "second"], &["report"]);
+    assert_eq!(b["attribution"], "unknown");
+    assert_eq!(b["total"]["tokens"], 0);
+    let bytes = fs::read(root.join("history/ledger.sqlite")).unwrap();
+    assert!(!bytes.windows(7).any(|s| s == b"PRIVATE"));
+    assert!(!root.join("state").exists());
+}
+#[test]
+fn late_lines_conflict_and_half_open_dst_day() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let rows = [
+        row("a", START, 80),
+        row("b", "2026-03-09T04:59:59Z", 90),
+        row("c", "2026-03-09T05:00:00Z", 100),
+    ]
+    .concat();
+    fs::write(root.join("a"), rows.trim_end()).unwrap();
+    let import = ["import", "--claude", "a"];
+    assert_eq!(run(root, &[], &import)["accepted"], 2);
+    fs::write(root.join("a"), &rows).unwrap();
+    assert_eq!(run(root, &[], &import)["accepted"], 1);
+    let csv = command(
+        root,
+        &[],
+        &[
+            "report",
+            "--daily",
+            "--format",
+            "csv",
+            "--zone",
+            "America/Chicago",
+            "--since",
+            "2026-03-08",
+            "--until",
+            "2026-03-09",
+        ],
+    );
+    assert_eq!(
+        String::from_utf8(csv.stdout).unwrap(),
+        "date,agent,model,events,tokens\n2026-03-08,claude,demo,2,2170\n"
+    );
+    fs::write(root.join("a"), rows + &row("a", START, 99)).unwrap();
+    assert_eq!(run(root, &[], &import)["conflicts"], 1);
+    let report = run(root, &[], &["report"]);
+    assert_eq!(report["conflicts"], 1);
+    assert_eq!(report["total"]["tokens"], 2190);
+    assert!(
+        !command(root, &[], &["report", "--zone", "PRIVATE"])
+            .status
+            .success()
+    );
+}
+#[test]
+fn codex_archives_and_inheritance() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let token = |n| {
+        json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{
+        "input_tokens":n*1000,"output_tokens":n*80,"cached_input_tokens":n*600,"reasoning_output_tokens":n*30,"total_tokens":n*1080}}}})
+    };
+    let original = json!({"type":"session_meta","payload":{"id":"PRIVATE-original"}});
+    let child = json!({"type":"session_meta","payload":{"id":"PRIVATE-fork","forked_from_id":"PRIVATE-original"}});
+    for (name, session) in [
+        ("sessions", original.clone()),
+        ("archive", original),
+        ("fork", child),
+    ] {
+        let dir = root.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("PRIVATE.jsonl"),
+            format!("{session}\n{}\n{}\n", token(0), token(1)),
+        )
+        .unwrap();
+    }
+    let a = run(
+        root,
+        &[],
+        &[
+            "import",
+            "--codex-root",
+            "sessions",
+            "--codex-root",
+            "archive",
+            "--codex-root",
+            "fork",
+        ],
+    );
+    assert_eq!(a["accepted"], 1);
+    assert_eq!(a["ambiguous"], 3); // two inherited rows and one older session snapshot
+    assert_eq!(a["baselines"], 1);
+    let r = run(root, &[], &["report"]);
+    assert_eq!(r["total"]["tokens"], 1080);
+    assert_eq!(r["total"]["quantities"]["output"], 50);
+    assert_eq!(r["unknown_time"], 1);
+    assert_eq!(run(root, &[], &["report", "--today"])["total"]["tokens"], 0);
+}
+
+#[test]
+#[ignore = "requires AUE_TEST_POSTGRES_FILE pointing to a disposable PostgreSQL database"]
+fn postgres_and_hybrid_replay_recovery() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    for hybrid in [false, true] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fixture(root);
+        let mut store = vec![
+            "--postgres-file",
+            &uri,
+            "--account",
+            "one",
+            "--key-file",
+            "key",
+            "--installation",
+            "a",
+        ];
+        if hybrid {
+            store.push("--hybrid")
+        }
+        replay(root, &store);
+        let mut remote = store.clone();
+        if hybrid {
+            remote.pop();
+            assert_eq!(run(root, &store, &["report"])["pending"], 2);
+            let mut offline = store.clone();
+            offline[1] = "missing";
+            assert!(!command(root, &offline, &["sync"]).status.success());
+            assert_eq!(run(root, &offline, &["report"])["pending"], 2);
+            let local = root.join("history/ledger.sqlite");
+            let before = fs::read(&local).unwrap();
+            assert_eq!(
+                run(root, &store, &["sync", "--batch-size", "1"])["acknowledged"],
+                2
+            );
+            fs::write(&local, &before).unwrap(); // remote commit survived, local ack lost
+            assert_eq!(run(root, &store, &["sync"])["duplicate_receipts"], 2);
+            assert_eq!(run(root, &store, &["sync"])["acknowledged"], 0);
+        } else {
+            assert!(!root.join("history").exists())
+        }
+        let mut second = remote.clone();
+        second[7] = "b";
+        run(root, &second, &["import", "--claude", "delayed"]);
+        let shared = run(root, &remote, &["explain"]);
+        assert_eq!(shared["total"]["tokens"], 1090);
+        let mut another = remote.clone();
+        another[3] = "two";
+        run(root, &another, &["import", "--claude", "delayed"]);
+        assert_eq!(run(root, &another, &["report"])["total"]["tokens"], 1080);
+        let id = shared["sample"][0]["event"].as_str().unwrap();
+        run(
+            root,
+            &store,
+            &[
+                "correct",
+                "--event",
+                id,
+                "--revision",
+                "2",
+                "--delete",
+                "--apply",
+            ],
+        );
+        if hybrid {
+            run(root, &store, &["sync"]);
+        }
+        fs::write(root.join("returning"), row("R", START, 120)).unwrap();
+        run(root, &second, &["import", "--claude", "returning"]);
+        let r = run(root, &remote, &["report"]);
+        assert_eq!(r["deleted"], 1);
+        assert_eq!(r["total"]["tokens"], 0);
+        assert_eq!(run(root, &another, &["report"])["total"]["tokens"], 1080);
+    }
+}
+
+#[test]
+fn codex_copy_missing_an_intermediate_snapshot_is_not_a_second_interval() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let header = json!({"type":"session_meta","payload":{"id":"PRIVATE"}});
+    let token = |n| json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":n,"total_tokens":n}}}});
+    for (file, end) in [("original", 200), ("copy", 280)] {
+        fs::write(
+            root.join(file),
+            format!("{header}\n{}\n{}\n", token(120), token(end)),
+        )
+        .unwrap();
+        run(root, &[], &["import", "--codex", file]);
+    }
+    assert_eq!(run(root, &[], &["report"])["total"]["tokens"], 160);
+}
+
+#[test]
+#[ignore = "requires AUE_TEST_POSTGRES_FILE pointing to a disposable PostgreSQL database"]
+fn replicas_cannot_add_overlapping_codex_intervals() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let header = json!({"type":"session_meta","payload":{"id":"PRIVATE"}});
+    let token = |n| json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":n,"total_tokens":n}}}});
+    let mut args = vec![
+        "--postgres-file",
+        &uri,
+        "--account",
+        "one",
+        "--key-file",
+        "key",
+        "--hybrid",
+        "--installation",
+        "a",
+        "--history-dir",
+        "a",
+    ];
+    for (machine, end) in [("a", 200), ("b", 280)] {
+        args[8] = machine;
+        args[10] = machine;
+        fs::write(
+            root.join("source"),
+            format!("{header}\n{}\n{}\n", token(120), token(end)),
+        )
+        .unwrap();
+        run(root, &args, &["import", "--codex", "source"]);
+        run(root, &args, &["sync"]);
+    }
+    let report = run(root, &args, &["report", "--fleet"]);
+    assert_eq!(report["total"]["tokens"], 80);
+    assert_eq!(report["conflicts"], 1);
+}
+
+#[test]
+fn full_outbox_rolls_back_the_batch_and_checkpoint() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let args = [
+        "--postgres-file",
+        "offline",
+        "--account",
+        "one",
+        "--key-file",
+        "key",
+        "--installation",
+        "a",
+        "--hybrid",
+    ];
+    fs::write(root.join("two"), row("R", START, 80) + &row("S", START, 90)).unwrap();
+    assert!(
+        !command(
+            root,
+            &args,
+            &["import", "--claude", "two", "--max-pending", "1"]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(run(root, &args, &["report"])["pending"], 0);
+    assert_eq!(
+        run(root, &args, &["import", "--claude", "two"])["accepted"],
+        2
+    );
+    assert_eq!(run(root, &args, &["report"])["pending"], 2);
+}
