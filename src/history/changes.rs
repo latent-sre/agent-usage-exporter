@@ -55,7 +55,7 @@ impl Correct {
             return Err("conflict".into());
         }
         if self.apply {
-            w.tx.commit().await?
+            w.commit().await?
         } else {
             w.tx.rollback().await?
         }
@@ -152,7 +152,7 @@ pub(super) async fn deliver(
             }
             w.apply(id, *revision, &fact).await?;
         }
-        w.tx.commit().await?;
+        w.commit().await?;
         let mut ack = local.db.begin().await?;
         for (seq, _, _, digest, _) in &batch {
             let deleted=sqlx::query("DELETE FROM aue_outbox WHERE scope=$1 AND installation=$2 AND seq=$3 AND digest=$4")
@@ -162,6 +162,7 @@ pub(super) async fn deliver(
             }
         }
         ack.commit().await?;
+        local.available = None;
         count += batch.len();
     }
     let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM aue_outbox WHERE scope=$1")

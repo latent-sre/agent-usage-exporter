@@ -683,3 +683,41 @@ fn explicit_payer_switch_never_assigns_undated_or_straddling_usage() {
         1120
     );
 }
+
+#[test]
+fn outbox_limit_survives_multiple_commits_and_failed_batch_restart() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let args = [
+        "--postgres-file",
+        "offline",
+        "--account",
+        "demo",
+        "--key-file",
+        "key",
+        "--installation",
+        "a",
+        "--hybrid",
+    ];
+    let rows = (0..514)
+        .map(|i| row(&i.to_string(), START, 80))
+        .collect::<String>();
+    fs::write(root.join("many"), rows).unwrap();
+    let import = ["import", "--claude", "many", "--max-pending", "513"];
+    for _ in 0..2 {
+        assert!(!command(root, &args, &import).status.success());
+        assert_eq!(run(root, &args, &["report"])["pending"], 512);
+    }
+    assert_eq!(
+        run(
+            root,
+            &args,
+            &["import", "--claude", "many", "--max-pending", "514"]
+        )["accepted"],
+        2
+    );
+    let report = run(root, &args, &["report"]);
+    assert_eq!(report["pending"], 514);
+    assert_eq!(report["total"]["tokens"], 514 * 1080);
+}

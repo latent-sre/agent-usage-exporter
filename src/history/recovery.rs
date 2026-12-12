@@ -253,7 +253,7 @@ impl Migrate {
                 w.apply(&row.0, row.1, &fact).await?;
                 after = (row.0, row.1, row.2);
             }
-            w.tx.commit().await?;
+            w.commit().await?;
         }
         tx.commit().await?;
         let actual = verify(&mut dest, to_pg).await?;
@@ -336,7 +336,7 @@ impl Retention {
             }
         }
         if self.apply {
-            writer.tx.commit().await?
+            writer.commit().await?
         } else {
             writer.tx.rollback().await?
         }

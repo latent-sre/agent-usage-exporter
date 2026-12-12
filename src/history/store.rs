@@ -46,6 +46,7 @@ pub struct Store {
     pub installation: String,
     pub enqueue: bool,
     max_pending: i64,
+    pub(super) available: Option<i64>,
     _lock: Option<File>,
 }
 
@@ -192,6 +193,7 @@ impl Storage {
             installation,
             enqueue: self.hybrid && !direct,
             max_pending: self.max_pending,
+            available: None,
             _lock: lock,
         })
     }
@@ -209,6 +211,7 @@ pub struct Writer<'a> {
     pub scope: &'a str,
     installation: &'a str,
     remaining: Option<i64>,
+    available: &'a mut Option<i64>,
     secret: &'a Key,
 }
 impl Store {
@@ -219,26 +222,32 @@ impl Store {
             .bind(&self.scope)
             .execute(&mut *tx)
             .await?;
-        let remaining = if self.enqueue {
+        // The local directory lock excludes other writers for the Store's
+        // lifetime. Count once on restart, then publish only committed changes.
+        if self.enqueue && self.available.is_none() {
             let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM aue_outbox WHERE scope=$1")
                 .bind(&self.scope)
                 .fetch_one(&mut *tx)
                 .await?;
-            Some(self.max_pending - pending)
-        } else {
-            None
-        };
+            self.available = Some(self.max_pending - pending);
+        }
         Ok(Writer {
             tx,
             scope: &self.scope,
             installation: &self.installation,
-            remaining,
+            remaining: self.available,
+            available: &mut self.available,
             secret: &self.secret,
         })
     }
 }
 
 impl Writer<'_> {
+    pub(super) async fn commit(self) -> Result<()> {
+        self.tx.commit().await?;
+        *self.available = self.remaining;
+        Ok(())
+    }
     pub(super) async fn apply(&mut self, id: &str, revision: i64, fact: &Fact) -> Result<Applied> {
         let payload = serde_json::to_string(fact)?;
         let digest = fingerprint(self.secret, id, revision, &payload);
