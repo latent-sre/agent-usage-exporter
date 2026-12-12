@@ -2,7 +2,7 @@
 
 A proposed local-first Rust application for understanding what AI coding agents consume, how much subscription capacity remains, and how reliable those numbers are.
 
-**Status — design for v0.1.** This repository contains the specification and release plan. There is no executable, container image or dashboard yet. Commands, settings, endpoints and metric names below are proposed interfaces. The project is private while the owner decides on licensing and a public name.
+**Status — design stage.** This repository contains the v0.1 specification and the proposed v0.2 roadmap. There is no executable, container image or dashboard yet. Commands, settings, endpoints and metric names below are proposed interfaces. The project is private while the owner decides on licensing and a public name.
 
 ## What should I be able to do?
 
@@ -34,6 +34,7 @@ OTLP metrics ─┘                        └─→ live metrics → Prometheus
 | Question | Document |
 | --- | --- |
 | What ships first and how will we prove it? | [v0.1 release plan](docs/roadmap.md) |
+| How will we forecast capacity and integrate with other tools? | [v0.2 insights and integrations](docs/v0.2.md) |
 | What will the installation, commands and reports look like? | [User workflows and interfaces](docs/interfaces.md) |
 | How do we avoid counting a request twice? | [Accounting and provider contracts](docs/accounting.md) |
 | What survives a crash, outage or migration? | [Storage and recovery](docs/storage.md) |
