@@ -20,19 +20,19 @@ type Check<T> = std::result::Result<T, &'static str>;
 pub struct Inputs {
     /// Claude Code session JSONL. Repeat for copied or concurrent sessions.
     #[arg(long)]
-    claude: Vec<PathBuf>,
+    pub(crate) claude: Vec<PathBuf>,
     /// Codex JSONL with session metadata and running totals.
     #[arg(long)]
-    codex: Option<PathBuf>,
+    pub(crate) codex: Option<PathBuf>,
     /// Antigravity interactive transcript JSONL.
     #[arg(long, requires = "conversation")]
-    agy: Option<PathBuf>,
+    pub(crate) agy: Option<PathBuf>,
     /// One final JSON result per fresh Antigravity conversation, or stream-json.
     #[arg(long, conflicts_with = "agy")]
-    agy_headless: Option<PathBuf>,
+    pub(crate) agy_headless: Option<PathBuf>,
     /// Stable local conversation alias for agy step deduplication.
     #[arg(long, requires = "agy")]
-    conversation: Option<String>,
+    pub(crate) conversation: Option<String>,
 }
 impl Inputs {
     pub fn paths(self) -> Vec<(Agent, PathBuf, String)> {

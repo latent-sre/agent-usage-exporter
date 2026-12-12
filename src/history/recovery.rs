@@ -6,12 +6,12 @@ use std::{fs::File, os::unix::fs::OpenOptionsExt};
 use store::Store;
 
 #[derive(Default, Serialize, PartialEq)]
-struct Manifest {
-    events: u64,
+pub(super) struct Manifest {
+    pub(super) events: u64,
     revisions: u64,
     conflicts: u64,
     deletions: u64,
-    tokens: u64,
+    pub(super) tokens: u64,
     pending: i64,
     digest: String,
 }
@@ -54,7 +54,7 @@ fn check_fact(secret: &Key, row: &Revision) -> Result<Fact> {
     Ok(fact)
 }
 
-async fn verify(store: &mut Store, shared: bool) -> Result<Manifest> {
+pub(super) async fn verify(store: &mut Store, shared: bool) -> Result<Manifest> {
     let mut result = Manifest::default();
     let mut checksum = blake3::Hasher::new_keyed(&store.secret);
     let scope = store.scope.clone();

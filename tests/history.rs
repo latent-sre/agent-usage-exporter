@@ -574,3 +574,30 @@ fn offline_rates_are_effective_dated_and_separate_from_usage() {
     );
     assert_eq!(run(root, &[], &["verify"])["tokens"], 2090);
 }
+
+#[test]
+fn demo_uses_disposable_sources_and_remains_replayable() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let first = run(root, &[], &["demo"]);
+    assert_eq!(first["kept"], false);
+    assert_eq!(first["tokens"], 30 * 1080 + 1080 + 31);
+    assert_eq!(first["events"], 32);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    let keep = ["demo", "--directory", "lab"];
+    let kept = run(root, &[], &keep);
+    assert_eq!(kept["deliveries"][1]["acknowledged"], 32);
+    assert!(!command(root, &[], &keep).status.success());
+    let lab = root.join("lab");
+    let opts = ["--key-file", "demo.key", "--account", "demo"];
+    assert!(command(&lab, &[], &["doctor"]).status.success());
+    let report = run(
+        &lab,
+        &opts,
+        &["report", "--daily", "--prices", "prices.toml"],
+    );
+    assert_eq!(report["total"]["estimated_nano_usd"], 64500000);
+    assert_eq!(report["total"]["unpriced_tokens"], 1111);
+    assert_eq!(report["total"]["events"], 32);
+    assert_eq!(report["groups"].as_array().unwrap().len(), 32);
+}

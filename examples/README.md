@@ -35,3 +35,35 @@ Add `--headless` to replace the interactive agy fixture with a repeated final JS
 The [invented table](prices.toml) is for the synthetic Claude model. The expected estimate is USD 0.00225 across 400 input, 600 cache reads, 25 cache writes and 80 output. The harness checks each component and the other agents' unpriced usage at all five destinations. The cache panel divides Claude cache reads by classified input including reads and writes. Use the ratio only when all input classes are reported over the same interval.
 
 The harness loads [advisory rules](alerts.yml) for reader failure, missing quota freshness and dropped pushes. Test the firing and recovery cases with `promtool test rules examples/alerts-test.yml`. A silent provider with a readable input is healthy. A provider without any quota observation has unknown support and does not trigger the stale quota alert. Monitor the scrape target separately if the exporter itself can disappear. The example has no notification receivers.
+
+## Try the synthetic month
+
+`ai-exporter demo` generates 30 days in private temporary storage, imports twice, then replays delayed batches from two simulated installations into another SQLite database. It uses the hybrid delivery code with a local destination. The [separate PostgreSQL tests](../ci/verify-postgres) exercise real database connections. No CLI account or login is needed. Expect 32 events and 33,511 tokens after 62 delivered revisions. Keep the dataset for inspection with the commands below.
+
+```sh
+ai-exporter demo --directory lab
+cd lab
+ai-exporter discover --claude claude.jsonl --codex codex.jsonl --agy agy.jsonl --conversation example
+ai-exporter doctor
+ai-exporter explain --key-file demo.key --account demo --prices prices.toml --daily
+ai-exporter serve --config exporter.toml
+```
+
+The duplicate Claude history counts once, contributing 32,400. Codex contributes 1,080 after a repeated snapshot, and agy contributes 31. The fixture includes a quota reset and repeated reading. The live process establishes a fresh baseline. A historical import never becomes a live spike. The [offline harness](offline.py) also requires strace and checks that the demo attempts no provider directory or network access.
+
+## Optional Compose lab
+
+Use an isolated Linux host with Docker Compose v2. Load the [private image archive](../CONTRIBUTING.md#verification-and-private-delivery) for the host architecture. From the repository root, set the local image tag, create a fresh lab and start the [example](compose/compose.yaml).
+
+```sh
+export EXPORTER_IMAGE="localhost/ai-exporter:$(git rev-parse --short=12 HEAD)"
+export DEMO_UID="$(id -u)" DEMO_GID="$(id -g)"
+export DEMO_DIR="$(mktemp -d)"
+ai-exporter demo --directory "$DEMO_DIR"
+docker compose -f examples/compose/compose.yaml up -d
+python3 examples/check-demo.py "$DEMO_DIR"
+```
+
+Open [the local Grafana dashboard](http://127.0.0.1:3000/d/agent-live). The verification script appends a synthetic row twice and checks Claude output going from zero to 80. Grafana permits anonymous viewing in this disposable example. Only Grafana is published on the host loopback interface. Prometheus and the exporter share its network namespace. Never mount actual session roots. The optional `--profile postgres` adds a dedicated ephemeral PostgreSQL server without TCP, using local trust on a volume shared with the exporter. Keep the volume private to the lab. No automatic synchronization runs.
+
+Use `docker compose -f examples/compose/compose.yaml --profile postgres down -v` when finished with the disposable containers and their volumes. The private bind-mounted fixture directory remains on the host. Use a new one for each run.

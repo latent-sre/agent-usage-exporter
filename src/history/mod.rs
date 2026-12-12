@@ -1,6 +1,8 @@
 //! Offline history. No path from these transactions to the live SDK instruments.
 mod changes;
+mod demo;
 pub use changes::{Correct, Sync};
+pub use demo::demo;
 mod recovery;
 pub use recovery::{Backup, Migrate, Retention};
 mod report;
@@ -134,6 +136,10 @@ impl Import {
         Ok(paths)
     }
     pub async fn run(self, scan: bool) -> Result<()> {
+        println!("{}", serde_json::to_string(&self.execute(scan).await?)?);
+        Ok(())
+    }
+    async fn execute(&self, scan: bool) -> Result<Summary> {
         let paths = self.paths()?;
         let mut store = if scan {
             None
@@ -263,7 +269,6 @@ impl Import {
                 }
             }
         }
-        println!("{}", serde_json::to_string(&summary)?);
-        Ok(())
+        Ok(summary)
     }
 }

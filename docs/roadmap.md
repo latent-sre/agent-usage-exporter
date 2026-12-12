@@ -56,7 +56,7 @@ The [stack replay](../examples/README.md) at `4d88258` on 2026-12-12, Linux x86-
 ## 5. Complete the operator experience
 
 - [ ] Implement [discovery, initialization, provider configuration preview and rollback](interfaces.md). Exercise with a pre-existing status line and managed settings.
-- [ ] Deliver the CLI, JSON and CSV reports, scoped read-only API, OpenAPI description, configuration schema and useful diagnostics. Test malformed inputs and authorization failures.
+- [x] Deliver CLI, JSON and CSV reports, [one scoped daily API](history.md#private-report-endpoint), [OpenAPI](openapi.json), configuration schema and diagnostics. On Linux x86-64, Rust 1.100.1, `6cac226` passed 27 default tests plus three PostgreSQL tests. The endpoint returned 80 from a selected account alongside an unrelated 900. Missing or incorrect credentials returned 401, a scope override returned 400 and POST returned 405. The local ledger bytes were unchanged.
 - [x] Verify quota reset and expiry for supported Codex sources and [offline estimates](history.md#offline-estimates) for exact model IDs. Revision `78edfc2` on Linux x86-64, Rust 1.100.1, produced USD 0.00225 for an invented Claude rate table. Grafana, Prometheus and both OTLP transports matched the estimate and unpriced usage. Unknown models, aliases and absent timestamps remain unpriced. Model revisions beyond the explicit allowlist are unverified.
 - [ ] Provide a synthetic demo and optional Compose environment. From a clean machine, discover data, import twice, explain totals, start collection and see a verified panel without any provider login.
 - [ ] Pass the [privacy tests](../SECURITY.md) and independently check that demo mode never reads personal history.

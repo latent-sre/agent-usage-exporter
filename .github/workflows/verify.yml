@@ -119,6 +119,7 @@ jobs:
           image="localhost/ai-exporter:${GITHUB_SHA:0:12}"
           test "$(docker image inspect --format '{{.Config.User}}' "$image")" = 65532:65532
           docker run --rm --network none --read-only "$image" --version
+          ./ci/demo-smoke "$image"
 
       - name: Record dependency inventory and build provenance
         if: steps.scope.outputs.mode == 'full'
@@ -177,6 +178,7 @@ jobs:
           image="localhost/ai-exporter:${GITHUB_SHA:0:12}"
           test "$(docker image inspect --format '{{.Config.User}}' "$image")" = 65532:65532
           docker run --rm --network none --read-only "$image" --version
+          ./ci/demo-smoke "$image"
 
       - name: Record dependency inventory and build provenance
         run: ./ci/build-metadata

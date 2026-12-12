@@ -57,6 +57,12 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Exercise a synthetic month with two offline replicas. Requires no provider login.
+    Demo {
+        /// Keep the fixture, report store and live configuration in an empty private directory.
+        #[arg(long)]
+        directory: Option<PathBuf>,
+    },
     /// Read selected files without writing state. Counts candidates before cross-file reconciliation.
     Scan(Box<history::Import>),
     /// Import normalized historical facts without changing live metrics.
@@ -139,6 +145,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             print!("{}", include_str!("history/webpki-roots.LICENSE"));
             return Ok(());
         }
+        Command::Demo{directory}=>return history::demo(directory).await.map_err(|_|"Demo failed. Use a new private directory with sufficient space."),
         Command::Import(args) => return args.run(false).await.map_err(
             |_| "Import stopped. Check source access, protected history, queue capacity, credentials and schema.",
         ),
