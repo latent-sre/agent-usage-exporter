@@ -129,3 +129,18 @@ The [image](../Dockerfile) uses a numeric unprivileged user and a static binary.
 The [user unit](../examples/systemd/ai-exporter-user.service) expects a binary under `~/.local/bin` and private TOML under `~/.config/ai-exporter`. Select only the necessary read-only files. The [system unit](../examples/systemd/ai-exporter.service) uses a dedicated service account with no home access. It suits loopback OTLP reception. The system config and token files must be owned by the service user with mode 0600. Set `state_dir = "/var/lib/ai-exporter"` in that config. For either unit, protect the scrape port, disable core dumps and check `doctor` as the intended user first.
 
 For a private upgrade, compare `REVISION` and verify the checksums in the [artifact directory](../CONTRIBUTING.md#verification-and-private-delivery). Test the new binary with a copy of the configuration and synthetic inputs in an isolated environment. Stop the old process before copying its whole private state directory. Keep the old executable and its matching state, key and configuration together. Start only one writer on a given state directory. Recheck readiness, fresh increments and both destinations. Roll back the complete saved set if any check fails. A restored live checkpoint establishes a fresh baseline. Review offline history for any missed interval. Do not restore a disconnected replica without reconciling outstanding revisions and deletions.
+
+## Preview and roll back a passive integration
+
+Run `ai-exporter init` in a private directory and prepare an explicit synthetic source. The following commands select an input in the exporter's configuration only. Provider settings, managed policy, sign-in files and status lines stay untouched.
+
+```sh
+ai-exporter configure claude --source session.jsonl --dry-run
+ai-exporter configure claude --source session.jsonl --apply
+ai-exporter doctor
+ai-exporter configure claude --rollback --apply
+```
+
+Source paths are relative to the config directory. Claude appends one selection, Codex replaces the selected file and interactive agy also needs `--conversation`. A native writer for the same provider blocks passive selection. Preview is the default. Application rewrites the typed TOML, which reformats it and removes comments. Keep the private `.rollback` file for one pending change. It preserves the exact original bytes. Rollback refuses to replace any subsequent edit. To keep a verified change, archive the rollback file privately before another change. Restart the service to pick up new settings.
+
+Trace and log processing stay disabled. The only exposed OTLP service is MetricsService. There is no receiver, persistence or forwarding path for either signal. A future opt-in implementation would require independent enablement and credentials, an allowlist for typed measurements with content excluded before queuing, coverage and rejection counters per signal, and a privacy replay against both transports. A metrics mapping cannot authorize either signal.

@@ -5,3 +5,5 @@
 /exporter.toml
 *.token
 /history/
+*.toml.rollback
+demo.key

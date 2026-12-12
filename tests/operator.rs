@@ -298,3 +298,48 @@ async fn fixed_scope_report_api_rejects_overrides_and_writes() {
     assert_eq!(report["sample"], serde_json::json!([]));
     assert_eq!(fs::read(db).unwrap(), before);
 }
+
+#[test]
+fn passive_preview_and_guarded_rollback_preserve_managed_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    for file in ["settings.json", "managed-settings.json"] {
+        fs::write(
+            root.join(file),
+            r#"{"statusLine":{"type":"command","command":"PRIVATE"}}"#,
+        )
+        .unwrap();
+    }
+    fs::write(root.join("PRIVATE.jsonl"), "").unwrap();
+    assert!(run(root, &["init"]).status.success());
+    let config = root.join("exporter.toml");
+    let old = fs::read(&config).unwrap();
+    let mut args = vec![
+        "configure",
+        "claude",
+        "--source",
+        "PRIVATE.jsonl",
+        "--dry-run",
+    ];
+    assert!(run(root, &args).status.success());
+    assert_eq!(fs::read(&config).unwrap(), old);
+    args[4] = "--apply";
+    assert!(run(root, &args).status.success());
+    assert!(run(root, &["doctor"]).status.success());
+    let installed = fs::read_to_string(&config).unwrap();
+    let restore = ["configure", "claude", "--rollback", "--apply"];
+    let edited = format!("# new edit\n{installed}");
+    fs::write(&config, &edited).unwrap();
+    assert!(!run(root, &restore).status.success());
+    assert_eq!(fs::read_to_string(&config).unwrap(), edited);
+    fs::write(&config, &installed).unwrap();
+    assert!(run(root, &restore).status.success());
+    assert_eq!(fs::read(&config).unwrap(), old);
+    for file in ["settings.json", "managed-settings.json"] {
+        assert_eq!(
+            fs::read_to_string(root.join(file)).unwrap(),
+            r#"{"statusLine":{"type":"command","command":"PRIVATE"}}"#
+        );
+    }
+}
