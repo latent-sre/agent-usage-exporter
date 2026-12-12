@@ -6,9 +6,9 @@
   "time": {"from": "now-5m", "to": "now"},
   "panels": [
     {
-      "id": 1, "type": "stat", "title": "Live tokens since exporter start",
-      "description": "Counters reset on restart. Inclusive output may contain reasoning. Missing observations stay absent.",
-      "gridPos": {"x": 0, "y": 0, "w": 16, "h": 6},
+      "id": 1, "type": "stat", "title": "Classified tokens since exporter start",
+      "description": "Counters reset on restart. Inclusive counts already cover their subtotals. Missing observations stay absent. Reported totals below are a separate cross-check.",
+      "gridPos": {"x": 0, "y": 0, "w": 16, "h": 9},
       "datasource": {"type": "prometheus", "uid": "agent-prom"},
       "targets": [{"refId": "A", "expr": "ai_tokens_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{model}} · {{type}}"}],
       "options": {"graphMode": "none", "textMode": "value_and_name", "colorMode": "value"},
@@ -16,7 +16,7 @@
     },
     {
       "id": 2, "type": "stat", "title": "Reader health",
-      "gridPos": {"x": 16, "y": 0, "w": 8, "h": 6},
+      "gridPos": {"x": 16, "y": 0, "w": 8, "h": 4},
       "datasource": {"type": "prometheus", "uid": "agent-prom"},
       "targets": [{"refId": "A", "expr": "ai_collector_up", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
       "options": {"graphMode": "none", "textMode": "value_and_name"},
@@ -25,14 +25,14 @@
     {
       "id": 3, "type": "timeseries", "title": "Output tokens per minute · five-minute average",
       "description": "Estimated from scrape samples. Includes reasoning once when reported, including within inclusive output.",
-      "gridPos": {"x": 0, "y": 6, "w": 16, "h": 9},
+      "gridPos": {"x": 0, "y": 9, "w": 16, "h": 9},
       "datasource": {"type": "prometheus", "uid": "agent-prom"},
       "targets": [{"refId": "A", "expr": "sum by (agent, model) (rate(ai_tokens_total{type=~\"output|output_inclusive|reasoning\"}[5m])) * 60", "legendFormat": "{{agent}} · {{model}}"}],
       "fieldConfig": {"defaults": {"min": 0, "custom": {"fillOpacity": 12, "lineWidth": 2}}}
     },
     {
       "id": 4, "type": "stat", "title": "Time since successful scan",
-      "gridPos": {"x": 16, "y": 6, "w": 8, "h": 5},
+      "gridPos": {"x": 16, "y": 4, "w": 8, "h": 4},
       "datasource": {"type": "prometheus", "uid": "agent-prom"},
       "targets": [{"refId": "A", "expr": "time() - ai_collector_last_success_timestamp_seconds", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
       "options": {"graphMode": "none", "textMode": "value_and_name"},
@@ -40,10 +40,28 @@
     },
     {
       "id": 5, "type": "stat", "title": "Failed or partially rejected pushes",
-      "gridPos": {"x": 16, "y": 11, "w": 8, "h": 4},
+      "gridPos": {"x": 16, "y": 8, "w": 8, "h": 4},
       "datasource": {"type": "prometheus", "uid": "agent-prom"},
       "targets": [{"refId": "A", "expr": "sum by (destination) (ai_exporter_export_errors_total)", "instant": true, "range": false, "legendFormat": "{{destination}}"}],
       "options": {"graphMode": "none", "textMode": "value_and_name"}
+    },
+    {
+      "id": 6, "type": "stat", "title": "Reported total · independent cross-check",
+      "description": "Provider-reported usage since startup. Do not add to the classified counts. Missing when unavailable.",
+      "gridPos": {"x": 16, "y": 12, "w": 8, "h": 3},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_reported_tokens_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{model}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"color": {"mode": "fixed", "fixedColor": "light-blue"}, "decimals": 0}}
+    },
+    {
+      "id": 7, "type": "stat", "title": "Unclassified · included in reported total",
+      "description": "Tokens without a safe breakdown, including intervals where only a total is available.",
+      "gridPos": {"x": 16, "y": 15, "w": 8, "h": 3},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_unclassified_tokens_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{model}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}]}, "decimals": 0}}
     }
   ]
 }

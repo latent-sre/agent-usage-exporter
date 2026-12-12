@@ -1,4 +1,5 @@
 //! Only the adapter sees raw rows. Stable keys and approved values cross this boundary.
+use crate::tokens::{Baseline, ClaudeUsage, Tokens, Totals};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -68,27 +69,23 @@ pub fn key(secret: &Key, parts: &[&[u8]]) -> Key {
 pub struct Context {
     model: Model,
     pub session: Option<Key>,
-    pub previous: Option<Totals>,
+    pub previous: Option<Baseline>,
     fork: bool,
-}
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
-pub struct Totals {
-    output_tokens: u64,
-    reasoning_output_tokens: Option<u64>,
 }
 pub struct Usage {
     pub id: Key,
     pub model: Model,
-    pub output: u64,
-    pub reasoning: Option<u64>,
-    pub inclusive: bool,
+    pub tokens: Tokens,
     pub time: Option<i64>,
 }
+pub enum Failure {
+    Invalid,
+    Ambiguous,
+}
+
 pub enum Record {
     Ignore,
     SessionStart,
-    Invalid,
-    Ambiguous,
     Repeat,
     Usage(Usage),
 }
@@ -103,7 +100,7 @@ struct Claude {
 struct Message {
     id: Option<String>,
     model: Option<String>,
-    usage: Totals,
+    usage: ClaudeUsage,
 }
 #[derive(Deserialize)]
 struct Agy {
@@ -111,7 +108,7 @@ struct Agy {
     source: String,
     status: String,
     model: Option<String>,
-    output_tokens: u64,
+    output_tokens: u32,
 }
 #[derive(Deserialize)]
 struct Header {
@@ -125,39 +122,34 @@ fn identity(s: Option<&str>) -> Option<&[u8]> {
     s.filter(|s| !s.trim().is_empty() && s.len() <= 512)
         .map(str::as_bytes)
 }
-fn decode<'a, T: Deserialize<'a>>(row: &'a [u8]) -> Result<T, Record> {
-    serde_json::from_slice(row).map_err(|_| Record::Invalid)
+fn decode<'a, T: Deserialize<'a>>(row: &'a [u8]) -> Result<T, Failure> {
+    serde_json::from_slice(row).map_err(|_| Failure::Invalid)
 }
 
 impl Context {
-    pub fn parse(&mut self, agent: Agent, secret: &Key, scope: &Key, row: &[u8]) -> Record {
-        self.read(agent, secret, scope, row).unwrap_or_else(|r| r)
-    }
-    fn read(
+    pub fn parse(
         &mut self,
         agent: Agent,
         secret: &Key,
         scope: &Key,
         row: &[u8],
-    ) -> Result<Record, Record> {
+    ) -> Result<Record, Failure> {
         let header: Header = decode(row)?;
         let time = header
             .timestamp
             .or(header.created_at)
             .map(|s| OffsetDateTime::parse(&s, &Rfc3339).map(|t| t.unix_timestamp()))
             .transpose()
-            .map_err(|_| Record::Invalid)?;
+            .map_err(|_| Failure::Invalid)?;
         let usage = match (agent, header.kind.as_str()) {
             (Agent::Claude, "assistant") => {
                 let c: Claude = decode(row)?;
-                let request = identity(c.request.as_deref()).ok_or(Record::Ambiguous)?;
-                let message = identity(c.message.id.as_deref()).ok_or(Record::Ambiguous)?;
+                let request = identity(c.request.as_deref()).ok_or(Failure::Ambiguous)?;
+                let message = identity(c.message.id.as_deref()).ok_or(Failure::Ambiguous)?;
                 Usage {
                     id: key(secret, &[b"claude", request, message]),
                     model: Model::parse(c.message.model.as_deref()),
-                    output: c.message.usage.output_tokens,
-                    reasoning: None,
-                    inclusive: false,
+                    tokens: c.message.usage.into(),
                     time,
                 }
             }
@@ -169,9 +161,10 @@ impl Context {
                 Usage {
                     id: key(secret, &[b"agy", scope, &a.step_index.to_le_bytes()]),
                     model: Model::parse(a.model.as_deref()),
-                    output: a.output_tokens,
-                    reasoning: None,
-                    inclusive: true,
+                    tokens: Tokens {
+                        output_inclusive: Some(a.output_tokens.into()),
+                        ..Tokens::default()
+                    },
                     time,
                 }
             }
@@ -180,9 +173,6 @@ impl Context {
             }
             _ => return Ok(Record::Ignore),
         };
-        if usage.output > u32::MAX.into() {
-            return Err(Record::Invalid);
-        }
         Ok(Record::Usage(usage))
     }
 
@@ -192,7 +182,7 @@ impl Context {
         row: &[u8],
         kind: &str,
         time: Option<i64>,
-    ) -> Result<Record, Record> {
+    ) -> Result<Record, Failure> {
         #[derive(Deserialize)]
         struct Event {
             payload: Payload,
@@ -212,11 +202,11 @@ impl Context {
         let p = decode::<Event>(row)?.payload;
         match kind {
             "session_meta" => {
-                let id = identity(p.id.as_deref()).ok_or(Record::Ambiguous)?;
+                let id = identity(p.id.as_deref()).ok_or(Failure::Ambiguous)?;
                 let session = key(secret, &[b"codex", id]);
                 if self.session.is_some() && self.session != Some(session) {
                     self.fork = true;
-                    return Err(Record::Ambiguous);
+                    return Err(Failure::Ambiguous);
                 }
                 if self.session != Some(session) {
                     *self = Self {
@@ -236,46 +226,30 @@ impl Context {
             _ if p.r#type.as_deref() != Some("token_count") => return Ok(Record::Ignore),
             _ => {}
         }
-        let session = self.session.ok_or(Record::Ambiguous)?;
+        let session = self.session.ok_or(Failure::Ambiguous)?;
         if self.fork {
-            return Err(Record::Ambiguous);
+            return Err(Failure::Ambiguous);
         }
-        let total = p.info.ok_or(Record::Invalid)?.total_token_usage;
-        if total
-            .reasoning_output_tokens
-            .is_some_and(|n| n > total.output_tokens)
-        {
-            return Err(Record::Ambiguous);
-        }
-        let Some(old) = self.previous else {
-            self.previous = Some(total);
+        let total = p.info.ok_or(Failure::Invalid)?.total_token_usage;
+        total.validate()?;
+        let Some(old) = &mut self.previous else {
+            self.previous = Some(Baseline::new(total));
             return Ok(Record::Ignore);
         };
-        if old == total {
+        if old.last == total {
             return Ok(Record::Repeat);
         }
-        // A falling total could be an old snapshot. Lowering the high-water mark would
-        // turn its replay into fresh consumption. Require a new session instead.
-        let delta = total
-            .output_tokens
-            .checked_sub(old.output_tokens)
-            .filter(|d| *d > 0 && *d <= u32::MAX.into())
-            .ok_or(Record::Ambiguous)?;
-        let reasoning = match (old.reasoning_output_tokens, total.reasoning_output_tokens) {
-            (Some(a), Some(b)) => Some(
-                b.checked_sub(a)
-                    .filter(|n| *n <= delta)
-                    .ok_or(Record::Ambiguous)?,
-            ),
-            _ => None,
-        };
-        self.previous = Some(total);
+        // Never advance a checkpoint for a regression or impossible subtotal.
+        let tokens = old.advance(total)?;
+        if tokens.classified().iter().all(|(_, n)| n.unwrap_or(0) == 0)
+            && tokens.reported.unwrap_or(0) == 0
+        {
+            return Ok(Record::Ignore);
+        }
         Ok(Record::Usage(Usage {
-            id: key(secret, &[&session, &total.output_tokens.to_le_bytes()]),
+            id: total.identity(secret, &session),
             model: self.model,
-            output: delta - reasoning.unwrap_or(0),
-            inclusive: reasoning.is_none(),
-            reasoning,
+            tokens,
             time,
         }))
     }

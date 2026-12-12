@@ -10,6 +10,7 @@ dependencies = [
  "blake3",
  "clap",
  "getrandom",
+ "httpdate",
  "opentelemetry",
  "opentelemetry-prometheus",
  "opentelemetry-proto",
