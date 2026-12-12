@@ -2,7 +2,7 @@
 # Download pinned Linux amd64 developer tools into a new, disposable directory.
 set -euo pipefail
 dest=${1:?Usage: ci/install-tools NEW_DIRECTORY [rust|full]}
-test "$(uname -s -m)" = "Linux x86_64"
+test "$(uname -s)" = Linux
 mkdir -m 700 -- "$dest"
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
@@ -17,6 +17,13 @@ tool() {
     chmod 755 "$dest/$name"
 }
 
+if [[ $(uname -m) == aarch64 && ${2:-full} == metadata ]]; then
+    tool syft \
+        anchore/syft/releases/download/v1.57.2/syft_1.57.2_linux_arm64.tar.gz \
+        8efe605309c98798e1ee0cffdcf8c05ca26819b4cd44c0b03650f1e963e9bdb6
+    exit 0
+fi
+test "$(uname -m)" = x86_64
 tool cargo-audit \
     rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz \
     b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59 \

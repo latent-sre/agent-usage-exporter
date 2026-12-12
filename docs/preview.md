@@ -31,7 +31,7 @@ Run `ai-exporter serve --help`. The listener is IPv4 loopback only. Use one priv
 
 | Option | Coverage |
 | --- | --- |
-| `--claude FILE` | Repeatable. Assistant usage needs a request ID and message ID. The first complete observation wins across selected files. Conflicting revisions increment discrepancies without changing live counters. No historical correction ledger |
+| `--claude FILE` | Repeatable. Assistant usage needs a request ID and message ID. The first complete observation wins across selected files. Conflicting revisions increment discrepancies without changing live counters. Use [separate history](history.md) for corrections |
 | `--codex FILE` | One session with `session_meta.payload.id`, optional `turn_context` model and running `token_count` snapshots. First total is the baseline. Ignore last usage. Reject regressions, conflicting session IDs and unresolved forks. Use the [token counting rules](metrics.md#token-consumption) for input, output, reasoning, reported and unclassified usage |
 | `--agy FILE --conversation ALIAS` | One interactive transcript. Use the same local alias for copies and a different one per conversation. Count completed MODEL PLANNER_RESPONSE steps by index. Report inclusive output with unknown model when absent. No database reading yet |
 | `--agy-headless FILE` | Alternative to interactive agy. Read [JSON or streaming JSON](https://antigravity.google/docs/cli/headless/) results with one fresh conversation per invocation. Skip intermediate steps. A changed result for the same conversation is ambiguous. Do not mix representations of a conversation across profiles |
@@ -123,3 +123,9 @@ docker build --network=none -t ai-exporter:dev target/image
 ```
 
 The [image](../Dockerfile) uses a numeric unprivileged user and a static binary. Use a dedicated read-only source mount and a separate private writable state directory owned by the selected UID. A neighboring collector must share the same isolated network namespace for loopback access. Publishing a port alone will not reach it. The container has no CLI tools, shell or provider credentials. See [packaging constraints](decisions.md) before testing. Docker runtime and arm64 qualification are still pending.
+
+## Service and upgrade checks
+
+The [user unit](../examples/systemd/ai-exporter-user.service) expects a binary under `~/.local/bin` and private TOML under `~/.config/ai-exporter`. Select only the necessary read-only files. The [system unit](../examples/systemd/ai-exporter.service) uses a dedicated service account with no home access. It suits loopback OTLP reception. The system config and token files must be owned by the service user with mode 0600. Set `state_dir = "/var/lib/ai-exporter"` in that config. For either unit, protect the scrape port, disable core dumps and check `doctor` as the intended user first.
+
+For a private upgrade, compare `REVISION` and verify the checksums in the [artifact directory](../CONTRIBUTING.md#verification-and-private-delivery). Test the new binary with a copy of the configuration and synthetic inputs in an isolated environment. Stop the old process before copying its whole private state directory. Keep the old executable and its matching state, key and configuration together. Start only one writer on a given state directory. Recheck readiness, fresh increments and both destinations. Roll back the complete saved set if any check fails. A restored live checkpoint establishes a fresh baseline. Review offline history for any missed interval. Do not restore a disconnected replica without reconciling outstanding revisions and deletions.

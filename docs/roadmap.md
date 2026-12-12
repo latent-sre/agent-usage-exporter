@@ -39,7 +39,7 @@ The [stack check](../examples/README.md) completed the second set of sequential 
 
 The [stack replay](../examples/README.md) at `4d88258` on 2026-12-12, Linux x86-64 and Rust 1.100.1, matched Claude +1,105, Codex +1,080 via histogram sums and agy +1,031 via streaming headless JSON. Eighteen synthetic process tests passed. The agy run used one fresh conversation. Resumed headless conversations cannot be separated reliably.
 
-- [ ] Build the [synthetic replay example](accounting.md) in a Rust test harness. Prove a naïve per-file sum fails. Compare adapter output against independent expected numbers.
+- [x] Verify the [historical request example](accounting.md) using the [Rust replay suite](../tests/history.rs). On 2026-12-12, Linux x86-64, Rust 1.100.1, revision `ca32314`, duplicate files naïvely yielded 2,160. The ledger counted 1,080 and retained the approved 1,090 after a delayed copy. Chicago's 23-hour spring day excluded the following midnight. Tests for quota and native overlap run independently in the live suite.
 - [ ] Support recursive Claude history, archived and forked Codex history, interactive and headless agy inputs, and explicit generic OTel mappings. Publish a per-version capability matrix and report unsupported shapes.
 - [ ] Detect sources without modifying them. Implement a bounded incremental reader, safe incomplete-line handling, corrections, project aliases and attribution for available workload types.
 - [ ] Produce trustworthy token classes, quality indicators, time-zone-aware reports and an explanation for every exclusion. Keep observed usage, estimated costs, actual expenditure and capacity separate.
@@ -47,10 +47,10 @@ The [stack replay](../examples/README.md) at `4d88258` on 2026-12-12, Linux x86-
 
 ## 4. Prove durability and portability across stores
 
-- [ ] Run one conformance suite against SQLite, PostgreSQL and hybrid. Include two machines sharing one account and two accounts on one machine.
+- [x] Run the same request replay against SQLite, PostgreSQL and hybrid. On the system above `ca32314` passed 23 default tests and two additional [socket-only PostgreSQL 18.7 tests](../ci/verify-postgres). Two installation identities shared one account while another account remained independent. The installations were simulated on one host.
 - [ ] Pass the [outage and recovery scenarios](storage.md). Check for missing acknowledged events, duplicate retries and stalled queues after restarting each component.
 - [ ] Demonstrate migration in both directions, offline catch-up, scope-aware deletion, consistent backups, scratch restoration and retention under disk pressure.
-- [ ] Confirm old and new replicas cannot silently overwrite a correction or resurrect a deletion.
+- [x] Verify delayed revisions and logical deletion for protocol v1 at `ca32314`. Lost acknowledgments replayed two duplicate receipts with zero extra usage. A returning writer failed to resurrect the deleted event. Unverified protocol versions, independent restores and physical erasure require separate checks.
 - [ ] Version the [delivery contract](storage.md) independently of its transport. Exercise duplicate receipts and older peers before adding HTTPS delivery in v0.2.
 
 ## 5. Complete the operator experience
@@ -65,7 +65,7 @@ The [stack replay](../examples/README.md) at `4d88258` on 2026-12-12, Linux x86-
 
 ## 6. Package, benchmark and qualify upgrades
 
-The [private build workflow](../CONTRIBUTING.md#verification-and-private-delivery) targets Linux amd64. Its lockfile SBOM and unsigned provenance are preliminary evidence. Signed releases and arm64 qualification remain open.
+The [private build workflow](../CONTRIBUTING.md#verification-and-private-delivery) targets Linux amd64 and arm64. The `ca32314` code produced 14,654,136-byte amd64 and 12,741,632-byte arm64 musl binaries. The arm64 build used Zig 0.17.1 as the C cross-compiler. Local umoci and Skopeo archives matched their binaries byte for byte and passed checksum, SBOM and unsigned provenance checks. Extracted binaries matched the native Codex and headless agy fixture via Alloy, amd64 natively and arm64 under QEMU 10.2.1. This is separate from Docker runtime, hosted arm64 and deployment qualification.
 
 - [ ] Run portable CI checks for formatting, linting, synthetic replays, storage conformance, OTLP interoperability, dependencies, licenses and release artifacts. Keep the same commands usable locally.
 - [ ] Preview upgrades with old configuration, database, sync peer, dashboard and collector versions. Report incompatible schemas and unsupported combinations before writing changes.
