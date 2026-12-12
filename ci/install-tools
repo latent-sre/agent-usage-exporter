@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Download pinned Linux amd64 developer tools into a new, disposable directory.
+set -euo pipefail
+dest=${1:?Usage: ci/install-tools NEW_DIRECTORY}
+test "$(uname -s -m)" = "Linux x86_64"
+mkdir -m 700 -- "$dest"
+work=$(mktemp -d)
+trap 'rm -r -- "$work"' EXIT
+
+tool() {
+    local name=$1 path=$2 digest=$3
+    curl --fail --silent --show-error --location --retry 3 --proto '=https' \
+        "https://github.com/$path" -o "$work/$name.tgz"
+    echo "$digest  $work/$name.tgz" | sha256sum -c
+    tar -xOzf "$work/$name.tgz" "${4:-$name}" > "$dest/$name"
+    test -s "$dest/$name"
+    chmod 755 "$dest/$name"
+}
+
+tool cargo-audit \
+    rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz \
+    b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59 \
+    cargo-audit-x86_64-unknown-linux-gnu-v0.23.0/cargo-audit
+tool cargo-deny \
+    EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz \
+    f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c \
+    cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny
+tool cargo-machete \
+    bnjbvr/cargo-machete/releases/download/v0.10.1/cargo-machete-v0.10.1-x86_64-unknown-linux-musl.tar.gz \
+    785d381985140ffa172246d82089adeb7f2eb9c774d961c48f77a4494023afb5 \
+    cargo-machete-v0.10.1-x86_64-unknown-linux-musl/cargo-machete
+tool actionlint \
+    rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+    8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+tool syft \
+    anchore/syft/releases/download/v1.57.2/syft_1.57.2_linux_amd64.tar.gz \
+    ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b

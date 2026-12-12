@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# Include embedded shell in workflows and check the standalone scripts too.
+shellcheck .githooks/pre-push ci/*
+actionlint
+
+# The independent trial packages intentionally retain their own dependencies.
+cargo machete --skip trials --skip-target-dir
+cargo deny --locked --all-features check licenses sources
+cargo audit --file Cargo.lock

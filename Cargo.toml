@@ -35,3 +35,11 @@ tempfile = "3"
 [profile.release]
 strip = true
 lto = "thin"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

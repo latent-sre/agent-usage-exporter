@@ -1,0 +1,12 @@
+# Only the application's locked dependency graph. The two reader trials have
+# their own manifests, locks and compatibility constraints.
+[licenses]
+allow = ["Apache-2.0", "BSD-3-Clause", "MIT", "Unicode-3.0", "Zlib"]
+
+[licenses.private]
+# The local package is publish=false pending the owner's licensing decision.
+ignore = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
