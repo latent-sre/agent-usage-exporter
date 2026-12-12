@@ -2,7 +2,7 @@
 
 A proposed local-first Rust application for understanding what AI coding agents consume, how much subscription capacity remains, and how reliable those numbers are.
 
-**Status — design stage.** This repository contains the v0.1 specification and the proposed v0.2 roadmap. There is no executable, container image or dashboard yet. Commands, settings, endpoints and metric names below are proposed interfaces. The project is private while the owner decides on licensing and a public name.
+**Status — dependency trial.** The [Rust compatibility tests](trials/compatibility/README.md) export synthetic usage through Prometheus and both OTLP transports. The product is still in design. There is no deployable exporter, container image or dashboard yet. Commands, settings, endpoints and metric names below are proposed interfaces. The project is private while the owner decides on licensing and a public name.
 
 ## First milestone — see real usage in Grafana
 
@@ -41,6 +41,7 @@ OpenTelemetry metrics travel in **both directions** from the first milestone. A 
 
 | Question | Document |
 | --- | --- |
+| How can I reproduce the first Rust tests? | [Dependency trial](trials/compatibility/README.md) |
 | What ships first and how will we prove it? | [v0.1 release plan](docs/roadmap.md) |
 | How will we forecast capacity and integrate with other tools? | [v0.2 insights and integrations](docs/v0.2.md) |
 | What will the installation, commands and reports look like? | [User workflows and interfaces](docs/interfaces.md) |

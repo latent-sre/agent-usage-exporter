@@ -28,6 +28,7 @@ Use the [accounting example](accounting.md) to test historical corrections after
 
 | Project | What it makes possible | Question to resolve |
 | --- | --- | --- |
+| [VCT Core](https://docs.rs/vct-core/latest/vct_core/) | Usage-only parsing of all three initial provider formats passed the synthetic trial | Can it preserve event identity across files and avoid rescanning history within the resource budget? |
 | [Tokscale](https://github.com/junhoyeo/tokscale) | Rust parsing across many tools, including local Antigravity CLI databases | Can its library parse incremental input with a stable, compatible license and no unexpected egress? |
 | [ai-token-exporter](https://github.com/jimyag/ai-token-exporter) | One Prometheus scrape for multiple providers with compact labels | How do snapshot gauges behave after files disappear or nested sessions move? |
 | [token-exporter](https://github.com/xavier-niu/token-exporter) | Persistent offsets, pricing and project attribution | Can the same workflow avoid project names in exported labels? |
@@ -40,7 +41,19 @@ Test reusable parsers on the same fixtures as a minimal native reader. Compare c
 
 Start with one binary and logical modules for discovery, adapters, normalization, accounting, storage, telemetry, API and CLI. Extract separate crates only where a real interface warrants independent tests or reuse. Build a provider adapter once and reuse the accounting path across every deployment.
 
-Evaluate Serde for typed records, rusqlite for local state, a PostgreSQL driver with verified TLS, Tokio and Axum for asynchronous I/O, clap for commands, a Prometheus encoder and the OpenTelemetry Rust ecosystem for OTLP. Compare maintenance, supported Rust versions, dependency footprint and platform builds before pinning. Do not assume that an exporter SDK implements a receiver.
+### Dependency decisions
+
+Use the [locked Rust trial](../trials/compatibility/README.md) as the starting point. Keep the application graph small by adding dependencies to the executable only as their features are implemented.
+
+| Stage | Selection | Boundary |
+| --- | --- | --- |
+| v0.1 core | Rust 2024, Tokio, Axum, Tower, Clap, Serde, serde_json, TOML, thiserror, tracing, tracing-subscriber and walkdir | Keep blocking reads off runtime workers. Add tower-http or anyhow only for a specific use |
+| v0.1 metrics | Official OpenTelemetry Rust SDK with a Prometheus registry and OTLP exporters | One normalized instrument feeds all outputs. Preserve incoming aggregates without inventing individual observations |
+| v0.1 OTLP receiver | Official opentelemetry-proto service and message types with Tonic, Prost and Axum | Own input limits, privacy and duplicate handling. Keep a separate receiver test for each transport |
+| v0.1 provider trial | VCT Core behind an optional adapter | Qualify incremental parsing and privacy before adoption. Keep Tokscale in a separate comparison process |
+| v0.1 storage | SQLx with SQLite and PostgreSQL | Share a single native SQLite binding with the parser. Recheck the feature graph on upgrades. Implement shared storage after the first export |
+| Later v0.1 | Assess chrono and chrono-tz, rust_decimal, CSV and utoipa when implementing reports and API documentation | Outside the current compatibility build |
+| v0.2 candidates | Reuse the HTTP stack for sync. Evaluate rmcp for MCP, rust-embed for the UI and separate OTel trace and log features | Test these extensions independently. Do not add them to the first exporter by default |
 
 Prefer incremental polling initially. Prioritize active inputs, check recently closed files less often and reconcile archives separately. Measure the latency and I/O trade-off. Evaluate filesystem notifications only if benchmarks expose a latency or I/O problem. Use bounded work per source and fair scheduling so one large archive cannot starve live collection.
 
