@@ -135,7 +135,7 @@ impl Report {
                 }
                 let fact: Fact = serde_json::from_str(&payload)?;
                 if explain && sample.len() < 50 {
-                    sample.push(serde_json::json!({"event":after,"revision":rev,"at":fact.at,"conflict":conflict!=0,"parser":fact.parser,"project":fact.project,"task":fact.task}));
+                    sample.push(serde_json::json!({"event":after,"revision":rev,"at":fact.at,"conflict":conflict!=0,"parser":fact.parser,"project":fact.project,"task":fact.task,"workload":fact.workload}));
                 }
                 if conflict != 0 {
                     conflicts += 1;

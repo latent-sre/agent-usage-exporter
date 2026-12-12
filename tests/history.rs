@@ -601,3 +601,85 @@ fn demo_uses_disposable_sources_and_remains_replayable() {
     assert_eq!(report["total"]["events"], 32);
     assert_eq!(report["groups"].as_array().unwrap().len(), 32);
 }
+
+#[test]
+fn paginated_forks_require_consistent_parent_cutoffs_and_child_ordinals() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    for (parent, expected) in [("parent", 80), ("other", 0)] {
+        let meta = json!({"type":"session_meta","ordinal":41,"payload":{"id":"child","history_mode":"paginated",
+            "forked_from_id":"parent","forked_from_ordinal_exclusive":41,
+            "history_base":{"thread_id":parent,"end_ordinal_exclusive":41,"end_byte_offset":200}}});
+        let token = |ord, n| json!({"type":"event_msg","ordinal":ord,"payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":n,"total_tokens":n}}}});
+        let content = format!(
+            "{meta}\n{}\n{}\n{}\n{}\n",
+            token(1, 10),
+            token(42, 120),
+            token(43, 200),
+            token(2, 300)
+        );
+        fs::write(root.join("child"), content).unwrap();
+        let store = ["--profile", parent];
+        run(root, &store, &["import", "--codex", "child"]);
+        let report = run(root, &store, &["explain"]);
+        assert_eq!(report["total"]["tokens"], expected);
+        if expected > 0 {
+            assert_eq!(report["sample"][0]["workload"], "fork")
+        }
+    }
+}
+
+#[test]
+fn explicit_payer_switch_never_assigns_undated_or_straddling_usage() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let boundary = "2026-03-09T00:00:00Z";
+    let undated = row("u", START, 1).replace(&format!(r#""timestamp":"{START}","#), "");
+    fs::write(
+        root.join("mixed"),
+        row("a", START, 80) + &row("b", boundary, 90) + &undated,
+    )
+    .unwrap();
+    let before = run(
+        root,
+        &["--account", "old"],
+        &["import", "--claude", "mixed", "--until", boundary],
+    );
+    let after = run(
+        root,
+        &["--account", "new"],
+        &["import", "--claude", "mixed", "--since", boundary],
+    );
+    assert_eq!(before["outside_window"], 2);
+    assert_eq!(after["outside_window"], 2);
+    assert_eq!(
+        run(root, &["--account", "old"], &["report"])["total"]["tokens"],
+        1080
+    );
+    assert_eq!(
+        run(root, &["--account", "new"], &["report"])["total"]["tokens"],
+        1090
+    );
+    let token = |t, n| json!({"timestamp":t,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":n}}}});
+    fs::write(
+        root.join("rollout"),
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({"type":"session_meta","payload":{"id":"a"}}),
+            token(START, 100),
+            token(boundary, 200),
+            token("2026-03-09T00:00:10Z", 230)
+        ),
+    )
+    .unwrap();
+    let delta = run(
+        root,
+        &["--account", "new"],
+        &["import", "--codex", "rollout", "--since", boundary],
+    );
+    assert_eq!(delta["outside_window"], 1);
+    assert_eq!(
+        run(root, &["--account", "new"], &["report"])["total"]["tokens"],
+        1120
+    );
+}

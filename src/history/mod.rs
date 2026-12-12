@@ -41,6 +41,8 @@ struct Fact {
     task: Option<String>,
     deleted: bool,
     span: Option<crate::tokens::Span>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workload: Option<crate::provider::Workload>,
 }
 
 impl Fact {
@@ -59,6 +61,12 @@ pub struct Import {
     storage: Storage,
     #[command(flatten)]
     inputs: Inputs,
+    /// Attribute only observations on or after this UTC date or RFC 3339 instant.
+    #[arg(long)]
+    since: Option<String>,
+    /// Exclude observations at or after this UTC date or RFC 3339 instant.
+    #[arg(long)]
+    until: Option<String>,
     /// Explicit recursive Claude roots, including nested agents.
     #[arg(long)]
     claude_root: Vec<PathBuf>,
@@ -115,6 +123,7 @@ struct Summary {
     invalid: u64,
     ambiguous: u64,
     ignored: u64,
+    outside_window: u64,
 }
 
 impl Import {
@@ -140,6 +149,33 @@ impl Import {
         Ok(())
     }
     async fn execute(&self, scan: bool) -> Result<Summary> {
+        let bound = |s: &str| -> Result<i64> {
+            if s.len() == 10 {
+                return Ok(s
+                    .parse::<jiff::civil::Date>()?
+                    .at(0, 0, 0, 0)
+                    .in_tz("UTC")?
+                    .timestamp()
+                    .as_second());
+            }
+            Ok(s.parse::<jiff::Timestamp>()?.as_second())
+        };
+        let start = self
+            .since
+            .as_deref()
+            .map(bound)
+            .transpose()?
+            .unwrap_or(i64::MIN);
+        let end = self
+            .until
+            .as_deref()
+            .map(bound)
+            .transpose()?
+            .unwrap_or(i64::MAX);
+        if start >= end {
+            return Err("invalid attribution period".into());
+        }
+        let bounded = self.since.is_some() || self.until.is_some();
         let paths = self.paths()?;
         let mut store = if scan {
             None
@@ -160,7 +196,22 @@ impl Import {
         for (agent, path, scope) in paths {
             let mut source = Source::new(agent, path, &scope, &secret);
             let host = store.as_ref().map_or("", |s| s.installation.as_str());
-            let id = hex(key(
+            let within = |id: Key| {
+                if bounded {
+                    hex(key(
+                        &secret,
+                        &[
+                            b"attribution",
+                            &id,
+                            &start.to_le_bytes(),
+                            &end.to_le_bytes(),
+                        ],
+                    ))
+                } else {
+                    hex(id)
+                }
+            };
+            let id = within(key(
                 &secret,
                 &[
                     b"file",
@@ -196,14 +247,14 @@ impl Import {
                         "SELECT totals FROM aue_streams WHERE scope=$1 AND session_id=$2",
                     )
                     .bind(w.scope)
-                    .bind(hex(session))
+                    .bind(within(session))
                     .fetch_optional(&mut *w.tx)
                     .await?;
                     if let Some(saved) = saved {
                         source.context().previous = Some(serde_json::from_str(&saved)?);
                     }
                 }
-                let (cursor, batch, done) =
+                let (cursor, mut batch, done) =
                     tokio::task::block_in_place(|| source.read(&secret, false))?;
                 let invalid = batch.invalid + batch.huge;
                 let baselines = batch.baselines;
@@ -219,6 +270,19 @@ impl Import {
                         + baselines
                         + batch.duplicates,
                 );
+                if bounded {
+                    let before = batch.usage.len();
+                    batch.usage.retain(|(u, _)| {
+                        u.time.is_some_and(|t| {
+                            (start..end).contains(&t)
+                                && (agent != Agent::Codex
+                                    || u.interval_start.is_some_and(|a| a >= start && a <= t))
+                        })
+                    });
+                    let held = (before - batch.usage.len()) as u64;
+                    summary.outside_window += held;
+                    batch.ambiguous += held;
+                }
                 if batch.rows == 0 && done {
                     break;
                 }
@@ -227,7 +291,7 @@ impl Import {
                         (cursor.context.session, cursor.context.previous)
                     {
                         sqlx::query("INSERT INTO aue_streams VALUES($1,$2,$3) ON CONFLICT(scope,session_id) DO UPDATE SET totals=excluded.totals")
-                            .bind(writer.scope).bind(hex(session)).bind(serde_json::to_string(&totals)?).execute(&mut *writer.tx).await?;
+                            .bind(writer.scope).bind(within(session)).bind(serde_json::to_string(&totals)?).execute(&mut *writer.tx).await?;
                     }
                     let mut repeats = batch.duplicates;
                     for (u, _) in batch.usage {
@@ -240,7 +304,8 @@ impl Import {
                             project: project.clone(),
                             task: task.clone(),
                             deleted: false,
-                            span: u.span,
+                            span: u.span.map(|s| *s),
+                            workload: u.workload,
                         };
                         match writer.apply(&hex(u.id), 1, &fact).await? {
                             Applied::New => summary.accepted += 1,
