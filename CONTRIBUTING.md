@@ -1,8 +1,43 @@
 # Contributing
 
-Run the [local preview](docs/preview.md) and `cargo test --locked --all-features` from the root. The [stack check](examples/README.md) verifies the panel and both Collector outputs.
+Run the [local preview](docs/preview.md) and `./ci/verify` from the root. The [stack check](examples/README.md) verifies the panel and both Collector outputs.
 
 Start with a workflow from the [v0.1 release plan](docs/roadmap.md) or the [v0.2 proposal](docs/v0.2.md). Describe who needs it, what the source actually exposes and how to tell whether the result is correct. Capture the smallest synthetic example that distinguishes a correct implementation from a plausible wrong one.
+
+## Branches and pull requests
+
+Keep `main` releasable. Start a short-lived branch from the latest remote main for each change. Use a descriptive name such as `feat/claude-cache`, `fix/codex-replay`, `ci/static-build` or `docs/quickstart`.
+
+```sh
+git fetch origin
+git switch --no-track -c fix/codex-replay origin/main
+# Make the change and commit the intended files.
+./ci/verify
+git push -u origin HEAD
+```
+
+Open a Forgejo pull request against `main`. Describe operator impact and verification in the [PR template](.forgejo/pull_request_template.md). Resolve review findings, update the branch if the base changes, and wait for the current revision to pass. Prefer squash merge for a single change. Keep independently useful milestones as separate commits. Delete the topic branch after merge. Use a new PR for follow-up work or a revert.
+
+To catch accidental direct pushes locally, optionally copy the [pre-push check](.githooks/pre-push) into an unused hooks directory. Check `git config --get core.hooksPath` and existing hooks first. For a standard clone without a custom hook, use the following commands.
+
+```sh
+hook=$(git rev-parse --git-path hooks/pre-push)
+test ! -e "$hook" && install -m 755 .githooks/pre-push "$hook"
+```
+
+### Verification and private delivery
+
+The [Forgejo workflow](.forgejo/workflows/verify.yml) runs on pull requests targeting `main`, pushes to `main` and manual dispatch. It uses a Linux amd64 Docker-compatible runner with the `docker` label, a pinned Node job image for the checkout and artifact actions, and the [repository Rust toolchain](rust-toolchain.toml). The job needs outbound access for tools, packages, actions and crates. It requires no provider account, registry write credentials or Docker socket in the job.
+
+1. [Verification](ci/verify) checks formatting, Clippy and the locked synthetic suite.
+2. [Packaging](ci/package-linux-amd64) repeats the tests in release mode for musl. It builds a single-layer Docker archive offline from that executable using umoci and Skopeo, then verifies the platform, unprivileged user, entrypoint, revision and binary bytes. To reproduce on Linux amd64, install rustup, a C toolchain, musl-tools, Python 3, umoci and Skopeo and run `./ci/package-linux-amd64`.
+3. Only a successful push to `main` retains a private Actions artifact named `ai-exporter-linux-amd64-<commit>` for 14 days. Extract it into an empty directory and run `sha256sum -c SHA256SUMS` there. Check `REVISION` against the intended commit. The native tarball preserves executable permissions. The image archive is suitable for `docker load -i ai-exporter-linux-amd64.docker.tar`. These builds are unsigned development previews. Publishing a release or deploying a service requires separate authorization.
+
+### Maintainer setup
+
+Enable Actions and confirm an isolated runner is available under repository settings. Protect `main` against direct and forced pushes, including administrator pushes. Keep branch deletion disabled. Require an up-to-date branch and resolve blocking reviews. For a solo-maintained project, permit a maintainer to merge a passing PR without a second approver.
+
+Require the actual successful PR check from the Forgejo status picker **after** it has run. A missing runner or a guessed check name can block every PR. Preserve the workflow filename, workflow name and job ID while protection refers to them. When changing a required check, run its replacement first and update the rule before removing the old job.
 
 ## Adding a provider
 
