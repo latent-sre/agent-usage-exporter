@@ -12,7 +12,14 @@
 - Compare alternatives on the same realistic example. Explain the trade-off, recommend a direction and say what would change your recommendation.
 - Before adding a third implementation, consider a shared design and name what it could replace. Preserve agreed capabilities when simplifying. Ask before removing one.
 - Prefer maintained upstream libraries. Verify compatibility, licensing and operational trade-offs before adoption. Use the latest stable Rust and compatible dependencies following [CONTRIBUTING.md](CONTRIBUTING.md).
+- Check for new major releases outside existing version ranges. Record why any older dependency must stay and what would allow an upgrade.
 - Raise unresolved architectural choices with a recommendation. Continue independent work while awaiting the maintainer’s decision.
+
+## Keep exports trustworthy
+
+- Use the [reader trials](trials/parser-comparison/README.md) to guide implementation. Benchmark on comparable workloads and distinguish synthetic results from live observations.
+- Follow the [metrics catalog](docs/metrics.md). Preserve units, distinguish missing values from zero and keep labels bounded. Count each request once across retries, copied sessions and overlapping sources. Flag ambiguous matches and explain any remaining coverage gaps.
+- Verify raw Prometheus samples and decoded OTLP points independently. Confirm the Grafana panel reflects the same activity. Check that replaying history produces no spike in live usage.
 
 ## Protect data and other contributors
 
