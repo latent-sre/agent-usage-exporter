@@ -675,3 +675,47 @@ async fn rotated_codex_missing_intermediate_snapshot() {
         .expect(&[r#"ai_tokens_total{agent="codex",model="unknown",type="output"} 160"#])
         .await;
 }
+
+#[tokio::test]
+async fn rejected_checkpoint_rolls_back_identity_and_live_credit() {
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("claude");
+    fs::write(&path, row("old", 500)).unwrap();
+    let server = Server::start(dir.path(), &["--claude", "claude"]);
+    let zero = r#"ai_tokens_total{agent="claude",model="demo",type="output"} 0"#;
+    server.expect(&[UP, zero]).await;
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(dir.path().join("state/live.sqlite")),
+    )
+    .await
+    .unwrap();
+    // Inject failure after insertion of the new identity, before cursor commit.
+    sqlx::raw_sql(
+        "CREATE TRIGGER fail_checkpoint BEFORE INSERT ON cursors
+                   BEGIN SELECT RAISE(ABORT, 'PRIVATE'); END;",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    append(&path, &row("new", 80));
+    server
+        .expect(&[r#"ai_collector_up{agent="claude"} 0"#, zero])
+        .await;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM seen")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    sqlx::query("DROP TRIGGER fail_checkpoint")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    server
+        .expect(&[
+            UP,
+            EIGHTY,
+            r#"ai_collector_duplicates_suppressed_total{agent="claude"} 0"#,
+        ])
+        .await;
+}
