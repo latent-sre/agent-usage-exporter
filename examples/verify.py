@@ -108,7 +108,8 @@ prometheus.remote_write "usage" {{
   }}
 }}
 """)
-    (work / "prom.yml").write_text("scrape_configs: []\n")
+    shutil.copy(HERE / "alerts.yml", work / "alerts.yml")
+    (work / "prom.yml").write_text("scrape_configs: []\nrule_files: [alerts.yml]\n")
     (work / "collector.yml").write_text(f"""receivers:
   otlp/http:
     protocols:
@@ -275,7 +276,8 @@ otelcol.exporter.otlp "input_grpc" {{
 
     def fixture(idx, output):
         return [
-            dict(type="assistant", requestId=f"r{idx}", message=dict(
+            dict(type="assistant", requestId=f"r{idx}",
+                 timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(), message=dict(
                 id=f"m{idx}", model="demo", usage=dict(output_tokens=80, input_tokens=400,
                 cache_read_input_tokens=600, cache_creation_input_tokens=25))),
             codex(input_tokens=1500 if idx else 500, cached_input_tokens=700 if idx else 100,
@@ -292,9 +294,13 @@ otelcol.exporter.otlp "input_grpc" {{
     sources[1].write_text("")
     config = work / "exporter.toml"
     config.touch(mode=0o600)
+    prices = work / "prices.toml"
+    prices.touch(mode=0o600)
+    prices.write_text((HERE / "prices.toml").read_text())
     agy_source = 'agy_headless = "agy"' if args.headless else 'agy = "agy"\nconversation = "demo"'
     config.write_text(f"""version = 1
 state_dir = "state"
+prices = "prices.toml"
 codex_quota = true
 port = {scrape}
 scrape_token_file = "scrape-token"
@@ -427,6 +433,11 @@ codex = "codex"
         ("codex", "primary", "local", "weekly"): 0.35,
         ("codex", "secondary", "local", "five_hour"): 0.75,
     }, ("agent", "bucket", "scope", "window"), gauge=True)
+    check(12, "ai_estimated_cost_usd", {("claude", "demo", kind): n for kind, n in
+                                        [("input", 0.001), ("output", 0.001),
+                                         ("cache_read", 0.00015), ("cache_write", 0.0001)]})
+    check(13, "ai_unpriced_tokens", {codex_key: 1080 if codex_native else 1118,
+                                      ("agy", "unknown", None): 1031 if args.headless else 31})
     check(9, "ai_sessions_started", {("codex",): 1}, ("agent",))
     check(10, "ai_turns", {("codex",): 1}, ("agent",))
     amount = "1080" if codex_native else "1117 (37 unclassified)"

@@ -29,3 +29,9 @@ Run with `--native codex` or `--native codex --alloy` for the alternative histog
 On Linux with Bubblewrap, Python 3 and unprivileged network namespaces available, run `python3 examples/offline.py` after a release build. The harness exposes the binary, test script and system tools with no home directory, credentials or outside network. It fills a separate 1 MiB tmpfs, checks failure before credit, frees space and expects one +80. After killing the process it checks the scrape, diagnostics and remaining database files for the synthetic marker.
 
 Add `--headless` to replace the interactive agy fixture with a repeated final JSON result. Expect 1,000 inclusive input, 31 inclusive output and a separate reported total of 1,031 with no unclassified remainder.
+
+### Pricing, efficiency and alerts
+
+The [invented table](prices.toml) is for the synthetic Claude model. The expected estimate is USD 0.00225 across 400 input, 600 cache reads, 25 cache writes and 80 output. The harness checks each component and the other agents' unpriced usage at all five destinations. The cache panel divides Claude cache reads by classified input including reads and writes. Use the ratio only when all input classes are reported over the same interval.
+
+The harness loads [advisory rules](alerts.yml) for reader failure, missing quota freshness and dropped pushes. Test the firing and recovery cases with `promtool test rules examples/alerts-test.yml`. A silent provider with a readable input is healthy. A provider without any quota observation has unknown support and does not trigger the stale quota alert. Monitor the scrape target separately if the exporter itself can disappear. The example has no notification receivers.

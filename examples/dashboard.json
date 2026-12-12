@@ -92,6 +92,50 @@
       "datasource": {"type": "prometheus", "uid": "agent-prom"},
       "targets": [{"refId": "A", "expr": "ai_included_tokens_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{model}} · {{type}}"}],
       "options": {"graphMode": "none", "textMode": "value_and_name"}
+    },
+    {
+      "id": 12,
+      "type": "stat",
+      "title": "Estimated USD by token class",
+      "description": "Offline estimates for priced quantities only. Excludes actual charges.",
+      "gridPos": {"x": 12, "y": 23, "w": 12, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_estimated_cost_usd_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{model}} · {{type}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "currencyUSD", "noValue": "Unknown", "decimals": 6}}
+    },
+    {
+      "id": 13,
+      "type": "stat",
+      "title": "Tokens without a price",
+      "description": "Unknown model, date or rate. Do not infer a zero price.",
+      "gridPos": {"x": 0, "y": 27, "w": 12, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_unpriced_tokens_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{model}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "short", "noValue": "Unknown", "decimals": 0}}
+    },
+    {
+      "id": 14,
+      "type": "stat",
+      "title": "Claude cache reads · share of classified input",
+      "description": "A ratio for the disjoint Claude input classes. Missing for inclusive input.",
+      "gridPos": {"x": 12, "y": 27, "w": 12, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "sum by (agent) (ai_tokens_total{agent=\"claude\",type=\"cache_read\"}) / sum by (agent) (ai_tokens_total{agent=\"claude\",type=~\"input|cache_read|cache_write\"})", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "percentunit", "noValue": "Unknown", "decimals": 1}}
+    },
+    {
+      "id": 15,
+      "type": "stat",
+      "title": "Quota available",
+      "description": "1 means a fresh observation. A stale snapshot is 0 and its numeric ratio disappears.",
+      "gridPos": {"x": 0, "y": 31, "w": 12, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_quota_available", "instant": true, "range": false, "legendFormat": "{{agent}} · {{bucket}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "short", "noValue": "Unknown", "decimals": 0}}
     }
   ]
 }

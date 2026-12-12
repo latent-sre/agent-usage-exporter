@@ -10,6 +10,7 @@ mod history;
 mod mapping;
 mod metrics;
 mod output;
+mod prices;
 mod provider;
 mod quota;
 mod reader;
@@ -224,6 +225,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     let metrics = Arc::new(Metrics::new(
         &meter,
         args.codex_quota.then_some(args.quota_ttl),
+        access.prices,
     ));
     let mut servers = tokio::task::JoinSet::new();
     if let Some(auth) = access.receiver {
