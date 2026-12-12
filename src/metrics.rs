@@ -9,6 +9,9 @@ use opentelemetry::{
 
 pub struct Metrics {
     tokens: Counter<u64>,
+    reported: Counter<u64>,
+    unclassified: Counter<u64>,
+    unclassified_records: Counter<u64>,
     up: Gauge<u64>,
     success: Gauge<u64>,
     event: Gauge<u64>,
@@ -28,6 +31,9 @@ impl Metrics {
         let gauge = |name, unit| m.u64_gauge(name).with_unit(unit).build();
         Self {
             tokens: counter("ai_tokens", "{token}"),
+            reported: counter("ai_reported_tokens", "{token}"),
+            unclassified: counter("ai_unclassified_tokens", "{token}"),
+            unclassified_records: counter("ai_collector_unclassified_records", "{record}"),
             up: gauge("ai_collector_up", "1"),
             success: gauge("ai_collector_last_success_timestamp_seconds", "s"),
             event: gauge("ai_collector_last_event_timestamp_seconds", "s"),
@@ -60,6 +66,7 @@ impl Metrics {
     ) {
         let labels = [KeyValue::new("agent", agent.name())];
         self.rows.add(rows, &labels);
+        self.unclassified_records.add(0, &labels);
         self.duplicates.add(duplicates, &labels);
         self.ambiguous.add(ambiguous, &labels);
         for (reason, count) in [("schema", invalid), ("oversize", huge)] {
@@ -75,26 +82,25 @@ impl Metrics {
         if let Some(time) = u.time.filter(|t| live && *t >= 0) {
             self.event.record(time as u64, std::slice::from_ref(&label))
         }
-        let add = |kind: &'static str, n| {
-            self.tokens.add(
-                if live { n } else { 0 },
-                &[
-                    label.clone(),
-                    KeyValue::new("model", u.model.name()),
-                    KeyValue::new("type", kind),
-                ],
-            )
-        };
-        add(
-            if u.inclusive {
-                "output_inclusive"
-            } else {
-                "output"
-            },
-            u.output,
-        );
-        if let Some(n) = u.reasoning {
-            add("reasoning", n)
+        let model = KeyValue::new("model", u.model.name());
+        for (kind, n) in u.tokens.classified() {
+            if let Some(n) = n {
+                self.tokens.add(
+                    if live { n } else { 0 },
+                    &[label.clone(), model.clone(), KeyValue::new("type", kind)],
+                );
+            }
+        }
+        if live && u.tokens.unclassified.is_some_and(|n| n > 0) {
+            self.unclassified_records
+                .add(1, std::slice::from_ref(&label));
+        }
+        let labels = [label, model];
+        if let Some(n) = u.tokens.reported {
+            self.reported.add(if live { n } else { 0 }, &labels);
+        }
+        if let Some(n) = u.tokens.unclassified {
+            self.unclassified.add(if live { n } else { 0 }, &labels);
         }
     }
     pub fn enable_destination(&self, name: &'static str) {

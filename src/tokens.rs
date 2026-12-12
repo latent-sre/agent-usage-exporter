@@ -1,0 +1,275 @@
+//! Token contributions for one observation. None is unknown, including on
+//! either side of a running-total delta. Zero is a real measurement.
+use crate::provider::{Failure, Key, key};
+use serde::{Deserialize, Serialize};
+
+#[derive(Default)]
+pub struct Tokens {
+    pub input: Option<u64>,
+    pub input_inclusive: Option<u64>,
+    pub cache_read: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub output: Option<u64>,
+    pub output_inclusive: Option<u64>,
+    pub reasoning: Option<u64>,
+    pub reported: Option<u64>,
+    pub unclassified: Option<u64>,
+}
+
+impl Tokens {
+    pub fn classified(&self) -> [(&'static str, Option<u64>); 7] {
+        [
+            ("input", self.input),
+            ("input_inclusive", self.input_inclusive),
+            ("cache_read", self.cache_read),
+            ("cache_write", self.cache_write),
+            ("output", self.output),
+            ("output_inclusive", self.output_inclusive),
+            ("reasoning", self.reasoning),
+        ]
+    }
+
+    pub fn evidence(&self, secret: &Key, model: &str) -> Key {
+        // Preserve existing fingerprints for output-only observations. A new
+        // breakdown of an old request is a conflict, never additional credit.
+        let output = self
+            .output
+            .or(self.output_inclusive)
+            .unwrap_or(u64::MAX)
+            .to_le_bytes();
+        let reasoning = self.reasoning.unwrap_or(u64::MAX).to_le_bytes();
+        let inclusive = [u8::from(self.output_inclusive.is_some())];
+        let extra = [
+            self.input,
+            self.input_inclusive,
+            self.cache_read,
+            self.cache_write,
+            self.reported,
+            self.unclassified,
+        ];
+        if extra.iter().all(Option::is_none) {
+            return key(secret, &[model.as_bytes(), &output, &reasoning, &inclusive]);
+        }
+        let fields = extra.map(|n| n.unwrap_or(u64::MAX).to_le_bytes());
+        key(
+            secret,
+            &[
+                model.as_bytes(),
+                &output,
+                &reasoning,
+                &inclusive,
+                fields.as_flattened(),
+            ],
+        )
+    }
+
+    pub fn claude_field(&mut self, kind: &str) -> Option<&mut Option<u64>> {
+        match kind {
+            "input" => Some(&mut self.input),
+            "output" => Some(&mut self.output),
+            "cacheRead" => Some(&mut self.cache_read),
+            "cacheCreation" => Some(&mut self.cache_write),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ClaudeUsage {
+    input_tokens: Option<u32>,
+    cache_read_input_tokens: Option<u32>,
+    cache_creation_input_tokens: Option<u32>,
+    output_tokens: u32,
+}
+
+impl From<ClaudeUsage> for Tokens {
+    fn from(value: ClaudeUsage) -> Self {
+        // The cache creation subtotal already covers both TTLs.
+        Self {
+            input: value.input_tokens.map(u64::from),
+            cache_read: value.cache_read_input_tokens.map(u64::from),
+            cache_write: value.cache_creation_input_tokens.map(u64::from),
+            output: Some(value.output_tokens.into()),
+            ..Self::default()
+        }
+    }
+}
+
+// Field names also match the original two-field SQLite checkpoint.
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
+pub struct Totals {
+    input_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    cache_write_input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    reasoning_output_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+}
+
+// The last snapshot defines which fields can be subtracted. A separate high
+// water mark prevents a missing field from permitting a later regression.
+// Flattening the snapshot keeps old output-only checkpoints readable.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Baseline {
+    #[serde(flatten)]
+    pub last: Totals,
+    #[serde(default)]
+    high: Totals,
+}
+
+impl Baseline {
+    pub fn new(last: Totals) -> Self {
+        Self { last, high: last }
+    }
+
+    pub fn advance(&mut self, next: Totals) -> Result<Tokens, Failure> {
+        let observed = |previous: Option<u64>, current: Option<u64>| {
+            if current.zip(previous).is_some_and(|(n, old)| n < old) {
+                Err(Failure::Ambiguous)
+            } else {
+                Ok(current.or(previous))
+            }
+        };
+        let h = self.high;
+        let high = Totals {
+            input_tokens: observed(h.input_tokens, next.input_tokens)?,
+            cached_input_tokens: observed(h.cached_input_tokens, next.cached_input_tokens)?,
+            cache_write_input_tokens: observed(
+                h.cache_write_input_tokens,
+                next.cache_write_input_tokens,
+            )?,
+            output_tokens: observed(
+                h.output_tokens.or(self.last.output_tokens),
+                next.output_tokens,
+            )?,
+            reasoning_output_tokens: observed(
+                h.reasoning_output_tokens
+                    .or(self.last.reasoning_output_tokens),
+                next.reasoning_output_tokens,
+            )?,
+            total_tokens: observed(h.total_tokens, next.total_tokens)?,
+        };
+        let tokens = next.difference(self.last)?;
+        *self = Self { last: next, high };
+        Ok(tokens)
+    }
+}
+
+fn delta(old: Option<u64>, new: Option<u64>) -> Result<Option<u64>, Failure> {
+    old.zip(new)
+        .map(|(a, b)| {
+            b.checked_sub(a)
+                .filter(|n| *n <= u32::MAX.into())
+                .ok_or(Failure::Ambiguous)
+        })
+        .transpose()
+}
+
+#[derive(Default)]
+struct Split {
+    remainder: Option<u64>,
+    part: Option<u64>,
+    inclusive: Option<u64>,
+}
+
+fn split(whole: Option<u64>, part: Option<u64>) -> Result<Split, Failure> {
+    match (whole, part) {
+        (Some(n), Some(p)) => Ok(Split {
+            remainder: Some(n.checked_sub(p).ok_or(Failure::Ambiguous)?),
+            part: Some(p),
+            inclusive: None,
+        }),
+        _ => Ok(Split {
+            inclusive: whole,
+            ..Split::default()
+        }),
+    }
+}
+
+impl Totals {
+    pub fn validate(self) -> Result<(), Failure> {
+        if self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.total_tokens.is_none()
+        {
+            return Err(Failure::Invalid);
+        }
+        if self
+            .cached_input_tokens
+            .zip(self.input_tokens)
+            .is_some_and(|(n, parent)| n > parent)
+            || self
+                .reasoning_output_tokens
+                .zip(self.output_tokens)
+                .is_some_and(|(n, parent)| n > parent)
+            || self
+                .input_tokens
+                .unwrap_or(0)
+                .checked_add(self.output_tokens.unwrap_or(0))
+                .is_none_or(|sum| self.total_tokens.is_some_and(|n| sum > n))
+        {
+            return Err(Failure::Ambiguous);
+        }
+        Ok(())
+    }
+
+    fn difference(self, old: Self) -> Result<Tokens, Failure> {
+        let input = delta(old.input_tokens, self.input_tokens)?;
+        let cached = delta(old.cached_input_tokens, self.cached_input_tokens)?;
+        let writes = delta(old.cache_write_input_tokens, self.cache_write_input_tokens)?;
+        let output = delta(old.output_tokens, self.output_tokens)?;
+        let reasoning = delta(old.reasoning_output_tokens, self.reasoning_output_tokens)?;
+        let reported = delta(old.total_tokens, self.total_tokens)?;
+        // Nonzero cache writes have no verified subdivision in this mapping.
+        let reads = if writes.is_some_and(|w| w > 0)
+            || (writes.is_none() && self.cache_write_input_tokens.unwrap_or(0) > 0)
+        {
+            None
+        } else {
+            cached
+        };
+        let input = split(input, reads)?;
+        let output = split(output, reasoning)?;
+        let mut tokens = Tokens {
+            input: input.remainder,
+            cache_read: input.part,
+            input_inclusive: input.inclusive,
+            output: output.remainder,
+            reasoning: output.part,
+            output_inclusive: output.inclusive,
+            reported,
+            ..Tokens::default()
+        };
+        // Only subtract disjoint contributions measured across the same endpoints.
+        // A total-only snapshot breaks the class baselines on both sides.
+        let classified: u64 = tokens.classified().iter().filter_map(|(_, n)| *n).sum();
+        if let Some(total) = reported {
+            tokens.unclassified = Some(total.checked_sub(classified).ok_or(Failure::Ambiguous)?);
+        }
+        Ok(tokens)
+    }
+
+    pub fn identity(self, secret: &Key, session: &Key) -> Key {
+        if let Some(total) = self.total_tokens {
+            key(secret, &[session, b"total", &total.to_le_bytes()])
+        } else if let Some(input) = self.input_tokens {
+            key(
+                secret,
+                &[
+                    session,
+                    b"input",
+                    &input.to_le_bytes(),
+                    &self.output_tokens.unwrap_or(u64::MAX).to_le_bytes(),
+                ],
+            )
+        } else {
+            key(
+                secret,
+                &[
+                    session,
+                    &self.output_tokens.unwrap_or_default().to_le_bytes(),
+                ],
+            )
+        }
+    }
+}

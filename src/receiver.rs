@@ -4,6 +4,7 @@ use crate::{
     Result,
     metrics::Metrics,
     provider::{Agent, Key, Model, Usage, key},
+    tokens::Tokens,
 };
 use axum::{Router, body::to_bytes, extract::Request, http::StatusCode, routing::post};
 use opentelemetry::{
@@ -170,9 +171,16 @@ impl Receiver {
                 return Outcome::Invalid;
             }
         }
-        if fields[0].is_none() || fields[2] != Some("output") {
+        if fields[0].is_none() {
             return Outcome::Invalid;
         }
+        let Some(kind) = fields[2] else {
+            return Outcome::Invalid;
+        };
+        let mut tokens = Tokens::default();
+        let Some(field) = tokens.claude_field(kind) else {
+            return Outcome::Invalid;
+        };
         let model = Model::parse(fields[1]);
         let id = key(&self.0.secret, &fields.map(|s| s.unwrap_or("").as_bytes()));
         let value = match p.value {
@@ -192,15 +200,14 @@ impl Receiver {
             return Outcome::Invalid;
         };
         let result = advance(&mut streams, id, interval, self.0.started);
-        if let Outcome::Credit(output) = result {
+        if let Outcome::Credit(value) = result {
+            *field = Some(value);
             self.0.metrics.usage(
                 Agent::Claude,
                 &Usage {
                     id,
                     model,
-                    output,
-                    reasoning: None,
-                    inclusive: false,
+                    tokens,
                     time: Some((interval.end / 1_000_000_000) as i64),
                 },
                 true,

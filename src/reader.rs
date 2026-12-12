@@ -2,7 +2,7 @@
 use crate::{
     Result,
     metrics::Metrics,
-    provider::{Agent, Context, Key, Record, Usage, key},
+    provider::{Agent, Context, Failure, Key, Record, Usage, key},
     state::State,
 };
 use rustix::fs::{CWD, Mode, OFlags, openat};
@@ -183,16 +183,16 @@ impl Source {
                 continue;
             }
             match c.context.parse(self.agent, secret, &self.scope, line) {
-                Record::Ignore => {}
-                Record::SessionStart => {
+                Ok(Record::Ignore) => {}
+                Ok(Record::SessionStart) => {
                     // Resume the session before decoding any running totals.
                     batch.new_session = true;
                     break;
                 }
-                Record::Invalid => batch.invalid += 1,
-                Record::Repeat => batch.duplicates += 1,
-                Record::Ambiguous => batch.ambiguous += 1,
-                Record::Usage(u) => {
+                Err(Failure::Invalid) => batch.invalid += 1,
+                Ok(Record::Repeat) => batch.duplicates += 1,
+                Err(Failure::Ambiguous) => batch.ambiguous += 1,
+                Ok(Record::Usage(u)) => {
                     let eligible = live
                         && u.time
                             .is_none_or(|t| t >= self.started && t <= crate::now() as i64 + 60);
@@ -241,15 +241,7 @@ impl Source {
         }
         let mut accepted = Vec::new();
         for (usage, live) in batch.usage {
-            let evidence = key(
-                &state.secret,
-                &[
-                    usage.model.name().as_bytes(),
-                    &usage.output.to_le_bytes(),
-                    &usage.reasoning.unwrap_or(u64::MAX).to_le_bytes(),
-                    &[usage.inclusive as u8],
-                ],
-            );
+            let evidence = usage.tokens.evidence(&state.secret, usage.model.name());
             let insert = sqlx::query("INSERT INTO seen VALUES(?,?) ON CONFLICT(id) DO NOTHING")
                 .bind(usage.id.to_vec())
                 .bind(evidence.to_vec())
