@@ -58,3 +58,9 @@ The [shared wire check](../common/mod.rs) serves the Prometheus scrape and recei
 - In an isolated filesystem without the trust directory, the VCT graph failed to construct the HTTP client. Restoring system CA roots allowed both graphs to pass even though the tested endpoints were plain loopback HTTP. Include trust roots in packaging tests.
 
 [Original wire output](results/wire.log) predates the shared test module. This trial covers synthetic data. A real source, crash recovery, privacy validation and a Grafana backend readback remain [release checks](../../docs/roadmap.md).
+
+## Additional live input probe
+
+Run `cargo run --locked --all-features --example live-inputs` here. On Linux x86-64 with Rust 1.100.1 and the same pinned MIT-licensed Tokscale, the [probe](examples/live-inputs.rs) returned one Codex row totaling 120, then two totaling 200 after a repeated 200 snapshot. A separate child file with fork metadata and the same two totals also returned 200. The difference for the parent is the expected 80. Adding the per-file results would credit the inherited 200 again. This tests the per-file entry point in isolation, not the unified history implementation.
+
+The agy database entry point returned zero rows for a JSONL transcript containing 31 output tokens. Its earlier successful SQLite generation and WAL tests above still make it useful for a future database adapter. Keep it outside the live dependency graph until that coverage is needed and it passes incremental, privacy and recovery tests. The native live reader accepts the transcript, requires a configured conversation scope and does not infer visible versus reasoning tokens.

@@ -1,0 +1,50 @@
+# Local live exporter
+
+This development build targets Linux and an isolated single-user environment. It reads only selected regular JSONL files. Use synthetic data while real CLI versions and privacy controls remain unqualified. There is no provider login, automatic discovery of private history or provider settings change.
+
+## Try one increment
+
+From the repository root with rustup and a C toolchain, build with `cargo build --release --locked`. Run this in a shell and keep the printed temporary directory for the next step.
+
+```sh
+work=$(mktemp -d)
+echo "$work"
+echo '{"type":"assistant","requestId":"old","message":{"id":"old","model":"demo","usage":{"output_tokens":500}}}' > "$work/session.jsonl"
+target/release/ai-exporter discover --claude "$work/session.jsonl"
+target/release/ai-exporter serve --state-dir "$work/state" --claude "$work/session.jsonl"
+```
+
+In another shell set `work` to that directory. Wait until `ai_collector_up` is 1 and `ai_tokens_total` is 0. Append one new request and wait one poll.
+
+```sh
+curl -fsS http://127.0.0.1:9108/metrics
+echo '{"type":"assistant","requestId":"new","message":{"id":"new","model":"demo","usage":{"output_tokens":80}}}' >> "$work/session.jsonl"
+sleep 2
+curl -fsS http://127.0.0.1:9108/metrics
+```
+
+Expect `ai_tokens_total{agent="claude",model="demo",type="output"} 80`. Repeating the append should change only operational counters. Stop with Ctrl-C. Run `cargo test --locked` for the [automated replay and wire assertions](../tests/live.rs).
+
+## Configuration and coverage
+
+Run `ai-exporter serve --help`. The listener is IPv4 loopback only. Use one private state directory per profile on a trusted local filesystem. The process creates the final directory, requires mode 0700 and takes an exclusive lock. Keep its parent private. Local users who can reach the scrape port can read the metrics. Do not share the host network namespace with untrusted users.
+
+| Option | Coverage |
+| --- | --- |
+| `--claude FILE` | Repeatable. Assistant usage needs a request ID and message ID. The first complete observation wins across selected files. Conflicting revisions increment discrepancies without changing live counters. No historical correction ledger |
+| `--codex FILE` | One session with `session_meta.payload.id`, optional `turn_context` model and running `token_count` snapshots. First total is the baseline. Ignore last usage. Reject regressions, conflicting session IDs and unresolved forks. Split reasoning only when both snapshots give compatible subtotals. Otherwise emit inclusive output |
+| `--agy FILE --conversation ALIAS` | One interactive transcript. Use the same local alias for copies and a different one per conversation. Count completed MODEL PLANNER_RESPONSE steps by index. Report inclusive output with unknown model when absent. No headless or database reading yet |
+| `--port 9108 --poll-ms 1000` | Default scrape port and polling interval. Up to 32 files. No parent traversal or symlinks. A failed check sets the agent down while other files continue. Parse failures and ambiguous identities have separate counters |
+| `--otlp-http 4318`, `--otlp-grpc 4317` | Optional local collectors. Use independent destinations. HTTP uses binary protobuf at /v1/metrics. Default export interval 5000 ms, adjustable with `--export-ms`. One cumulative snapshot in flight per destination, two-second timeout, no durable queue or batch retries. Subsequent snapshots include previous increments until restart |
+
+The [metrics catalog](metrics.md) defines units and labels. Only the output path, conditional reasoning, reader health, exclusions and push acknowledgments are implemented here. See [adapter allowlist](../src/provider.rs) for model aliases. Capability, account, quota, version, other token classes and cost coverage remain open.
+
+## Recovery boundaries
+
+The reader examines at most 512 rows and 1 MiB plus one lookahead byte per source per pass. It waits for a newline and skips oversized rows through the next newline. SQLite commits the cursor, provider context and keyed BLAKE3 replay evidence together before any live credit. No raw source lines, identifiers or paths are stored. Identity storage grows with the number of distinct records. Protect the database and its local key together.
+
+All bytes present on first open, restart, detected truncation or rotation form a baseline, including any row already started. This prevents import spikes and can miss activity across gaps. A keyed 256-byte cursor guard detects many same-inode replacements. Arbitrary in-place edits with an unchanged guard are outside the append-only contract. Timestamped records older than startup or over 60 seconds ahead receive no credit. Undated, previously unseen historical rows appended to active files cannot be distinguished from live usage. Keep imports separate. An unseen series may be absent until the first observation. Counters reset with the process. A crash between commit and delivery can lose an increment. Acknowledgment proves only receiver acceptance.
+
+## Build evidence
+
+The direct dependency versions matched crates.io stable releases on 2026-12-12. The [lockfile](../Cargo.lock) uses MIT or Apache-2.0 compatible direct dependencies. Axum 0.8.9 pins matchit 0.8.4 exactly. Revisit on the next Axum upgrade. The two [trial graphs](../trials/compatibility/README.md) remain separate. The SDK's standard exporter in the trial returns success after logging partial rejection. The live push reader uses [official SDK conversion](https://docs.rs/opentelemetry-proto/0.33.1/opentelemetry_proto/) and generated messages directly so the [acknowledgment rules](https://opentelemetry.io/docs/specs/otlp/) can drive sent, rejected and error counts without logging receiver text.

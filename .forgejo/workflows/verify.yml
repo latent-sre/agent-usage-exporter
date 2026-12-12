@@ -1,0 +1,14 @@
+name: Verify exporter
+on: [push, pull_request]
+jobs:
+  replay:
+    runs-on: docker
+    container: rust:1.100.1-bookworm
+    steps:
+      - uses: https://github.com/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-features --all-targets -- -D warnings
+      - run: cargo test --locked --all-features
