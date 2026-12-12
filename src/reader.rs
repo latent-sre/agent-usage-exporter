@@ -1,0 +1,252 @@
+//! Append-only JSONL. Commit the cursor and request identities before publishing.
+use crate::{
+    Result,
+    metrics::Metrics,
+    provider::{Agent, Context, Key, Record, Usage, key},
+    state::State,
+};
+use rustix::fs::{CWD, Mode, OFlags, openat};
+use serde::{Deserialize, Serialize};
+use sqlx::Connection;
+use std::{
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    os::unix::fs::MetadataExt,
+    path::{Component, Path, PathBuf},
+};
+
+const LIMIT: usize = 1024 * 1024;
+const BATCH: usize = 512;
+
+pub fn open(path: &Path) -> io::Result<File> {
+    let mut parts = path.components().peekable();
+    let mut dir = None;
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    while let Some(part) = parts.next() {
+        if part == Component::ParentDir {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let flags = if parts.peek().is_some() {
+            flags | OFlags::DIRECTORY
+        } else {
+            flags
+        };
+        let fd = match dir {
+            None => openat(CWD, part.as_os_str(), flags, Mode::empty())?,
+            Some(parent) => openat(parent, part.as_os_str(), flags, Mode::empty())?,
+        };
+        dir = Some(fd);
+    }
+    let file = File::from(dir.ok_or(io::ErrorKind::InvalidInput)?);
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct Cursor {
+    device: u64,
+    inode: u64,
+    offset: u64,
+    guard: Key,
+    skip: bool,
+    context: Context,
+}
+pub struct Source {
+    agent: Agent,
+    path: PathBuf,
+    source: Key,
+    scope: Key,
+    cursor: Cursor,
+    baseline: Option<u64>,
+    started: i64,
+    partial: Option<(u64, u64, u64, i64, i64)>,
+}
+#[derive(Default)]
+struct Batch {
+    rows: u64,
+    invalid: u64,
+    huge: u64,
+    ambiguous: u64,
+    duplicates: u64,
+    usage: Vec<(Usage, bool)>,
+}
+
+fn guard(file: &mut File, offset: u64, secret: &Key) -> io::Result<Key> {
+    let len = offset.min(256);
+    let mut buf = [0; 256];
+    file.seek(SeekFrom::Start(offset - len))?;
+    file.read_exact(&mut buf[..len as usize])?;
+    Ok(key(secret, &[&buf[..len as usize]]))
+}
+impl Source {
+    pub async fn load(agent: Agent, path: PathBuf, scope: &str, state: &mut State) -> Result<Self> {
+        let scope = key(&state.secret, &[agent.name().as_bytes(), scope.as_bytes()]);
+        let source = key(
+            &state.secret,
+            &[&scope, path.as_os_str().as_encoded_bytes()],
+        );
+        let cursor = sqlx::query_scalar::<_, String>("SELECT cursor FROM cursors WHERE source=?")
+            .bind(source.to_vec())
+            .fetch_optional(&mut state.db)
+            .await?
+            .map(|data| serde_json::from_str(&data))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self {
+            agent,
+            path,
+            source,
+            scope,
+            cursor,
+            baseline: None,
+            started: crate::now() as i64,
+            partial: None,
+        })
+    }
+    pub fn agent(&self) -> Agent {
+        self.agent
+    }
+    // A new file generation is a coverage boundary. Never assume a replacement
+    // contains only fresh records, even if its length exceeds the previous one.
+    fn read(&mut self, secret: &Key) -> Result<(Cursor, Batch, bool)> {
+        let mut file = open(&self.path)?;
+        let m = file.metadata()?;
+        let mut c = self.cursor.clone();
+        // An unfinished row may be large. Revisit only when the file changes.
+        let stamp = (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+        if self.partial == Some(stamp) {
+            return Ok((c, Batch::default(), true));
+        }
+        self.partial = None;
+        if c.device != m.dev()
+            || c.inode != m.ino()
+            || c.offset > m.len()
+            || guard(&mut file, c.offset, secret)? != c.guard
+        {
+            c = Cursor {
+                device: m.dev(),
+                inode: m.ino(),
+                guard: key(secret, &[b""]),
+                ..Cursor::default()
+            };
+            self.baseline = Some(m.len());
+        }
+        let boundary = *self.baseline.get_or_insert(m.len());
+        let len = (m.len() - c.offset).min((LIMIT + 1) as u64) as usize;
+        let mut batch = Batch::default();
+        if len == 0 {
+            return Ok((c, batch, true));
+        }
+        file.seek(SeekFrom::Start(c.offset))?;
+        let mut bytes = vec![0; len];
+        file.read_exact(&mut bytes)?;
+        let mut consumed = 0;
+        for line in bytes.split_inclusive(|b| *b == b'\n').take(BATCH) {
+            let complete = line.ends_with(b"\n");
+            if !complete && !c.skip && line.len() <= LIMIT {
+                if consumed == 0 && c.inode == self.cursor.inode && c.offset == self.cursor.offset {
+                    self.partial = Some(stamp);
+                }
+                break;
+            }
+            let live = c.offset >= boundary;
+            c.offset += line.len() as u64;
+            consumed += line.len();
+            if !complete {
+                c.skip = true;
+                break;
+            }
+            batch.rows += 1;
+            if c.skip || line.len() > LIMIT {
+                c.skip = false;
+                batch.huge += 1;
+                continue;
+            }
+            match c.context.parse(self.agent, secret, &self.scope, line) {
+                Record::Ignore => {}
+                Record::Invalid => batch.invalid += 1,
+                Record::Repeat => batch.duplicates += 1,
+                Record::Ambiguous => batch.ambiguous += 1,
+                Record::Usage(u) => {
+                    let eligible = live
+                        && u.time
+                            .is_none_or(|t| t >= self.started && t <= crate::now() as i64 + 60);
+                    batch.usage.push((u, eligible))
+                }
+            }
+        }
+        if consumed > 0 {
+            c.guard = guard(&mut file, c.offset, secret)?;
+        }
+        let caught_up = c.offset == m.len() || (len <= LIMIT && batch.rows < BATCH as u64);
+        Ok((c, batch, caught_up))
+    }
+
+    pub async fn poll(
+        &mut self,
+        state: &mut State,
+        metrics: &Metrics,
+        writer: bool,
+    ) -> Result<bool> {
+        let (c, mut batch, ready) = tokio::task::block_in_place(|| self.read(&state.secret))?;
+        if c.offset == self.cursor.offset
+            && c.inode == self.cursor.inode
+            && c.device == self.cursor.device
+            && c.guard == self.cursor.guard
+        {
+            return Ok(ready);
+        }
+        let mut tx = state.db.begin().await?;
+        let mut accepted = Vec::new();
+        for (usage, live) in batch.usage {
+            let evidence = key(
+                &state.secret,
+                &[
+                    usage.model.name().as_bytes(),
+                    &usage.output.to_le_bytes(),
+                    &usage.reasoning.unwrap_or(u64::MAX).to_le_bytes(),
+                    &[usage.inclusive as u8],
+                ],
+            );
+            let insert = sqlx::query("INSERT INTO seen VALUES(?,?) ON CONFLICT(id) DO NOTHING")
+                .bind(usage.id.to_vec())
+                .bind(evidence.to_vec())
+                .execute(&mut *tx)
+                .await?;
+            if insert.rows_affected() == 0 {
+                let old: Vec<u8> = sqlx::query_scalar("SELECT evidence FROM seen WHERE id=?")
+                    .bind(usage.id.to_vec())
+                    .fetch_one(&mut *tx)
+                    .await?;
+                if old == evidence {
+                    batch.duplicates += 1
+                } else {
+                    batch.ambiguous += 1
+                }
+            } else if writer {
+                accepted.push((usage, live))
+            }
+        }
+        sqlx::query("INSERT OR REPLACE INTO cursors VALUES(?,?)")
+            .bind(self.source.to_vec())
+            .bind(serde_json::to_string(&c)?)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.cursor = c;
+        metrics.scan(
+            self.agent,
+            batch.rows,
+            batch.invalid,
+            batch.huge,
+            batch.duplicates,
+            batch.ambiguous,
+        );
+        for (u, live) in accepted {
+            metrics.usage(self.agent, &u, live)
+        }
+        Ok(ready)
+    }
+}

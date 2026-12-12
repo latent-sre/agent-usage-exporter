@@ -6,7 +6,7 @@ This is a plan. Check boxes only after recording the tested revision, environmen
 
 ## 1. Get one real measurement through both outputs
 
-**Evidence so far.** The [Rust trial](../trials/compatibility/README.md) parses three synthetic CLI formats and checks their counters via a loopback Prometheus scrape, OTLP HTTP and OTLP gRPC. The [native Claude probe](../trials/parser-comparison/README.md) now handles complete lines and repeated identities in memory. The next step is a durable baseline, followed by a backend query and Grafana readback. Keep the real-source checks open until those observations agree.
+**Development progress.** The [local binary](preview.md) now has a [synthetic replay suite](../tests/live.rs) and a Forgejo workflow. Native Claude, Codex and agy readers share a checkpoint and output path. The [reader comparison](../trials/parser-comparison/README.md) includes Codex inheritance and interactive agy coverage. Real turn verification, the complete privacy suite and the release gates below remain open.
 
 - [ ] Start the Rust binary with our own incremental Claude reader, one explicitly selected read-only source and a synthetic fixture. Use a bounded reader, approved measurements and labels, local checkpoint state and a loopback scrape endpoint. Run the synthetic replay in CI from the first change. Establish a baseline before accepting live increments. Pass the [privacy checks](../SECURITY.md) with synthetic inputs before using real records.
 - [ ] Follow the [first export walkthrough](telemetry.md) from a new Claude Code turn through the Prometheus scrape, Alloy, a backend query and a provisioned Grafana panel. Match its output-token delta against the source.

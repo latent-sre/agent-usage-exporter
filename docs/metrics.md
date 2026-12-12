@@ -1,6 +1,6 @@
 # Metrics catalog
 
-**Proposed contract.** No instrument has shipped. Start with one output-token counter and the [first export walkthrough](telemetry.md). The first preview covers reliable usage, quota, capability and delivery measurements. Additional families below are conditional or later work. A provider can pass the token test even if it exposes no quota or latency data.
+**Preview contract.** See [implemented coverage](preview.md) before using these examples. Start with one output-token counter and the [first export walkthrough](telemetry.md). The first preview covers reliable usage, quota, capability and delivery measurements. Additional families below are conditional or later work. A provider can pass the token test even if it exposes no quota or latency data.
 
 ## How to read the tables
 

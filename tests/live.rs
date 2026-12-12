@@ -1,0 +1,431 @@
+use std::{
+    fs::{self, OpenOptions},
+    io::{BufRead, BufReader, Write},
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+use tempfile::tempdir;
+
+struct Server(Child, String);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+impl Server {
+    fn start(dir: &Path, args: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
+            .current_dir(dir)
+            .args([
+                "serve",
+                "--state-dir",
+                "state",
+                "--port",
+                "0",
+                "--poll-ms",
+                "50",
+            ])
+            .args(args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(line.starts_with("http://127.0.0.1:"), "{line}");
+        Self(child, line.trim().into())
+    }
+    async fn expect(&self, samples: &[&str]) -> String {
+        let until = Instant::now() + Duration::from_secs(6);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        loop {
+            let body = client
+                .get(&self.1)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(!body.contains("PRIVATE"));
+            if samples.iter().all(|s| {
+                body.lines().any(|l| {
+                    l == *s
+                        || s.strip_suffix(" >0").is_some_and(|key| {
+                            l.strip_prefix(key)
+                                .and_then(|n| n.trim().parse::<u64>().ok())
+                                .is_some_and(|n| n > 0)
+                        })
+                })
+            }) {
+                return body;
+            }
+            assert!(Instant::now() < until, "missing {samples:?} in {body}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+fn append(path: &Path, data: &str) {
+    OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(data.as_bytes())
+        .unwrap();
+}
+fn row(id: &str, n: u32) -> String {
+    format!(
+        r#"{{"type":"assistant","requestId":"PRIVATE-{id}","message":{{"id":"m-{id}","model":"demo","usage":{{"output_tokens":{n}}},"content":["PRIVATE"]}}}}
+"#
+    )
+}
+const UP: &str = r#"ai_collector_up{agent="claude"} 1"#;
+const EIGHTY: &str = r#"ai_tokens_total{agent="claude",model="demo",type="output"} 80"#;
+#[tokio::test]
+async fn live_claude() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("PRIVATE.jsonl");
+    fs::write(&path, row("old", 500)).unwrap();
+    let args = ["--claude", "PRIVATE.jsonl"];
+    let server = Server::start(dir.path(), &args);
+    let zero = r#"ai_tokens_total{agent="claude",model="demo",type="output"} 0"#;
+    server.expect(&[UP, zero]).await;
+    let new = row("new", 80);
+    let (a, b) = new.split_at(41);
+    append(&path, a);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    server.expect(&[zero]).await;
+    append(&path, b);
+    server.expect(&[EIGHTY]).await;
+    append(
+        &path,
+        &format!("{new}{}{}PRIVATE\n", row("new", 12), row("new", 100)),
+    );
+    server
+        .expect(&[
+            EIGHTY,
+            r#"ai_collector_duplicates_suppressed_total{agent="claude"} 1"#,
+            r#"ai_collector_accounting_discrepancies_total{agent="claude"} 2"#,
+            r#"ai_collector_parse_errors_total{agent="claude",reason="schema"} 1"#,
+        ])
+        .await;
+    fs::rename(&path, dir.path().join("old")).unwrap();
+    server
+        .expect(&[r#"ai_collector_up{agent="claude"} 0"#])
+        .await;
+    fs::write(&path, &new).unwrap();
+    server.expect(&[UP, EIGHTY]).await;
+    append(&path, &row("next", 80));
+    server
+        .expect(&[r#"ai_tokens_total{agent="claude",model="demo",type="output"} 160"#])
+        .await;
+    drop(server);
+    append(&path, &row("offline", 999));
+    let server = Server::start(dir.path(), &args);
+    server.expect(&[UP, zero]).await;
+    append(
+        &path,
+        &format!("{new}{}{}", row("offline", 999), row("fresh", 80)),
+    );
+    server
+        .expect(&[
+            EIGHTY,
+            r#"ai_collector_duplicates_suppressed_total{agent="claude"} 2"#,
+        ])
+        .await;
+    for entry in fs::read_dir(dir.path().join("state")).unwrap() {
+        assert!(
+            !fs::read(entry.unwrap().path())
+                .unwrap()
+                .windows(7)
+                .any(|s| s == b"PRIVATE")
+        );
+    }
+}
+
+use axum::{Router, body::Bytes, routing::post};
+use opentelemetry_proto::tonic::{
+    collector::metrics::v1::{
+        ExportMetricsPartialSuccess, ExportMetricsServiceRequest as Batch,
+        ExportMetricsServiceResponse as Ack,
+        metrics_service_server::{MetricsService, MetricsServiceServer},
+    },
+    common::v1::any_value::Value::StringValue,
+    metrics::v1::{AggregationTemporality, metric::Data, number_data_point::Value},
+};
+use prost::Message;
+use tokio::{net::TcpListener, sync::mpsc, time::timeout};
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::{Request, Response, Status};
+
+struct Grpc(mpsc::Sender<Batch>);
+#[tonic::async_trait]
+impl MetricsService for Grpc {
+    async fn export(&self, request: Request<Batch>) -> Result<Response<Ack>, Status> {
+        self.0
+            .send(request.into_inner())
+            .await
+            .map_err(|_| Status::unavailable("closed"))?;
+        Ok(Response::new(Ack::default()))
+    }
+}
+async fn tokens(rx: &mut mpsc::Receiver<Batch>, expected: &[(&str, &str, &str, i64)]) {
+    timeout(Duration::from_secs(6),async{
+ while let Some(batch)=rx.recv().await{
+ assert!(!batch.encode_to_vec().windows(7).any(|s|s==b"PRIVATE"));
+ let Some(metric)=batch.resource_metrics.iter().flat_map(|r|&r.scope_metrics).flat_map(|s|&s.metrics).find(|m|m.name=="ai_tokens")else{continue};
+ let Some(Data::Sum(sum))=&metric.data else{panic!()};
+ assert_eq!(metric.unit,"{token}");
+ assert!(sum.is_monotonic);
+ assert_eq!(sum.aggregation_temporality(),AggregationTemporality::Cumulative);
+ if sum.data_points.len()!=expected.len(){continue}
+ if expected.iter().all(|&(agent,model,kind,n)|sum.data_points.iter().any(|point|{
+ point.start_time_unix_nano>0 && point.time_unix_nano>=point.start_time_unix_nano && point.value==Some(Value::AsInt(n)) && point.attributes.len()==3 &&
+ [("agent",agent),("model",model),("type",kind)].iter().all(|&(k,v)|point.attributes.iter().any(|attr|attr.key==k && matches!(attr.value.as_ref().and_then(|v|v.value.as_ref()),Some(StringValue(s)) if s==v)))
+ })){return}
+ }
+ panic!("closed")
+ }).await.expect("expected OTLP points");
+}
+fn codex(n: u64, reason: u64) -> String {
+    format!(
+        r#"{{"type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"output_tokens":{n},"reasoning_output_tokens":{reason}}},"last_token_usage":{{"output_tokens":999}}}}}}}}
+"#
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_agents_over_both_protocols() {
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hp = http.local_addr().unwrap().port().to_string();
+    let gp = rpc.local_addr().unwrap().port().to_string();
+    let (ht, mut hr) = mpsc::channel(32);
+    let (gt, mut gr) = mpsc::channel(32);
+    let router = Router::new().route(
+        "/v1/metrics",
+        post(move |body: Bytes| async move {
+            ht.send(Batch::decode(body).unwrap()).await.unwrap();
+            (
+                [("content-type", "application/x-protobuf")],
+                Ack {
+                    partial_success: Some(ExportMetricsPartialSuccess {
+                        rejected_data_points: 1,
+                        error_message: "PRIVATE".into(),
+                    }),
+                }
+                .encode_to_vec(),
+            )
+        }),
+    );
+    let http_task = tokio::spawn(async move { axum::serve(http, router).await.unwrap() });
+    let grpc_task = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(MetricsServiceServer::new(Grpc(gt)))
+            .serve_with_incoming(TcpListenerStream::new(rpc))
+            .await
+            .unwrap()
+    });
+    let dir = tempdir().unwrap();
+    let c = dir.path().join("claude");
+    let x = dir.path().join("codex");
+    let a = dir.path().join("agy");
+    fs::write(&c, row("old", 300)).unwrap();
+    fs::write(
+        &x,
+        format!(
+            "{}{}",
+            r#"{"type":"session_meta","payload":{"id":"PRIVATE"}}
+{"type":"turn_context","payload":{"model":"gpt-5"}}
+"#,
+            codex(120, 10)
+        ),
+    )
+    .unwrap();
+    fs::write(&a, "").unwrap();
+    let server = Server::start(
+        dir.path(),
+        &[
+            "--claude",
+            "claude",
+            "--codex",
+            "codex",
+            "--agy",
+            "agy",
+            "--conversation",
+            "PRIVATE",
+            "--otlp-http",
+            &hp,
+            "--otlp-grpc",
+            &gp,
+            "--export-ms",
+            "200",
+        ],
+    );
+    server
+        .expect(&[
+            UP,
+            r#"ai_collector_up{agent="agy"} 1"#,
+            r#"ai_collector_up{agent="codex"} 1"#,
+        ])
+        .await;
+    for rx in [&mut hr, &mut gr] {
+        tokens(rx, &[("claude", "demo", "output", 0)]).await;
+    }
+    append(&c, &row("live", 80));
+    append(
+        &x,
+        &format!(
+            "{}{}{}{}",
+            codex(200, 40),
+            codex(200, 40),
+            codex(120, 10),
+            codex(200, 40)
+        ),
+    );
+    let step = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":100,"cache_read_tokens":400,"output_tokens":31}
+"#;
+    append(&a, &step.repeat(2));
+    let expected = [
+        ("claude", "demo", "output", 80),
+        ("codex", "gpt-5", "output", 50),
+        ("codex", "gpt-5", "reasoning", 30),
+        ("agy", "unknown", "output_inclusive", 31),
+    ];
+    let body = server
+        .expect(&[
+            EIGHTY,
+            r#"ai_tokens_total{agent="agy",model="unknown",type="output_inclusive"} 31"#,
+            r#"ai_tokens_total{agent="codex",model="gpt-5",type="output"} 50"#,
+            r#"ai_tokens_total{agent="codex",model="gpt-5",type="reasoning"} 30"#,
+        ])
+        .await;
+    assert_eq!(
+        body.lines()
+            .filter(|s| s.starts_with("ai_tokens_total{"))
+            .count(),
+        4
+    );
+    for rx in [&mut hr, &mut gr] {
+        tokens(rx, &expected).await
+    }
+    let body = server.expect(&[EIGHTY]).await;
+    assert!(
+        body.contains(r#"ai_exporter_metrics_dropped_total{destination="http",reason="rejected"}"#)
+    );
+    http_task.abort();
+    append(&c, &row("another", 80));
+    let mut next = expected;
+    next[0].3 = 160;
+    tokens(&mut gr, &next).await;
+    server
+        .expect(&[r#"ai_exporter_export_errors_total{destination="http",reason="transport"} >0"#])
+        .await;
+    grpc_task.abort();
+}
+
+#[tokio::test]
+async fn copies_replay_bad_data_and_private_state() {
+    use std::os::unix::fs::symlink;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("a");
+    let copy = dir.path().join("b");
+    fs::write(&path, "").unwrap();
+    fs::write(&copy, "").unwrap();
+    let server = Server::start(dir.path(), &["--claude", "a", "--claude", "b"]);
+    server.expect(&[UP]).await;
+    let second = Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
+        .current_dir(dir.path())
+        .args(["serve", "--state-dir", "state", "--claude", "PRIVATE"])
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+    assert!(!String::from_utf8_lossy(&second.stderr).contains("PRIVATE"));
+    let live = row("fresh", 80);
+    append(&path, &live);
+    append(&copy, &live);
+    append(
+        &path,
+        &format!(
+            "{}\n{}{}{}",
+            "x".repeat(1_200_000),
+            row("no", 500).replace("requestId", "missing"),
+            row("past", 1000).replace("{\"type\"", r#"{"timestamp":"2020-01-01T00:00:00Z","type""#),
+            row("unknown", 8).replace("demo", "PRIVATE")
+        ),
+    );
+    server
+        .expect(&[
+            EIGHTY,
+            r#"ai_tokens_total{agent="claude",model="unknown",type="output"} 8"#,
+            r#"ai_collector_parse_errors_total{agent="claude",reason="oversize"} 1"#,
+            r#"ai_collector_duplicates_suppressed_total{agent="claude"} 1"#,
+            r#"ai_collector_accounting_discrepancies_total{agent="claude"} 1"#,
+        ])
+        .await;
+    fs::remove_file(&copy).unwrap();
+    symlink(&path, &copy).unwrap();
+    server
+        .expect(&[r#"ai_collector_up{agent="claude"} 0"#])
+        .await;
+    fs::write(&path, row("replaced", 700)).unwrap();
+    server
+        .expect(&[
+            r#"ai_collector_records_processed_total{agent="claude"} 7"#,
+            EIGHTY,
+        ])
+        .await;
+    append(&path, &row("more", 80));
+    server
+        .expect(&[r#"ai_tokens_total{agent="claude",model="demo",type="output"} 160"#])
+        .await;
+}
+
+#[tokio::test]
+async fn codex_inheritance_and_restart() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    let args = ["--codex", "session"];
+    let base = r#"{"type":"session_meta","payload":{"id":"parent"}}
+{"type":"turn_context","payload":{"model":"gpt-5"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":120}}}}
+"#;
+    let next = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":200}}}}
+"#;
+    fs::write(&path, base).unwrap();
+    let up = r#"ai_collector_up{agent="codex"} 1"#;
+    let server = Server::start(dir.path(), &args);
+    server.expect(&[up]).await;
+    drop(server);
+    let server = Server::start(dir.path(), &args);
+    server.expect(&[up]).await;
+    append(&path, &next.repeat(2));
+    let expected = r#"ai_tokens_total{agent="codex",model="gpt-5",type="output_inclusive"} 80"#;
+    server
+        .expect(&[
+            expected,
+            r#"ai_collector_duplicates_suppressed_total{agent="codex"} 1"#,
+        ])
+        .await;
+    append(
+        &path,
+        &format!(
+            "{}{next}",
+            base.replace(
+                r#""id":"parent""#,
+                r#""id":"child","forked_from_id":"parent""#
+            )
+        ),
+    );
+    server
+        .expect(&[
+            expected,
+            r#"ai_collector_accounting_discrepancies_total{agent="codex"} >0"#,
+        ])
+        .await;
+}

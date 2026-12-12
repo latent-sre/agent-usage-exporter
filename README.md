@@ -1,8 +1,8 @@
 # Agent Usage Exporter
 
-A proposed local-first Rust application for understanding what AI coding agents consume, how much subscription capacity remains, and how reliable those numbers are.
+A local-first Rust application for understanding what AI coding agents consume, how much subscription capacity remains, and how reliable those numbers are.
 
-**Status — dependency trial.** The [Rust compatibility tests](trials/compatibility/README.md) export synthetic usage through Prometheus and both OTLP transports. The [parser comparison](trials/parser-comparison/README.md) supports starting with a native Rust reader for live Claude usage. The product is still in design. There is no deployable exporter, container image or dashboard yet. Commands, settings, endpoints and metric names below are proposed interfaces. The project is private while the owner decides on licensing and a public name.
+**Development preview.** [Build and run the local exporter](docs/preview.md) with synthetic Claude Code, Codex and Antigravity CLI JSONL. The binary serves Prometheus and sends OTLP over HTTP/protobuf and gRPC. The remaining workflows below are planned. See [roadmap progress](docs/roadmap.md) for evidence and limits. The project is private pending licensing and a public name.
 
 ## First milestone — see real usage in Grafana
 
