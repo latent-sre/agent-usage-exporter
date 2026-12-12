@@ -39,6 +39,37 @@ Run `ai-exporter serve --help`. The listener is IPv4 loopback only. Use one priv
 
 The [metrics catalog](metrics.md) defines units and labels. The [token coverage table](metrics.md#token-consumption) describes the implemented counters. Reader health, exclusions and push acknowledgments are also available. See [adapter allowlist](../src/provider.rs) for model aliases. Capability, account, quota, version, other token classes and cost coverage remain open.
 
+## Private configuration and diagnostics
+
+```sh
+ai-exporter init --config exporter.toml --claude session.jsonl
+ai-exporter config-schema
+ai-exporter doctor --config exporter.toml
+ai-exporter serve --config exporter.toml
+```
+
+`init` creates a new owner-only TOML file and refuses to overwrite an existing one. Edit the file in a private directory. Use either `--config` or individual serve flags. Relative paths resolve from the config directory. The 64 KiB config limit, owner-only permissions, strict keys, version, timeouts and port checks apply before opening state. The JSON Schema describes field types and ranges. Use doctor to check cross-field constraints and file access.
+
+```toml
+version = 1
+state_dir = "state"
+port = 9108
+poll_ms = 1000
+# scrape_token_file = "scrape.token"
+# otlp_http = 4318
+# otlp_grpc = 4317
+# export_ms = 5000
+# queue_points = 1024
+# receive_http = 14318
+# receive_grpc = 14317
+# receiver_token_file = "receiver.token"
+
+[sources]
+claude = ["session.jsonl"]
+```
+
+`doctor` performs a read-only source and state permission check and probes configured loopback destinations over TCP. Only delivery metrics verify a collector acknowledgment. `/healthz` checks HTTP liveness and `/readyz` returns 503 while a selected file is unavailable or behind. Both endpoints omit source details. Set `scrape_token_file` or `--scrape-token-file` for Bearer authentication on `/metrics`. Configure Alloy with a matching `bearer_token_file`. Apply the receiver token file rules below and use separate credentials. The [stack test](../examples/README.md) creates disposable credentials for every run.
+
 ## Delivery behavior
 
 Each destination has a separate in-memory queue. `--queue-points` defaults to 1,024 numeric or histogram points per destination including the batch in flight. A snapshot that cannot fit is discarded as a whole. Size the limit above the largest single export. Monitor `ai_exporter_queue_size`, `ai_exporter_queue_capacity`, `ai_exporter_export_retries_total` and `ai_exporter_metrics_dropped_total` separately for HTTP and gRPC.

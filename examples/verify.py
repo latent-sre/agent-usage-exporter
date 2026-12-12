@@ -18,8 +18,10 @@ LOCAL = "127.0.0.1"
 CLIENT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def read(url, payload=None):
+def read(url, payload=None, token=None):
     req = urllib.request.Request(url)
+    if token:
+        req.add_unredirected_header("Authorization", "Bearer " + token)
     if payload:
         req.add_header("Content-Type", "application/json")
         req.data = json.dumps(payload).encode()
@@ -55,6 +57,11 @@ def run(work, processes, args):
     ui = f"http://{LOCAL}:{graf}"
     metrics = f"http://{LOCAL}:{scrape}/metrics"
 
+    scrape_token = secrets.token_hex(32)
+    auth_path = work / "scrape-token"
+    auth_path.touch(mode=0o600)
+    auth_path.write_text(scrape_token)
+
     def start(name, *command, **env):
         with (work / name).open("w") as log:
             processes.append(subprocess.Popen(
@@ -88,6 +95,7 @@ prometheus.scrape "usage" {{
   targets = [{{"__address__" = "{LOCAL}:{scrape}"}}]
   scrape_interval = "1s"
   scrape_timeout = "900ms"
+  bearer_token_file = "{auth_path}"
   forward_to = [prometheus.remote_write.usage.receiver]
 }}
 prometheus.remote_write "usage" {{
@@ -126,15 +134,14 @@ service:
       receivers: [otlp/grpc]
       exporters: [file/grpc]
 """)
-    receiver = []
+    receiver = ""
     if args.native:
         # Feed the same intervals down both transports to test replay suppression.
         token = secrets.token_hex(32)
         auth = work / "auth"
         auth.touch(mode=0o600)
         auth.write_text(token)
-        receiver = ["--receive-http", str(rh), "--receive-grpc", str(rg),
-                    "--receiver-token-file", "auth"]
+        receiver = f'receive_http = {rh}\nreceive_grpc = {rg}\nreceiver_token_file = "auth"\n'
         (work / "sender.yml").write_text(f"""receivers:
   otlp:
     protocols:
@@ -177,7 +184,7 @@ service:
         batch = dict(resourceMetrics=[dict(scopeMetrics=[dict(metrics=[metric])])])
         wait(lambda: read(f"http://{LOCAL}:{ingest}/v1/metrics", batch), "sender")
         target = 16 if live else 8
-        wait(lambda: f'ai_exporter_metrics_received_total{{source="otlp"}} {target}' in read(metrics).splitlines(),
+        wait(lambda: f'ai_exporter_metrics_received_total{{source="otlp"}} {target}' in read(metrics, token=scrape_token).splitlines(),
              "matched native input on both transports")
 
     start("prom.log", "prometheus", "--config.file=prom.yml",
@@ -219,12 +226,26 @@ service:
     sources[1].write_text('{"type":"session_meta","payload":{"id":"demo"}}\n'
                           '{"type":"turn_context","payload":{"model":"gpt-5"}}\n')
     append(fixture(0, 120))
-    start("exporter.log", str(args.binary.resolve()), "serve", "--state-dir", "state",
-          "--claude", "claude", "--codex", "codex", "--agy", "agy", "--conversation", "demo",
-          "--port", str(scrape), "--otlp-http", str(http), "--otlp-grpc", str(grpc),
-          "--poll-ms", "100", "--export-ms", "500", *receiver)
+    config = work / "exporter.toml"
+    config.touch(mode=0o600)
+    config.write_text(f"""version = 1
+state_dir = "state"
+port = {scrape}
+scrape_token_file = "scrape-token"
+otlp_http = {http}
+otlp_grpc = {grpc}
+poll_ms = 100
+export_ms = 500
+{receiver}
+[sources]
+claude = ["claude"]
+codex = "codex"
+agy = "agy"
+conversation = "demo"
+""")
+    start("exporter.log", str(args.binary.resolve()), "serve", "--config", "exporter.toml")
     wait(lambda: sum(line.startswith("ai_collector_up{") and line.endswith(" 1")
-                     for line in read(metrics).splitlines()) == 3, "sources")
+                     for line in read(metrics, token=scrape_token).splitlines()) == 3, "sources")
     origin = time.time_ns()
     if args.native:
         native(False)
@@ -238,7 +259,7 @@ service:
         query = queries[panel_id]
 
         def raw():
-            lines = read(metrics).splitlines()
+            lines = read(metrics, token=scrape_token).splitlines()
             actual = {line for line in lines if line.startswith(family + "_total{")}
             samples = set()
             for (agent, model, kind), n in expected.items():
