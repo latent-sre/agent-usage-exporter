@@ -16,6 +16,7 @@ pub enum Activity {
 pub struct Metrics {
     pub quota: Option<Quota>,
     enabled: Gauge<u64>,
+    quota_rejections: Counter<u64>,
     capability: Gauge<u64>,
     feature_up: Gauge<u64>,
     tracked: Gauge<u64>,
@@ -57,6 +58,7 @@ impl Metrics {
             .record(1, &[KeyValue::new("version", env!("CARGO_PKG_VERSION"))]);
         Self {
             quota: quota_ttl.map(|ttl| Quota::register(m, ttl)),
+            quota_rejections: counter("ai_collector_quota_rejections", "{observation}"),
             enabled: gauge("ai_collector_feature_enabled", "1"),
             capability: gauge("ai_collector_capability", "1"),
             feature_up: gauge("ai_collector_feature_up", "1"),
@@ -103,6 +105,7 @@ impl Metrics {
             )
         };
         enabled("tokens", true);
+        enabled("account_attribution", false);
         enabled("quota", agent == Agent::Codex && self.quota.is_some());
         enabled("sessions", file && agent == Agent::Codex);
         enabled("turns", file && agent == Agent::Codex);
@@ -111,6 +114,15 @@ impl Metrics {
             self.sessions.add(0, &labels);
             self.turns.add(0, &labels);
         }
+    }
+    pub fn quota_rejected(&self, reason: &'static str) {
+        self.quota_rejections.add(
+            1,
+            &[
+                KeyValue::new("agent", "codex"),
+                KeyValue::new("reason", reason),
+            ],
+        );
     }
     pub fn feature(&self, agent: Agent, name: &'static str, up: bool) {
         self.feature_up.record(

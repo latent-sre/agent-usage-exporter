@@ -23,7 +23,7 @@ struct Limits {
 }
 #[derive(Deserialize)]
 struct Envelope {
-    timestamp: String,
+    timestamp: Option<String>,
     payload: Payload,
 }
 #[derive(Deserialize)]
@@ -56,23 +56,24 @@ impl Reading {
     }
 }
 
-pub fn decode(row: &[u8]) -> Option<Vec<Reading>> {
-    let event: Envelope = serde_json::from_slice(row).ok()?;
+pub fn decode(row: &[u8]) -> Result<Vec<Reading>, &'static str> {
+    let event: Envelope = serde_json::from_slice(row).map_err(|_| "schema")?;
+    let limits = event.payload.rate_limits;
+    let buckets = match limits.limit_id.as_deref() {
+        Some("codex") => ["primary", "secondary"],
+        Some("codex_spark" | "codex-spark") => ["spark_primary", "spark_secondary"],
+        _ => return Err("unknown_bucket"),
+    };
+    let timestamp = event.timestamp.ok_or("timestamp")?;
     let observed = u64::try_from(
-        OffsetDateTime::parse(&event.timestamp, &Rfc3339)
-            .ok()?
+        OffsetDateTime::parse(&timestamp, &Rfc3339)
+            .map_err(|_| "timestamp")?
             .unix_timestamp(),
     )
-    .ok()?;
+    .map_err(|_| "timestamp")?;
     if observed > now() + 60 {
-        return None;
+        return Err("timestamp");
     }
-    let limits = event.payload.rate_limits;
-    let buckets = match limits.limit_id.as_deref()? {
-        "codex" => ["primary", "secondary"],
-        "codex_spark" | "codex-spark" => ["spark_primary", "spark_secondary"],
-        _ => return None,
-    };
     let mut result = Vec::new();
     for (slot, window) in buckets.into_iter().zip([limits.primary, limits.secondary]) {
         let Some(w) = window else { continue };
@@ -81,14 +82,14 @@ pub fn decode(row: &[u8]) -> Option<Vec<Reading>> {
             300 => "five_hour",
             1440 => "daily",
             10080 => "weekly",
-            _ => return None,
+            _ => return Err("unsupported_window"),
         };
         if !w.used_percent.is_finite()
             || w.used_percent < 0.0
             || w.resets_at <= observed
             || w.resets_at - observed > u64::from(w.window_minutes) * 60 + 60
         {
-            return None;
+            return Err("invalid_value");
         }
         result.push(Reading {
             bucket: slot,
@@ -99,7 +100,9 @@ pub fn decode(row: &[u8]) -> Option<Vec<Reading>> {
             remaining: (100.0 - w.used_percent).max(0.0) / 100.0,
         });
     }
-    (!result.is_empty()).then_some(result)
+    (!result.is_empty())
+        .then_some(result)
+        .ok_or("missing_window")
 }
 
 type Readings = Arc<Mutex<BTreeMap<&'static str, Reading>>>;

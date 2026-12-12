@@ -1148,6 +1148,8 @@ async fn malformed_quota_does_not_hide_valid_tokens() {
         .expect(&[
             r#"ai_tokens_total{agent="codex",model="unknown",type="output"} 80"#,
             r#"ai_collector_feature_enabled{agent="codex",feature="quota"} 1"#,
+            r#"ai_collector_feature_enabled{agent="codex",feature="account_attribution"} 0"#,
+            r#"ai_collector_quota_rejections_total{agent="codex",reason="unknown_bucket"} 1"#,
             r#"ai_collector_feature_up{agent="codex",feature="tokens"} 1"#,
             r#"ai_collector_feature_up{agent="codex",feature="quota"} 0"#,
         ])
@@ -1171,9 +1173,23 @@ async fn explicit_native_mappings_require_matching_shape_and_unit() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port().to_string();
         drop(listener);
+        let out = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let output = out.local_addr().unwrap().port().to_string();
+        let (tx, mut rx) = mpsc::channel(32);
+        let relay = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(MetricsServiceServer::new(Grpc(tx)))
+                .serve_with_incoming(TcpListenerStream::new(out))
+                .await
+                .unwrap()
+        });
         let server = Server::start(
             dir.path(),
             &[
+                "--otlp-grpc",
+                &output,
+                "--export-ms",
+                "100",
                 "--native-mapping",
                 mapping,
                 "--receive-http",
@@ -1183,6 +1199,17 @@ async fn explicit_native_mappings_require_matching_shape_and_unit() {
             ],
         );
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for signal in ["logs", "traces"] {
+            let response = client
+                .post(format!("http://127.0.0.1:{port}/v1/{signal}"))
+                .bearer_auth(&token)
+                .body("PRIVATE")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 404);
+            assert!(!response.text().await.unwrap().contains("PRIVATE"));
+        }
         let send = |batch: &Batch| {
             let r = client
                 .post(format!("http://127.0.0.1:{port}/v1/metrics"))
@@ -1208,6 +1235,24 @@ async fn explicit_native_mappings_require_matching_shape_and_unit() {
             .unwrap()
             .as_nanos() as u64;
         let mut batch = native(start, start + 1, 80, AggregationTemporality::Delta);
+        use opentelemetry_proto::tonic::{
+            common::v1::{AnyValue, ArrayValue, KeyValue, any_value::Value::ArrayValue as Array},
+            resource::v1::Resource,
+        };
+        batch.resource_metrics[0].resource = Some(Resource {
+            attributes: vec![KeyValue {
+                key: "service.name".into(),
+                value: Some(AnyValue {
+                    value: Some(Array(ArrayValue {
+                        values: vec![AnyValue {
+                            value: Some(StringValue("PRIVATE".into())),
+                        }],
+                    })),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
         assert!(!send(&batch).await);
         let metric = &mut batch.resource_metrics[0].scope_metrics[0].metrics[0];
         let Some(Data::Sum(sum)) = &mut metric.data else {
@@ -1269,6 +1314,20 @@ async fn explicit_native_mappings_require_matching_shape_and_unit() {
             ])
             .await;
         assert!(!body.contains("ai_turns_total{"));
+        let agent = if mapping == "codex" { "codex" } else { "agy" };
+        tokens(
+            &mut rx,
+            &[("ai_tokens", agent, "demo", "output_inclusive", 80)],
+        )
+        .await;
+        relay.abort();
+        drop(server);
+        assert!(
+            !fs::read(dir.path().join("state/live.sqlite"))
+                .unwrap()
+                .windows(7)
+                .any(|w| w == b"PRIVATE")
+        );
     }
 }
 

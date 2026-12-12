@@ -49,7 +49,7 @@ ai-exporter doctor --config exporter.toml
 ai-exporter serve --config exporter.toml
 ```
 
-`init` creates a new owner-only TOML file and refuses to overwrite an existing one. Edit the file in a private directory. Use either `--config` or individual serve flags. Relative paths resolve from the config directory. The 64 KiB config limit, owner-only permissions, strict keys, version, timeouts and port checks apply before opening state. The JSON Schema describes field types and ranges. Use doctor to check cross-field constraints and file access.
+`init` creates a new owner-only TOML file and refuses to overwrite an existing one. Edit the file in a private directory. Use either `--config` or individual serve flags. Relative paths resolve from the config directory. The 64 KiB config limit, owner-only permissions, strict keys, version, timeouts and port checks apply before opening state. The JSON Schema describes field types and ranges. Use doctor to check cross-field constraints, file access and the existing live schema read-only. An incompatible or unrecovered database needs operator review before a version change.
 
 ```toml
 version = 1
