@@ -195,3 +195,106 @@ fn refuses_symlink_ancestors_for_state_and_sources() {
     );
     assert!(!out.status.success() && !real.join("state").exists());
 }
+
+#[tokio::test]
+async fn fixed_scope_report_api_rejects_overrides_and_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bytes = run(root, &["openapi"]);
+    let doc: serde_json::Value = serde_json::from_slice(&bytes.stdout).unwrap();
+    assert_eq!(
+        doc["paths"]["/api/v1/usage/daily"]["get"]["operationId"],
+        "dailyUsage"
+    );
+    for (scope, amount) in [("a", 80), ("b", 900)] {
+        let row = serde_json::json!({"type":"assistant","requestId":"PRIVATE","timestamp":"2026-03-08T09:00:00Z","message":{"id":"PRIVATE","model":"demo","usage":{"output_tokens":amount}}});
+        fs::write(root.join(scope), format!("{row}\n")).unwrap();
+        assert!(
+            run(root, &["import", "--account", scope, "--claude", scope])
+                .status
+                .success()
+        );
+    }
+    let token = blake3::hash(&getrandom::u64().unwrap().to_le_bytes())
+        .to_hex()
+        .to_string();
+    let auth = root.join("auth");
+    fs::write(&auth, &token).unwrap();
+    fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+    let base = [
+        "api",
+        "--account",
+        "a",
+        "--token-file",
+        "auth",
+        "--port",
+        "0",
+        "--since",
+        "2026-03-08",
+    ];
+    assert!(!run(root, &base).status.success());
+    let db = root.join("history/ledger.sqlite");
+    let before = fs::read(&db).unwrap();
+    let mut server = Process(
+        Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
+            .current_dir(root)
+            .args(base)
+            .args(["--until", "2026-03-09"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut url = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut url)
+        .unwrap();
+    let url = url.trim();
+    assert!(url.starts_with("http://127.0.0.1:"));
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    assert_eq!(client.get(url).send().await.unwrap().status(), 401);
+    assert_eq!(
+        client
+            .get(url)
+            .bearer_auth("PRIVATE")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .get(format!("{url}?account=b"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        client
+            .post(url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        405
+    );
+    let response = client
+        .get(url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let raw = response.text().await.unwrap();
+    assert!(!raw.contains("PRIVATE") && !raw.contains(&token));
+    let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(report["total"]["tokens"], 80);
+    assert_eq!(report["sample"], serde_json::json!([]));
+    assert_eq!(fs::read(db).unwrap(), before);
+}

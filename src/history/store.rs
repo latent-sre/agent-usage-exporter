@@ -49,7 +49,7 @@ pub struct Store {
     _lock: Option<File>,
 }
 
-async fn local(path: &Path) -> Result<(AnyConnection, File)> {
+async fn local(path: &Path, write: bool) -> Result<(AnyConnection, File)> {
     let lock = crate::state::private_directory(path)?;
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -68,6 +68,9 @@ async fn local(path: &Path) -> Result<(AnyConnection, File)> {
     }
     let path = path.canonicalize()?.join("ledger.sqlite");
     if !path.try_exists()? {
+        if !write {
+            return Err("missing store".into());
+        }
         File::options()
             .write(true)
             .mode(0o600)
@@ -77,6 +80,9 @@ async fn local(path: &Path) -> Result<(AnyConnection, File)> {
     let mut options: AnyConnectOptions = "sqlite:///ledger.sqlite".parse()?;
     let name = path.to_str().ok_or("invalid path")?.replace('%', "%25");
     options.database_url.set_path(&name);
+    if !write {
+        options.database_url.set_query(Some("mode=ro"));
+    }
     Ok((AnyConnection::connect_with(&options).await?, lock))
 }
 fn read_key(path: &Path) -> Result<Key> {
@@ -120,7 +126,7 @@ impl Storage {
             if !write && !self.history_dir.join("ledger.sqlite").is_file() {
                 return Err("history not initialized".into());
             }
-            let (db, lock) = local(&self.history_dir).await?;
+            let (db, lock) = local(&self.history_dir, write).await?;
             (db, Some(lock))
         };
         let master = match &self.key_file {
@@ -128,7 +134,7 @@ impl Storage {
             None if self.postgres_file.is_none() => {
                 let path = self.history_dir.join("local.key");
                 if !path.try_exists()? {
-                    if fs::metadata(self.history_dir.join("ledger.sqlite"))?.len() > 0 {
+                    if !write || fs::metadata(self.history_dir.join("ledger.sqlite"))?.len() > 0 {
                         return Err("missing key".into());
                     }
                     let mut k = [0; 32];

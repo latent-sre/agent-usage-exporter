@@ -12,7 +12,7 @@ use crate::{
     reader::{self, Source},
     tokens::Tokens,
 };
-pub use report::Report;
+pub use report::{Api, Report};
 use serde::{Deserialize, Serialize};
 use sqlx::AnyConnection;
 use std::{

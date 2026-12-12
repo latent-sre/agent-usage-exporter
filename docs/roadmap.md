@@ -57,10 +57,10 @@ The [stack replay](../examples/README.md) at `4d88258` on 2026-12-12, Linux x86-
 
 - [ ] Implement [discovery, initialization, provider configuration preview and rollback](interfaces.md). Exercise with a pre-existing status line and managed settings.
 - [ ] Deliver the CLI, JSON and CSV reports, scoped read-only API, OpenAPI description, configuration schema and useful diagnostics. Test malformed inputs and authorization failures.
-- [ ] Integrate quota snapshots and resets where supported. Mark missing data explicitly. Include offline price tables, unknown-model coverage and model version attribution.
+- [x] Verify quota reset and expiry for supported Codex sources and [offline estimates](history.md#offline-estimates) for exact model IDs. Revision `78edfc2` on Linux x86-64, Rust 1.100.1, produced USD 0.00225 for an invented Claude rate table. Grafana, Prometheus and both OTLP transports matched the estimate and unpriced usage. Unknown models, aliases and absent timestamps remain unpriced. Model revisions beyond the explicit allowlist are unverified.
 - [ ] Provide a synthetic demo and optional Compose environment. From a clean machine, discover data, import twice, explain totals, start collection and see a verified panel without any provider login.
 - [ ] Pass the [privacy tests](../SECURITY.md) and independently check that demo mode never reads personal history.
-- [ ] Ship Grafana provisioning examples, advisory alert rules and sample dashboards covering usage, costs, quota, efficiency and collection health. Verify first-run and stale-source behavior.
+- [x] Ship [provisioning, dashboard and advisory alerts](../examples/README.md) for usage, estimated cost, quota, classified cache share and reader health. Promtool 3.17.0 passed all three alert rules and synthetic firing and recovery checks for `78edfc2`. The stack tests query the first-run baseline and subsequent usage. The cache ratio requires complete input classes.
 - [ ] Define opt-in trace and log processing interfaces. Ship each signal only after proving privacy and interoperability. Keep it disabled otherwise and document the coverage.
 
 ## 6. Package, benchmark and qualify upgrades

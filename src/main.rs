@@ -79,6 +79,10 @@ enum Command {
     Migrate(Box<history::Migrate>),
     /// Preview or enforce a cutoff on the selected account and optional project.
     Retention(Box<history::Retention>),
+    /// Serve one authenticated daily report for one fixed account and date range.
+    Api(Box<history::Api>),
+    /// Print the OpenAPI document for the private reporting endpoint.
+    Openapi,
     /// Show the agreement for the bundled TLS trust data.
     TrustDataLicense,
     /// Check explicitly selected JSONL files without reading their contents.
@@ -129,6 +133,8 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
         Command::Backup(args)|Command::Restore(args)=>return args.run().await.map_err(|_|"Snapshot failed. Use a private empty destination and verify source history."),
         Command::Migrate(args)=>return args.run().await.map_err(|_|"Migration incomplete. Keep the original writer and compare the selected scopes before retrying."),
         Command::Retention(args)=>return args.run().await.map_err(|_|"Retention failed. Check scope, storage space and pending deliveries."),
+        Command::Api(args)=>return args.run().await.map_err(|_|"Check the private report token, scope, history and date range of 1 to 31 days."),
+        Command::Openapi=>{print!("{}",include_str!("../docs/openapi.json"));return Ok(())}
         Command::TrustDataLicense => {
             print!("{}", include_str!("history/webpki-roots.LICENSE"));
             return Ok(());
