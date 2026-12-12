@@ -45,6 +45,17 @@ Use bounded agent, model, tool, reason, state and destination values. Use a cata
 
 For example, 1,000 input including 600 cache reads and 80 output including 30 reasoning yields 400 input, 600 cache reads, 50 output and 30 reasoning. Classified usage is 1,080. If the provider also reported 1,080, adding the reported counter would double it. A separate total-only event of 37 adds 37 to reported and 37 to unclassified, with no classified increment. The two valid totals for that fixture are 1,117 reported or 1,080 classified plus 37 unclassified. Check reported coverage before comparing. Reject negative residuals and count a discrepancy.
 
+#### Implemented coverage with synthetic fixtures
+
+| Source | Counting rule |
+| --- | --- |
+| Claude assistant usage | The [uncached input and cache fields](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) are disjoint. Use `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens` and `output_tokens`. Never add nested cache lifetime subtotals again. Output and both request identifiers are required |
+| Claude native | Map [token counter](https://code.claude.com/docs/en/monitoring-usage) types `input`, `cacheRead`, `cacheCreation` and `output` to `input`, `cache_read`, `cache_write` and `output`. Each stream has its own baseline |
+| Codex session | Subtract adjacent compatible [running totals](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs) before splitting cached input and reasoning from their parents. When a subtotal is missing, emit the corresponding inclusive side. Use inclusive input for ambiguous cache writes. Do not add `last_token_usage` |
+| agy transcript | Only `output_inclusive` is verified. The transcript cache and input relationship remains unresolved |
+
+A Codex `total_tokens` delta independently increments `ai_reported_tokens_total`. Any positive remainder after subtracting the disjoint classified deltas increments `ai_unclassified_tokens_total` and counts one live unclassified record. A total-only interval contributes entirely to that remainder. A field that reappears needs another reading before it can contribute a delta. This avoids reclassifying usage already counted during the gap. Missing reported totals can reduce coverage, so compare counters only for matching intervals. Regressions, impossible splits and negative remainders count as discrepancies and leave the previous accepted baseline intact.
+
 ### Quotas
 
 Every series uses the same identity. `scope` is a configured non-identifying alias, `bucket` distinguishes independent limits, and `window` is a bounded duration alias based on provider evidence. Use `local` for a single local scope. Omit ambiguous account-specific readings. Keep a shared quota once per account and bucket, even with multiple reporting machines. Never sum percentages across replicas.

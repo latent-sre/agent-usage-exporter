@@ -8,6 +8,14 @@ python3 examples/verify.py --grafana-home /usr/share/grafana --hold
 
 The script runs all five processes on ephemeral loopback ports with temporary storage and synthetic files. Grafana permits anonymous viewing inside this test. Use an isolated host or network namespace. The script prints the URL after numerical checks. Open the [dashboard](dashboard.json), then press Enter to stop and clean up. Omit `--hold` for automated verification. To reuse the dashboard, provision a Prometheus datasource with UID `agent-prom` or replace the UID. Scope queries to one job and instance in a shared backend.
 
-The first measurement warms up Codex with one output token. The script checks raw samples, queries the backend receiving Alloy remote writes, reads the provisioned panel query through Grafana and compares independent Collector file exports for HTTP and gRPC. It repeats one identical append. Expect Claude 0 → 80, Codex 1 → 81 with zero reasoning and agy 0 → 31 inclusive. The chart uses a five-minute rate estimate. The stat panel supplies the exact test values. Times printed are cumulative elapsed times for sequential checks and include polling delays.
+The script warms up Codex with one output token, then appends the same synthetic observations twice. It compares exact values at the scrape, the backend receiving Alloy writes, Grafana's provisioned queries and separate Collector HTTP and gRPC exports.
 
-Add `--native` to send the same synthetic Claude cumulative interval from a second OpenTelemetry Collector to both input transports. The sender uses a disposable private token and uncompressed protobuf. The exporter keeps observing the Claude file for reader diagnostics. Only the native 120 → 200 interval contributes to live usage. The script waits for two deliveries per sample, then checks the same three deltas at every output. Neither mode reads personal sessions or changes any CLI configuration.
+| Provider | Expected live increment | Dashboard after the test |
+| --- | --- | --- |
+| Claude | 400 uncached input, 600 reads, 25 writes, 80 output | 1,105 classified across four series |
+| Codex | 400 uncached input, 600 reads, 50 output, 30 reasoning, followed by 37 total-only tokens | 51 output including warm-up, 1,118 reported including warm-up, 37 unclassified |
+| agy | 31 inclusive output | 31 with an unknown model |
+
+The [counting rules](../docs/metrics.md#token-consumption) explain why the Codex reported total already includes the 37. The chart uses a five-minute rate estimate. Stat panels show the exact values. Times printed are cumulative elapsed times for sequential checks and include polling delays.
+
+Add `--native` to send four synthetic Claude cumulative streams from a second OpenTelemetry Collector to both input transports. The sender uses a disposable private token and uncompressed protobuf. The exporter keeps observing the matching Claude file for diagnostics. Only native observations contribute to live Claude usage. The script waits for two deliveries per point, then checks the same deltas at every output. Neither mode reads personal sessions or changes any CLI configuration.
