@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Describe the application lockfile, excluding the two independent reader trials.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out=target/delivery
+revision=$(git rev-parse --verify HEAD)
+test "$revision" = "$(cat "$out/REVISION")"
+test "$revision" = "${GITHUB_SHA:-$revision}"
+work=$(mktemp -d)
+trap 'rm -r -- "$work"' EXIT
+cp Cargo.toml Cargo.lock "$work/"
+SYFT_CHECK_FOR_APP_UPDATE=false syft scan "dir:$work" --source-name agent-usage-exporter \
+  --source-version "$revision" -o "cyclonedx-json=$out/sbom.cdx.json"
+
+python3 - <<'PY'
+import hashlib
+import json
+import os
+import subprocess
+import tomllib
+from pathlib import Path
+
+out = Path("target/delivery")
+bom = json.loads((out / "sbom.cdx.json").read_text())
+lock = Path("Cargo.lock").read_bytes()
+expected = {(p["name"], p["version"]) for p in tomllib.loads(lock.decode())["package"]}
+actual = {(p["name"], p["version"]) for p in bom["components"] if "version" in p}
+if not expected <= actual:
+    raise SystemExit("Incomplete application SBOM")
+
+record = {
+    "revision": (out / "REVISION").read_text().strip(),
+    "target": "x86_64-unknown-linux-musl",
+    "rustc": subprocess.check_output(["rustc", "-Vv"], text=True).strip(),
+    "lock_sha256": hashlib.sha256(lock).hexdigest(),
+    "subjects": {
+        name: hashlib.sha256((out / name).read_bytes()).hexdigest()
+        for name in ("ai-exporter-linux-amd64.tar.gz", "ai-exporter-linux-amd64.docker.tar", "sbom.cdx.json")
+    },
+}
+if "GITHUB_RUN_ID" in os.environ:
+    record["workflow"] = os.environ["GITHUB_WORKFLOW_REF"]
+    record["run"] = os.environ["GITHUB_RUN_ID"]
+    record["attempt"] = os.environ["GITHUB_RUN_ATTEMPT"]
+(out / "provenance.json").write_text(json.dumps(record, indent=2) + "\n")
+PY
+cd "$out"
+sha256sum REVISION ai-exporter-linux-amd64.tar.gz ai-exporter-linux-amd64.docker.tar \
+  sbom.cdx.json provenance.json > SHA256SUMS
+sha256sum -c SHA256SUMS

@@ -1,0 +1,79 @@
+name: Exporter
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+  schedule:
+    - cron: '23 7 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    # Branch protection uses this exact check name.
+    name: Verify and package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Audit the application lockfile against RustSec
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/audit.tgz" \
+            https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz
+          echo "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  $RUNNER_TEMP/audit.tgz" | sha256sum -c
+          tar xzf "$RUNNER_TEMP/audit.tgz" -C "$RUNNER_TEMP" --strip-components=1 \
+            cargo-audit-x86_64-unknown-linux-gnu-v0.23.0/cargo-audit
+          "$RUNNER_TEMP/cargo-audit" audit --file Cargo.lock
+
+      - name: Check formatting, lint and replay synthetic usage
+        run: ./ci/verify
+
+      - name: Install Linux packaging tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools skopeo umoci
+
+      - name: Test the static executable and build the Docker archive
+        run: ./ci/package-linux-amd64
+
+      - name: Smoke test the packaged image without networking
+        run: |
+          set -euo pipefail
+          docker load -i target/delivery/ai-exporter-linux-amd64.docker.tar
+          image="localhost/ai-exporter:${GITHUB_SHA:0:12}"
+          test "$(docker image inspect --format '{{.Config.User}}' "$image")" = 65532:65532
+          docker run --rm --network none --read-only "$image" --version
+
+      - name: Record dependency inventory and build provenance
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/syft.tgz" \
+            https://github.com/anchore/syft/releases/download/v1.57.2/syft_1.57.2_linux_amd64.tar.gz
+          echo "ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b  $RUNNER_TEMP/syft.tgz" | sha256sum -c
+          tar xzf "$RUNNER_TEMP/syft.tgz" -C "$RUNNER_TEMP" syft
+          PATH="$RUNNER_TEMP:$PATH" ./ci/build-metadata
+
+      - name: Retain private builds on main and version tags
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ai-exporter-linux-amd64-${{ github.sha }}
+          path: |
+            target/delivery/ai-exporter-linux-amd64.tar.gz
+            target/delivery/ai-exporter-linux-amd64.docker.tar
+            target/delivery/REVISION
+            target/delivery/SHA256SUMS
+            target/delivery/sbom.cdx.json
+            target/delivery/provenance.json
+          if-no-files-found: error
+          retention-days: 14
