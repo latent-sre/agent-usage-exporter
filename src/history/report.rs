@@ -177,6 +177,26 @@ impl Report {
             .bind(scope)
             .fetch_one(&mut *tx)
             .await?;
+        let reasons = if explain {
+            let mut counts = Exclusions::default();
+            let mut last = String::new();
+            loop {
+                let rows:Vec<(String,String)>=sqlx::query_as("SELECT source,checkpoint FROM aue_sources WHERE scope=$1 AND source>$2 ORDER BY source LIMIT 128")
+                    .bind(scope).bind(&last).fetch_all(&mut *tx).await?;
+                if rows.is_empty() {
+                    break;
+                }
+                for (source, checkpoint) in rows {
+                    last = source;
+                    counts.add(&serde_json::from_str::<Checkpoint>(&checkpoint)?.counts);
+                }
+            }
+            Some(
+                serde_json::json!({"rows":counts,"legacy_rows_without_detail":(coverage.0 as u64).saturating_sub(counts.rows())}),
+            )
+        } else {
+            None
+        };
         tx.commit().await?;
         match self.format {
             Format::Json => {
@@ -203,6 +223,9 @@ impl Report {
                         "repeats":coverage.3,"baselines":coverage.4,
                         "last_import":(coverage.5!=0).then_some(coverage.5)
                     },
+                    "lifetime_reconciliation":reasons,
+                    "provenance":"derived_from_observations",
+                    "coverage":if conflicts>0||coverage.1>0||coverage.2>0||bounded&&unknown_time>0{"partial"}else{"selected_inputs"},
                     "sample":sample
                 });
                 Ok(serde_json::to_string(&report)?)

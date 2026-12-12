@@ -112,6 +112,52 @@ fn walk(
     Ok(())
 }
 
+// Keep only bounded reason totals. Historic checkpoints without this field
+// are still readable and previous rows are marked as lacking detail.
+#[derive(Clone, Copy, Serialize, Deserialize, Default)]
+struct Exclusions {
+    invalid_schema: u64,
+    oversize: u64,
+    ambiguous_identity_or_total: u64,
+    outside_attribution_window: u64,
+    initial_snapshot: u64,
+    duplicate_or_superseded: u64,
+    conflicting_evidence: u64,
+    non_usage: u64,
+    accepted: u64,
+}
+impl Exclusions {
+    fn add(&mut self, other: &Self) {
+        self.invalid_schema += other.invalid_schema;
+        self.oversize += other.oversize;
+        self.ambiguous_identity_or_total += other.ambiguous_identity_or_total;
+        self.outside_attribution_window += other.outside_attribution_window;
+        self.initial_snapshot += other.initial_snapshot;
+        self.duplicate_or_superseded += other.duplicate_or_superseded;
+        self.conflicting_evidence += other.conflicting_evidence;
+        self.non_usage += other.non_usage;
+        self.accepted += other.accepted;
+    }
+    fn rows(&self) -> u64 {
+        self.invalid_schema
+            + self.oversize
+            + self.ambiguous_identity_or_total
+            + self.outside_attribution_window
+            + self.initial_snapshot
+            + self.duplicate_or_superseded
+            + self.conflicting_evidence
+            + self.non_usage
+            + self.accepted
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct Checkpoint {
+    #[serde(flatten)]
+    cursor: reader::Cursor,
+    #[serde(default)]
+    counts: Exclusions,
+}
+
 #[derive(Serialize, Default)]
 struct Summary {
     files: u64,
@@ -220,6 +266,7 @@ impl Import {
                     &source.id(),
                 ],
             ));
+            let mut counts = Exclusions::default();
             if let Some(db) = &mut store {
                 let cursor: Option<String> = sqlx::query_scalar(
                     "SELECT checkpoint FROM aue_sources WHERE scope=$1 AND source=$2",
@@ -229,7 +276,9 @@ impl Import {
                 .fetch_optional(&mut db.db)
                 .await?;
                 if let Some(c) = cursor {
-                    source.resume(serde_json::from_str(&c)?)
+                    let saved: Checkpoint = serde_json::from_str(&c)?;
+                    counts = saved.counts;
+                    source.resume(saved.cursor)
                 }
             }
             summary.files += 1;
@@ -263,13 +312,19 @@ impl Import {
                 summary.invalid += invalid;
                 summary.baselines += baselines;
                 summary.repeats += batch.duplicates;
-                summary.ignored += batch.rows.saturating_sub(
+                let ignored = batch.rows.saturating_sub(
                     batch.usage.len() as u64
                         + batch.ambiguous
                         + invalid
                         + baselines
                         + batch.duplicates,
                 );
+                summary.ignored += ignored;
+                counts.non_usage += ignored;
+                counts.invalid_schema += batch.invalid;
+                counts.oversize += batch.huge;
+                counts.ambiguous_identity_or_total += batch.ambiguous;
+                counts.initial_snapshot += batch.baselines;
                 if bounded {
                     let before = batch.usage.len();
                     batch.usage.retain(|(u, _)| {
@@ -281,6 +336,7 @@ impl Import {
                     });
                     let held = (before - batch.usage.len()) as u64;
                     summary.outside_window += held;
+                    counts.outside_attribution_window += held;
                     batch.ambiguous += held;
                 }
                 if batch.rows == 0 && done {
@@ -308,20 +364,32 @@ impl Import {
                             workload: u.workload,
                         };
                         match writer.apply(&hex(u.id), 1, &fact).await? {
-                            Applied::New => summary.accepted += 1,
-                            Applied::Conflict => summary.conflicts += 1,
+                            Applied::New => {
+                                summary.accepted += 1;
+                                counts.accepted += 1
+                            }
+                            Applied::Conflict => {
+                                summary.conflicts += 1;
+                                counts.conflicting_evidence += 1
+                            }
                             _ => {
                                 repeats += 1;
                                 summary.repeats += 1;
                             }
                         }
                     }
+                    counts.duplicate_or_superseded += repeats;
+                    let checkpoint = Checkpoint {
+                        cursor: cursor.clone(),
+                        counts,
+                    };
+                    let encoded = serde_json::to_string(&checkpoint)?;
                     sqlx::query("INSERT INTO aue_sources VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
                         ON CONFLICT(scope,source) DO UPDATE SET checkpoint=excluded.checkpoint,
                         scanned=aue_sources.scanned+excluded.scanned,invalid=aue_sources.invalid+excluded.invalid,
                         ambiguous=aue_sources.ambiguous+excluded.ambiguous,repeats=aue_sources.repeats+excluded.repeats,
                         baselines=aue_sources.baselines+excluded.baselines,updated=excluded.updated")
-                        .bind(writer.scope).bind(&id).bind(serde_json::to_string(&cursor)?)
+                        .bind(writer.scope).bind(&id).bind(encoded)
                         .bind(batch.rows as i64).bind(invalid as i64).bind(batch.ambiguous as i64)
                         .bind(repeats as i64).bind(baselines as i64).bind(crate::now() as i64).execute(&mut *writer.tx).await?;
                     writer.commit().await?;
