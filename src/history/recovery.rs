@@ -1,0 +1,349 @@
+//! Scope-aware reconciliation and consistent local snapshots. Only normalized
+//! revisions cross store boundaries. Keep local checkpoints and receipts local.
+use super::*;
+use sqlx::{Any, Connection, Transaction};
+use std::{fs::File, os::unix::fs::OpenOptionsExt};
+use store::Store;
+
+#[derive(Default, Serialize, PartialEq)]
+struct Manifest {
+    events: u64,
+    revisions: u64,
+    conflicts: u64,
+    deletions: u64,
+    tokens: u64,
+    pending: i64,
+    digest: String,
+}
+type Revision = (String, i64, String, String);
+
+async fn snapshot(store: &mut Store, shared: bool) -> Result<Transaction<'_, Any>> {
+    let mut tx = store.db.begin().await?;
+    if shared {
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        let status: String = sqlx::query_scalar("PRAGMA quick_check")
+            .fetch_one(&mut *tx)
+            .await?;
+        if status != "ok" {
+            return Err("invalid database".into());
+        }
+    }
+    Ok(tx)
+}
+async fn page(
+    tx: &mut Transaction<'_, Any>,
+    scope: &str,
+    after: &(String, i64, String),
+) -> Result<Vec<Revision>> {
+    Ok(sqlx::query_as("SELECT event_id,revision,digest,payload FROM aue_revisions
+        WHERE scope=$1 AND (event_id,revision,digest)>($2,$3,$4) ORDER BY event_id,revision,digest LIMIT 256")
+        .bind(scope).bind(&after.0).bind(after.1).bind(&after.2).fetch_all(&mut **tx).await?)
+}
+fn check_fact(secret: &Key, row: &Revision) -> Result<Fact> {
+    let (id, rev, digest, payload) = row;
+    if *rev < 1 || store::fingerprint(secret, id, *rev, payload) != *digest {
+        return Err("invalid fingerprint".into());
+    }
+    let fact: Fact = serde_json::from_str(payload)?;
+    if fact.parser != 1 || serde_json::to_string(&fact)? != *payload {
+        return Err("unknown payload".into());
+    }
+    Ok(fact)
+}
+
+async fn verify(store: &mut Store, shared: bool) -> Result<Manifest> {
+    let mut result = Manifest::default();
+    let mut checksum = blake3::Hasher::new_keyed(&store.secret);
+    let scope = store.scope.clone();
+    let secret = store.secret;
+    let mut tx = snapshot(store, shared).await?;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM aue_scopes WHERE scope=$1")
+        .bind(&scope)
+        .fetch_one(&mut *tx)
+        .await?;
+    if count != 1 {
+        return Err("unknown scope".into());
+    }
+    let mut after = Default::default();
+    let mut distinct = 0;
+    loop {
+        let rows = page(&mut tx, &scope, &after).await?;
+        if rows.is_empty() {
+            break;
+        }
+        for row in rows {
+            check_fact(&secret, &row)?;
+            if row.0 != after.0 {
+                distinct += 1;
+            }
+            checksum.update(row.2.as_bytes());
+            after = (row.0, row.1, row.2);
+            result.revisions += 1;
+        }
+    }
+    let mut cursor = String::new();
+    loop {
+        let rows:Vec<(String,i64,String,String,i64,i64)>=sqlx::query_as(
+            "SELECT e.event_id,e.revision,e.digest,e.payload,e.conflicted,e.deleted FROM aue_events e
+             JOIN aue_revisions r ON e.scope=r.scope AND e.event_id=r.event_id AND e.revision=r.revision AND e.digest=r.digest
+             WHERE e.scope=$1 AND e.event_id>$2 ORDER BY e.event_id LIMIT 256")
+            .bind(&scope).bind(&cursor).fetch_all(&mut *tx).await?;
+        if rows.is_empty() {
+            break;
+        }
+        for (id, rev, digest, payload, conflict, deleted) in rows {
+            cursor.clone_from(&id);
+            checksum.update(digest.as_bytes());
+            checksum.update(&conflict.to_le_bytes());
+            let fact = check_fact(&secret, &(id, rev, digest, payload))?;
+            if fact.deleted != (deleted != 0) {
+                return Err("deletion mismatch".into());
+            }
+            if deleted != 0 {
+                result.deletions += 1;
+                continue;
+            }
+            if conflict != 0 {
+                result.conflicts += 1;
+                continue;
+            }
+            result.events += 1;
+            let n = fact.tokens.reported.unwrap_or_else(|| {
+                fact.tokens
+                    .classified()
+                    .iter()
+                    .filter_map(|(_, n)| *n)
+                    .sum()
+            });
+            result.tokens = result.tokens.checked_add(n).ok_or("overflow")?;
+        }
+    }
+    if distinct != result.events + result.conflicts + result.deletions {
+        return Err("incomplete projection".into());
+    }
+    let missing:i64=sqlx::query_scalar("SELECT COUNT(*) FROM aue_outbox q WHERE q.scope=$1 AND NOT EXISTS
+        (SELECT 1 FROM aue_revisions r WHERE q.scope=r.scope AND q.event_id=r.event_id AND q.revision=r.revision AND q.digest=r.digest)")
+        .bind(&scope).fetch_one(&mut *tx).await?;
+    if missing != 0 {
+        return Err("missing pending revisions".into());
+    }
+    result.pending = sqlx::query_scalar("SELECT COUNT(*) FROM aue_outbox WHERE scope=$1")
+        .bind(&scope)
+        .fetch_one(&mut *tx)
+        .await?;
+    result.digest = checksum.finalize().to_hex().to_string();
+    tx.commit().await?;
+    Ok(result)
+}
+
+impl Storage {
+    pub async fn verify(self) -> Result<()> {
+        let mut store = self.connect(false, false).await?;
+        println!(
+            "{}",
+            serde_json::to_string(
+                &verify(&mut store, self.postgres_file.is_some() && !self.hybrid).await?
+            )?
+        );
+        Ok(())
+    }
+}
+
+#[derive(clap::Args)]
+pub struct Backup {
+    #[command(flatten)]
+    storage: Storage,
+    /// New private directory. No existing files are replaced.
+    #[arg(long)]
+    to: PathBuf,
+}
+impl Backup {
+    pub async fn run(self) -> Result<()> {
+        if self.storage.postgres_file.is_some() && !self.storage.hybrid {
+            return Err("local history required".into());
+        }
+        let mut source = self.storage.connect(false, false).await?;
+        let expected = verify(&mut source, false).await?;
+        let lock = crate::state::private_directory(&self.to)?;
+        if std::fs::read_dir(&self.to)?.next().is_some() {
+            return Err("destination not empty".into());
+        }
+        let out = self.to.canonicalize()?.join("ledger.sqlite");
+        let file = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&out)?;
+        sqlx::query("VACUUM INTO $1")
+            .bind(out.to_str().ok_or("path")?)
+            .execute(&mut source.db)
+            .await?;
+        file.sync_all()?;
+        let key = self.storage.history_dir.join("local.key");
+        if key.try_exists()? {
+            let mut dest = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(self.to.join("local.key"))?;
+            std::io::copy(&mut reader::open(&key)?, &mut dest)?;
+            dest.sync_all()?;
+        }
+        lock.sync_all()?;
+        drop(lock);
+        let storage = Storage {
+            history_dir: self.to,
+            ..self.storage
+        };
+        let mut scratch = storage.connect(false, false).await?;
+        if verify(&mut scratch, false).await? != expected {
+            return Err("backup mismatch".into());
+        }
+        println!("{}", serde_json::to_string(&expected)?);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Destination {
+    Postgres,
+    Sqlite,
+}
+#[derive(clap::Args)]
+pub struct Migrate {
+    #[command(flatten)]
+    storage: Storage,
+    /// The other store is the source. Only the selected account is copied.
+    #[arg(long, value_enum, requires = "postgres_file")]
+    to: Destination,
+    /// Default is a read-only source inventory.
+    #[arg(long)]
+    apply: bool,
+}
+impl Migrate {
+    pub async fn run(mut self) -> Result<()> {
+        let to_pg = matches!(self.to, Destination::Postgres);
+        self.storage.hybrid = true;
+        let mut source = self.storage.connect(!to_pg, false).await?;
+        let expected = verify(&mut source, !to_pg).await?;
+        if !self.apply {
+            println!("{}", serde_json::json!({"applied":false,"source":expected}));
+            return Ok(());
+        }
+        let mut dest = self.storage.open(to_pg).await?;
+        if dest.scope != source.scope {
+            return Err("scope mismatch".into());
+        }
+        dest.enqueue = false;
+        let scope = source.scope.clone();
+        let secret = source.secret;
+        let mut tx = snapshot(&mut source, !to_pg).await?;
+        let mut after = Default::default();
+        loop {
+            let rows = page(&mut tx, &scope, &after).await?;
+            if rows.is_empty() {
+                break;
+            }
+            let mut w = dest.writer().await?;
+            for row in rows {
+                let fact = check_fact(&secret, &row)?;
+                w.apply(&row.0, row.1, &fact).await?;
+                after = (row.0, row.1, row.2);
+            }
+            w.tx.commit().await?;
+        }
+        tx.commit().await?;
+        let actual = verify(&mut dest, to_pg).await?;
+        let matched = actual.digest == expected.digest && actual.tokens == expected.tokens;
+        println!(
+            "{}",
+            serde_json::json!({"applied":true,"matched":matched,"source":expected,"destination":actual})
+        );
+        if !matched {
+            return Err("discrepancy".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(clap::Args)]
+pub struct Retention {
+    #[command(flatten)]
+    storage: Storage,
+    /// Remove observed usage strictly before this UTC date. Undated history is retained.
+    #[arg(long)]
+    before: jiff::civil::Date,
+    /// Restrict the operation to one operator-assigned project.
+    #[arg(long)]
+    project: Option<String>,
+    /// Persist suppression markers and discard superseded local revisions.
+    #[arg(long)]
+    apply: bool,
+}
+impl Retention {
+    pub async fn run(self) -> Result<()> {
+        let cutoff = self
+            .before
+            .at(0, 0, 0, 0)
+            .in_tz("UTC")?
+            .timestamp()
+            .as_second();
+        let mut store = self.storage.open(false).await?;
+        let project = self
+            .project
+            .map(|s| hex(key(&store.secret, &[b"project", s.as_bytes()])));
+        let mut writer = store.writer().await?;
+        let mut cursor = String::new();
+        let mut eligible = 0;
+        let mut held = 0;
+        let mut removed = 0;
+        loop {
+            let rows:Vec<(String,i64,String,i64)>=sqlx::query_as(
+                "SELECT e.event_id,e.revision,e.payload,(SELECT COUNT(*) FROM aue_outbox o WHERE o.scope=e.scope AND o.event_id=e.event_id)
+                FROM aue_events e WHERE e.scope=$1 AND e.happened<$2 AND e.deleted=0 AND e.event_id>$3 ORDER BY e.event_id LIMIT 256")
+                .bind(writer.scope).bind(cutoff).bind(&cursor).fetch_all(&mut *writer.tx).await?;
+            if rows.is_empty() {
+                break;
+            }
+            for (id, revision, payload, pending) in rows {
+                cursor = id;
+                let mut fact: Fact = serde_json::from_str(&payload)?;
+                if project.is_some() && fact.project != project {
+                    continue;
+                }
+                if pending > 0 {
+                    held += 1;
+                    continue;
+                }
+                eligible += 1;
+                if self.apply {
+                    fact.suppress();
+                    let next = revision.checked_add(1).ok_or("revision")?;
+                    writer.apply(&cursor, next, &fact).await?;
+                    removed += sqlx::query(
+                        "DELETE FROM aue_revisions WHERE scope=$1 AND event_id=$2 AND revision<$3",
+                    )
+                    .bind(writer.scope)
+                    .bind(&cursor)
+                    .bind(next)
+                    .execute(&mut *writer.tx)
+                    .await?
+                    .rows_affected();
+                }
+            }
+        }
+        if self.apply {
+            writer.tx.commit().await?
+        } else {
+            writer.tx.rollback().await?
+        }
+        println!(
+            "{}",
+            serde_json::json!({"eligible":eligible,"held_pending":held,"applied":self.apply,"discarded_revisions":removed})
+        );
+        Ok(())
+    }
+}

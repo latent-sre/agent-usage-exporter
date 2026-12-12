@@ -48,3 +48,22 @@ The v1 receipt binds account, installation, sequence and a keyed digest covering
 ## Compatibility
 
 The [SQLx dependency trial](../trials/compatibility/README.md) informed the SQLite, PostgreSQL and Rustls features. Both drivers run the same SQLx 0.9.1 transactions via the runtime-selected driver. Jiff 1.1.1 supplies calendar conversions and a bundled time zone database for scratch images. The trust data license ships inside the binary and can be read with `ai-exporter trust-data-license`. The [license policy](../deny.toml) restricts additional permissions to the specific PostgreSQL TLS dependencies. These dependency decisions do not assign a project license.
+
+## Recovery commands
+
+Use the same scope and storage options on each invocation. Keep the verification digest private. It binds the selected account's ordered normalized revisions and current projection. `verify` checks keyed fingerprints, linked pending records, event and revision counts and SQLite's quick check. It cannot infer missing files or identify records that never reached this store. A backup of local history covers **all** accounts in the directory, including anonymous data, local key, pending deliveries and checkpoints. Verification compares the selected scope. An external key file needs its own separate protected backup.
+
+```sh
+ai-exporter verify
+ai-exporter backup --to saved
+ai-exporter restore --history-dir saved --to scratch
+ai-exporter verify --history-dir scratch
+```
+
+The [SQLite snapshot](https://sqlite.org/lang_vacuum.html) uses a separate private directory. Restore also requires an empty destination. Discard an interrupted destination after confirming the original is safe. Never run a restored writer against a live destination before comparing newer revisions, receipts and suppression markers. Keep retained sources, keys and the old database until the entire recovery has passed.
+
+For a selected shared account, specify both the local directory and the PostgreSQL connection, key and installation options described above. Stop concurrent writers. `migrate --to postgres` previews the local inventory and `migrate --to sqlite` previews the shared selection. Pass `--apply` only after checking scope, space, backups and compatibility. This copies normalized event revisions in replayable batches of 256. Repeating a copy can repair missing remote revisions after a restore. The command compares the resulting usage and revision manifest. A mismatch exits unsuccessfully and leaves any already committed batches available for reconciliation. There is no automatic cutover.
+
+Migration does not move local source cursors, scanner diagnostics, queues or transport receipts. Drain the original hybrid queue with `sync` even after a successful copy. Keep the original writer stopped when switching. For rollback, reconcile new destination writes before switching back. Reconcile suppression markers before resuming imports from disconnected machines. Full recovery requires evidence that has not expired.
+
+`retention --before 2026-03-09 --project example` counts eligible dated events in the selected scope before UTC midnight. Omitting the project selects the entire scope. `--apply` discards superseded local normalized revisions for those events and preserves a keyed suppression revision. Pending and undated records are held. Hybrid delivery propagates logical suppression, while prior remote evidence and backups require their own retention policy. SQLite can reuse freed pages. The operation does not guarantee physical erasure, release space to the filesystem or prevent first-time imports of previously unseen events.
