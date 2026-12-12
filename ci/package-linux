@@ -22,6 +22,7 @@ fi
 
 revision=$(git rev-parse --verify HEAD)
 binary="$CARGO_TARGET_DIR/$target/release/ai-exporter"
+./ci/check-paths "$binary"
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
 out="$CARGO_TARGET_DIR/delivery/$arch"
@@ -31,6 +32,7 @@ mkdir -p "$out"
 install -m 755 "$binary" "$work/ai-exporter"
 tar --owner=0 --group=0 --mtime=@0 -cf "$work/layer.tar" -C "$work" ai-exporter
 gzip -n -c "$work/layer.tar" > "$out/ai-exporter-linux-$arch.tar.gz"
+tar -xOzf "$out/ai-exporter-linux-$arch.tar.gz" ai-exporter | cmp - "$binary"
 image="$work/oci:preview"
 umoci init --layout "$work/oci"
 umoci new --image "$image"
