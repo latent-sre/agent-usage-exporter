@@ -37,7 +37,11 @@ fn walk(path: &Path, directory: bool) -> io::Result<File> {
         if part == Component::ParentDir {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let flags = if directory || parts.peek().is_some() {
+        let flags = if parts.peek().is_some() {
+            // Traverse a search-only parent without listing it. DIRECTORY
+            // rejects a symlink descriptor even with PATH and NOFOLLOW.
+            OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY
+        } else if directory {
             flags | OFlags::DIRECTORY
         } else {
             flags
