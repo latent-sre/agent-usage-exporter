@@ -38,6 +38,7 @@ Use bounded agent, model, tool, reason, state and destination values. Use a cata
 | Example | Kind | Source and meaning |
 | --- | --- | --- |
 | `ai_tokens_total{agent="claude",model="demo",type="output"} 80` | C | Verified disjoint token contributions. Start with output, then add the categories below |
+| `ai_included_tokens_total{agent="codex",model="demo",type="cache_read"} 600` | C | Native cache read, cache write or reasoning subtotal. Never add to classified usage |
 | `ai_reported_tokens_total{agent="codex",model="demo"} 1080` | C | Total explicitly supplied by the source, converted from running totals where necessary. Independent cross-check |
 | `ai_unclassified_tokens_total{agent="codex",model="demo"} 37` | C | Known tokens with no safe allocation. Includes total-only events and verified residuals |
 
@@ -52,6 +53,8 @@ For example, 1,000 input including 600 cache reads and 80 output including 30 re
 | Claude assistant usage | The [uncached input and cache fields](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) are disjoint. Use `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens` and `output_tokens`. Never add nested cache lifetime subtotals again. Output and both request identifiers are required |
 | Claude native | Map [token counter](https://code.claude.com/docs/en/monitoring-usage) types `input`, `cacheRead`, `cacheCreation` and `output` to `input`, `cache_read`, `cache_write` and `output`. Each stream has its own baseline |
 | Codex session | Subtract adjacent compatible [running totals](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs) before splitting cached input and reasoning from their parents. When a subtotal is missing, emit the corresponding inclusive side. Use inclusive input for ambiguous cache writes. Do not add `last_token_usage` |
+| Codex native | [Per-model turn histograms](https://github.com/openai/codex/blob/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/core/src/state/turn_token_usage.rs) use `codex.turn.token_usage`, [empty unit](https://github.com/openai/codex/blob/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/otel/src/metrics/client.rs) and `token_type`. Sum input and output separately as inclusive quantities. Report total independently. Track cached input, cache writes and reasoning as subtotals. Histogram count cannot establish a turn count. Independent intervals cannot prove a residual |
+| Generic OTLP | [GenAI conventions at 203e363](https://github.com/open-telemetry/semantic-conventions-genai/blob/203e363943bd35b0f1d32cc9ba8bc17bb64b181d/docs/gen-ai/gen-ai-token-metrics.md) define monotonic `gen_ai.client.inference.usage.*` counters in `{token}`. Accept inclusive input and output and the three separate subtotals. Reject per-operation histograms and legacy names to prevent overlap |
 | agy transcript | Only `output_inclusive` is verified. The transcript cache and input relationship remains unresolved |
 
 A Codex `total_tokens` delta independently increments `ai_reported_tokens_total`. Any positive remainder after subtracting the disjoint classified deltas increments `ai_unclassified_tokens_total` and counts one live unclassified record. A total-only interval contributes entirely to that remainder. A field that reappears needs another reading before it can contribute a delta. This avoids reclassifying usage already counted during the gap. Missing reported totals can reduce coverage, so compare counters only for matching intervals. Regressions, impossible splits and negative remainders count as discrepancies and leave the previous accepted baseline intact.
@@ -129,6 +132,7 @@ A point is one numeric or histogram data point. Keep request, point and retry co
 | `ai_otlp_receiver_requests_total{transport="grpc"} 10` | C | Incoming HTTP/protobuf or gRPC export requests |
 | `ai_otlp_duplicate_points_total{transport="grpc"} 1` | C | Identified replayed points |
 | `ai_otlp_out_of_order_points_total{transport="grpc"} 2` | C | Older points received after newer ones |
+| `ai_otlp_interval_gaps_total{transport="http"} 1` | C | New accepted interval starts after the end of the prior interval. Missing volume is unknown |
 | `ai_otlp_temporality_conversions_total{direction="delta_to_cumulative"} 8` | C | Converted points by direction |
 
 Use the receiver rejection series with `source="otlp"` for OTLP rejection totals. Record a downstream partial rejection as a destination error and count permanently rejected points as drops. Do not retry accepted points. Count ambiguous delivery separately from confirmed loss.

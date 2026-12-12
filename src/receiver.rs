@@ -1,11 +1,11 @@
-//! Authenticated loopback Claude output sums. Both transports share stream state.
+//! Authenticated loopback token metrics. Both transports share stream state.
 //! No raw resources or point attributes survive a request.
 use crate::{
     Result,
     access::Bearer,
+    mapping::{Interval, Kind, Mapping, Observation},
     metrics::Metrics,
-    provider::{Agent, Key, Model, Usage, key},
-    tokens::Tokens,
+    provider::{Key, Usage},
 };
 use axum::{Router, body::to_bytes, extract::Request, http::StatusCode, routing::post};
 use opentelemetry::{
@@ -18,10 +18,7 @@ use opentelemetry_proto::tonic::{
         ExportMetricsServiceResponse as Ack,
         metrics_service_server::{MetricsService, MetricsServiceServer},
     },
-    common::v1::any_value::Value::StringValue,
-    metrics::v1::{
-        AggregationTemporality as Temp, NumberDataPoint, metric::Data, number_data_point::Value,
-    },
+    metrics::v1::{AggregationTemporality as Temp, metric::Data},
 };
 use prost::Message;
 use std::{
@@ -42,15 +39,8 @@ fn nanos() -> u64 {
         .as_nanos() as u64
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct Interval {
-    start: u64,
-    end: u64,
-    value: u64,
-    temporality: Temp,
-}
 enum Outcome {
-    Credit(u64),
+    Credit(u64, bool),
     Duplicate,
     Older,
     Invalid,
@@ -83,20 +73,31 @@ fn advance(streams: &mut HashMap<Key, Interval>, id: Key, next: Interval, starte
         (Temp::Cumulative, Some(old))
             if old.temporality == Temp::Cumulative
                 && old.start == next.start
-                && old.value <= next.value =>
+                && old.value <= next.value
+                && match (old.distribution, next.distribution) {
+                    (Some((bounds, count)), Some((next_bounds, next_count))) => {
+                        bounds == next_bounds
+                            && (next_count > count
+                                || next_count == count && next.value == old.value)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                } =>
         {
             next.value - old.value
         }
         (Temp::Cumulative, old) if old.is_none_or(|p| next.start >= p.end) => 0,
         _ => return Outcome::Invalid,
     };
+    let gap = previous.is_some_and(|p| next.start > p.end);
     streams.insert(id, next);
-    Outcome::Credit(delta)
+    Outcome::Credit(delta, gap)
 }
 
 struct Inner {
     secret: Key,
     auth: Bearer,
+    mapping: Mapping,
     started: u64,
     streams: Mutex<HashMap<Key, Interval>>,
     metrics: Arc<Metrics>,
@@ -104,6 +105,8 @@ struct Inner {
     rejected: Counter<u64>,
     duplicates: Counter<u64>,
     older: Counter<u64>,
+    gaps: Counter<u64>,
+    subtotals: Counter<u64>,
     requests: Counter<u64>,
     permits: Semaphore,
 }
@@ -111,17 +114,32 @@ struct Inner {
 struct Receiver(Arc<Inner>);
 
 impl Receiver {
-    fn new(auth: Bearer, secret: Key, meter: &Meter, metrics: Arc<Metrics>) -> Self {
+    fn new(
+        mapping: Mapping,
+        auth: Bearer,
+        secret: Key,
+        meter: &Meter,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         let count = |name| meter.u64_counter(name).with_unit("{point}").build();
         Self(Arc::new(Inner {
             secret,
             auth,
+            mapping,
             started: nanos(),
             streams: Mutex::default(),
             metrics,
             received: count("ai_exporter_metrics_received"),
             rejected: count("ai_exporter_metrics_rejected"),
             duplicates: count("ai_otlp_duplicate_points"),
+            gaps: meter
+                .u64_counter("ai_otlp_interval_gaps")
+                .with_unit("{gap}")
+                .build(),
+            subtotals: meter
+                .u64_counter("ai_included_tokens")
+                .with_unit("{token}")
+                .build(),
             older: count("ai_otlp_out_of_order_points"),
             requests: meter
                 .u64_counter("ai_otlp_receiver_requests")
@@ -133,72 +151,47 @@ impl Receiver {
     fn authorized(&self, value: Option<&[u8]>) -> bool {
         self.0.auth.accepts(value)
     }
-    fn point(&self, p: &NumberDataPoint, temporality: Temp) -> Outcome {
-        if p.flags != 0 || p.attributes.len() > 32 {
-            return Outcome::Invalid;
-        }
-        let mut fields = [None; 5];
-        for attr in &p.attributes {
-            let slot = match attr.key.as_str() {
-                "session.id" => 0,
-                "model" => 1,
-                "type" => 2,
-                "query_source" => 3,
-                "effort" => 4,
-                _ => continue,
-            };
-            let Some(StringValue(s)) = attr.value.as_ref().and_then(|v| v.value.as_ref()) else {
-                return Outcome::Invalid;
-            };
-            if s.trim().is_empty() || s.len() > 256 || fields[slot].replace(s.as_str()).is_some() {
-                return Outcome::Invalid;
-            }
-        }
-        if fields[0].is_none() {
-            return Outcome::Invalid;
-        }
-        let Some(kind) = fields[2] else {
+    fn point(&self, observation: Option<Observation>) -> Outcome {
+        let Some(Observation {
+            id,
+            model,
+            kind,
+            interval,
+        }) = observation
+        else {
             return Outcome::Invalid;
         };
-        let mut tokens = Tokens::default();
-        let Some(field) = tokens.claude_field(kind) else {
-            return Outcome::Invalid;
-        };
-        let model = Model::parse(fields[1]);
-        let id = key(&self.0.secret, &fields.map(|s| s.unwrap_or("").as_bytes()));
-        let value = match p.value {
-            Some(Value::AsInt(v)) if v >= 0 && v <= u32::MAX.into() => v as u64,
-            Some(Value::AsDouble(v)) if v >= 0. && v <= u32::MAX.into() && v.fract() == 0. => {
-                v as u64
-            }
-            _ => return Outcome::Invalid,
-        };
-        let interval = Interval {
-            start: p.start_time_unix_nano,
-            end: p.time_unix_nano,
-            value,
-            temporality,
-        };
+        let agent = self.0.mapping.agent();
         let Ok(mut streams) = self.0.streams.lock() else {
             return Outcome::Invalid;
         };
         let result = advance(&mut streams, id, interval, self.0.started);
-        if let Outcome::Credit(value) = result {
-            *field = Some(value);
-            self.0.metrics.feature(Agent::Claude, "tokens", true);
-            self.0.metrics.feature(Agent::Claude, "native_otlp", true);
-            self.0.metrics.supported(Agent::Claude, "tokens");
-            self.0.metrics.supported(Agent::Claude, "native_otlp");
-            self.0.metrics.usage(
-                Agent::Claude,
-                &Usage {
-                    id,
-                    model,
-                    tokens,
-                    time: Some((interval.end / 1_000_000_000) as i64),
-                },
-                true,
-            )
+        if let Outcome::Credit(value, _) = result {
+            for feature in ["tokens", "native_otlp"] {
+                self.0.metrics.feature(agent, feature, true);
+                self.0.metrics.supported(agent, feature);
+            }
+            if let Kind::Subtotal(name) = kind {
+                self.0.subtotals.add(
+                    value,
+                    &[
+                        KeyValue::new("agent", agent.name()),
+                        KeyValue::new("model", model.name()),
+                        KeyValue::new("type", name),
+                    ],
+                );
+            } else {
+                self.0.metrics.usage(
+                    agent,
+                    &Usage {
+                        id,
+                        model,
+                        tokens: kind.tokens(value),
+                        time: Some((interval.end / 1_000_000_000) as i64),
+                    },
+                    true,
+                )
+            }
         }
         result
     }
@@ -222,28 +215,46 @@ impl Receiver {
                 None => 0,
             } as u64;
             received += n;
-            let Some(Data::Sum(sum)) = &m.data else {
-                rejected += n;
-                continue;
-            };
-            if !sum.is_monotonic
-                || m.name != "claude_code.token.usage"
-                || m.unit != "tokens"
-                || received > 512
-            {
+            if received > 512 {
                 rejected += n;
                 continue;
             }
-            for p in &sum.data_points {
-                match self.point(p, sum.aggregation_temporality()) {
-                    Outcome::Credit(_) => {}
-                    Outcome::Duplicate => self.0.duplicates.add(1, &labels),
-                    Outcome::Older => {
-                        self.0.older.add(1, &labels);
-                        rejected += 1
-                    }
-                    Outcome::Invalid => rejected += 1,
+            let mut process = |p| match self.point(p) {
+                Outcome::Credit(_, true) => self.0.gaps.add(1, &labels),
+                Outcome::Credit(_, false) => {}
+                Outcome::Duplicate => self.0.duplicates.add(1, &labels),
+                Outcome::Older => {
+                    self.0.older.add(1, &labels);
+                    rejected += 1
                 }
+                Outcome::Invalid => rejected += 1,
+            };
+            let mapper = self.0.mapping;
+            let secret = &self.0.secret;
+            match &m.data {
+                Some(Data::Sum(s)) if s.is_monotonic => {
+                    for p in &s.data_points {
+                        process(mapper.sum(
+                            secret,
+                            &m.name,
+                            &m.unit,
+                            p,
+                            s.aggregation_temporality(),
+                        ));
+                    }
+                }
+                Some(Data::Histogram(h)) => {
+                    for p in &h.data_points {
+                        process(mapper.histogram(
+                            secret,
+                            &m.name,
+                            &m.unit,
+                            p,
+                            h.aggregation_temporality(),
+                        ));
+                    }
+                }
+                _ => rejected += n,
             }
         }
         self.0
@@ -317,13 +328,14 @@ impl MetricsService for Receiver {
 }
 pub async fn start(
     ports: [Option<u16>; 2],
+    mapping: Mapping,
     token: Bearer,
     secret: Key,
     meter: &Meter,
     metrics: Arc<Metrics>,
     tasks: &mut JoinSet<()>,
 ) -> Result<()> {
-    let receiver = Receiver::new(token, secret, meter, metrics);
+    let receiver = Receiver::new(mapping, token, secret, meter, metrics);
     if let Some(port) = ports[0] {
         let listener = TcpListener::bind(("127.0.0.1", port)).await?;
         let handler = receiver.clone();
