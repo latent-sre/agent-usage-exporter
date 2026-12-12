@@ -112,6 +112,8 @@ pub struct Totals {
 // Flattening the snapshot keeps old output-only checkpoints readable.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Baseline {
+    #[serde(default)]
+    pub observed: Option<i64>,
     #[serde(flatten)]
     pub last: Totals,
     #[serde(default)]
@@ -119,12 +121,16 @@ pub struct Baseline {
 }
 
 impl Baseline {
-    pub fn new(last: Totals) -> Self {
-        Self { last, high: last }
+    pub fn new(last: Totals, observed: Option<i64>) -> Self {
+        Self {
+            last,
+            high: last,
+            observed,
+        }
     }
 
-    pub fn advance(&mut self, next: Totals) -> Result<Tokens, Failure> {
-        let observed = |previous: Option<u64>, current: Option<u64>| {
+    pub fn advance(&mut self, next: Totals, observed: Option<i64>) -> Result<Tokens, Failure> {
+        let watermark = |previous: Option<u64>, current: Option<u64>| {
             if current.zip(previous).is_some_and(|(n, old)| n < old) {
                 Err(Failure::Ambiguous)
             } else {
@@ -133,25 +139,29 @@ impl Baseline {
         };
         let h = self.high;
         let high = Totals {
-            input_tokens: observed(h.input_tokens, next.input_tokens)?,
-            cached_input_tokens: observed(h.cached_input_tokens, next.cached_input_tokens)?,
-            cache_write_input_tokens: observed(
+            input_tokens: watermark(h.input_tokens, next.input_tokens)?,
+            cached_input_tokens: watermark(h.cached_input_tokens, next.cached_input_tokens)?,
+            cache_write_input_tokens: watermark(
                 h.cache_write_input_tokens,
                 next.cache_write_input_tokens,
             )?,
-            output_tokens: observed(
+            output_tokens: watermark(
                 h.output_tokens.or(self.last.output_tokens),
                 next.output_tokens,
             )?,
-            reasoning_output_tokens: observed(
+            reasoning_output_tokens: watermark(
                 h.reasoning_output_tokens
                     .or(self.last.reasoning_output_tokens),
                 next.reasoning_output_tokens,
             )?,
-            total_tokens: observed(h.total_tokens, next.total_tokens)?,
+            total_tokens: watermark(h.total_tokens, next.total_tokens)?,
         };
         let tokens = next.difference(self.last)?;
-        *self = Self { last: next, high };
+        *self = Self {
+            last: next,
+            high,
+            observed,
+        };
         Ok(tokens)
     }
 }

@@ -73,14 +73,27 @@ pub struct Context {
     pub previous: Option<Baseline>,
     fork: bool,
     #[serde(default)]
+    child_after: Option<u64>,
+    #[serde(default)]
     pub version: Option<String>,
 }
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Workload {
+    Fork,
+    Sidechain,
+    Interactive,
+    Headless,
+}
+
 pub struct Usage {
+    pub interval_start: Option<i64>,
+    pub workload: Option<Workload>,
     pub id: Key,
     pub model: Model,
     pub tokens: Tokens,
     pub time: Option<i64>,
-    pub span: Option<crate::tokens::Span>,
+    pub span: Option<Box<crate::tokens::Span>>,
 }
 pub enum Failure {
     Invalid,
@@ -105,6 +118,8 @@ pub enum Record {
 
 #[derive(Deserialize)]
 struct Claude {
+    #[serde(rename = "isSidechain")]
+    sidechain: Option<bool>,
     #[serde(rename = "requestId")]
     request: Option<String>,
     message: Message,
@@ -164,6 +179,8 @@ impl Context {
                 let message = identity(c.message.id.as_deref()).ok_or(Failure::Ambiguous)?;
                 Usage {
                     span: None,
+                    interval_start: None,
+                    workload: c.sidechain.filter(|v| *v).map(|_| Workload::Sidechain),
                     id: key(secret, &[b"claude", request, message]),
                     model: Model::parse(c.message.model.as_deref()),
                     tokens: c.message.usage.into(),
@@ -177,6 +194,8 @@ impl Context {
                 }
                 Usage {
                     span: None,
+                    interval_start: None,
+                    workload: Some(Workload::Interactive),
                     id: key(
                         secret,
                         &[
@@ -210,10 +229,19 @@ impl Context {
     ) -> Result<Record, Failure> {
         #[derive(Deserialize)]
         struct Event {
+            ordinal: Option<u64>,
             payload: Payload,
         }
         #[derive(Deserialize)]
+        struct HistoryBase {
+            thread_id: String,
+            end_ordinal_exclusive: u64,
+        }
+        #[derive(Deserialize)]
         struct Payload {
+            history_mode: Option<String>,
+            history_base: Option<HistoryBase>,
+            forked_from_ordinal_exclusive: Option<u64>,
             id: Option<String>,
             forked_from_id: Option<String>,
             model: Option<String>,
@@ -227,7 +255,17 @@ impl Context {
         struct Info {
             total_token_usage: Totals,
         }
-        let p = decode::<Event>(row)?.payload;
+        let Event {
+            payload: p,
+            ordinal,
+        } = decode::<Event>(row)?;
+        if kind != "session_meta"
+            && self
+                .child_after
+                .is_some_and(|cutoff| ordinal.is_none_or(|n| n <= cutoff))
+        {
+            return Err(Failure::Ambiguous);
+        }
         match kind {
             "session_meta" => {
                 let id = identity(p.id.as_deref()).ok_or(Failure::Ambiguous)?;
@@ -236,10 +274,30 @@ impl Context {
                     self.fork = true;
                     return Err(Failure::Ambiguous);
                 }
+                // A paginated child starts at the exact exclusive ordinal of
+                // its referenced prefix. Reverts can point to a different base.
+                let child_after = match (
+                    p.history_mode.as_deref(),
+                    p.forked_from_id.as_deref(),
+                    p.history_base,
+                    p.forked_from_ordinal_exclusive,
+                ) {
+                    (Some("paginated"), Some(parent), Some(base), Some(end))
+                        if identity(Some(parent)).is_some_and(|v| v != id)
+                            && base.thread_id == parent
+                            && base.end_ordinal_exclusive == end
+                            && ordinal == Some(end) =>
+                    {
+                        Some(end)
+                    }
+                    _ => None,
+                };
+                let unresolved = p.forked_from_id.is_some() && child_after.is_none();
                 if self.session != Some(session) {
                     *self = Self {
                         session: Some(session),
-                        fork: p.forked_from_id.is_some(),
+                        child_after,
+                        fork: unresolved,
                         ..Self::default()
                     };
                     self.version = p.cli_version.filter(|value| valid_version(value));
@@ -249,7 +307,7 @@ impl Context {
                         start: (!self.fork).then(|| key(secret, &[b"session-start", &session])),
                     });
                 }
-                self.fork |= p.forked_from_id.is_some();
+                self.fork |= unresolved || self.child_after != child_after;
                 return Ok(Record::Ignore);
             }
             "turn_context" => {
@@ -280,15 +338,16 @@ impl Context {
         let total = p.info.ok_or(Failure::Invalid)?.total_token_usage;
         total.validate()?;
         let Some(old) = &mut self.previous else {
-            self.previous = Some(Baseline::new(total));
+            self.previous = Some(Baseline::new(total, time));
             return Ok(Record::Baseline);
         };
         if old.last == total {
             return Ok(Record::Repeat);
         }
         // Never advance a checkpoint for a regression or impossible subtotal.
-        let span = total.span(old.last, session);
-        let tokens = old.advance(total)?;
+        let span = total.span(old.last, session).map(Box::new);
+        let interval_start = old.observed;
+        let tokens = old.advance(total, time)?;
         if tokens.classified().iter().all(|(_, n)| n.unwrap_or(0) == 0)
             && tokens.reported.unwrap_or(0) == 0
         {
@@ -296,6 +355,8 @@ impl Context {
         }
         Ok(Record::Usage(Usage {
             span,
+            interval_start,
+            workload: self.child_after.map(|_| Workload::Fork),
             id: total.identity(secret, &session),
             model: self.model,
             tokens,
@@ -348,6 +409,8 @@ fn headless(secret: &Key, row: &[u8]) -> Result<Record, Failure> {
     }
     Ok(Record::Usage(Usage {
         span: None,
+        interval_start: None,
+        workload: Some(Workload::Headless),
         id: key(secret, &[b"agy-result", conversation]),
         model: Model::Unknown,
         time: None,
