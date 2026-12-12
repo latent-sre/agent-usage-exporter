@@ -20,6 +20,16 @@ const LIMIT: usize = 1024 * 1024;
 const BATCH: usize = 512;
 
 pub fn open(path: &Path) -> io::Result<File> {
+    let file = walk(path, false)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+pub fn directory(path: &Path) -> io::Result<File> {
+    walk(path, true)
+}
+fn walk(path: &Path, directory: bool) -> io::Result<File> {
     let mut parts = path.components().peekable();
     let mut dir = None;
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
@@ -27,7 +37,7 @@ pub fn open(path: &Path) -> io::Result<File> {
         if part == Component::ParentDir {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let flags = if parts.peek().is_some() {
+        let flags = if directory || parts.peek().is_some() {
             flags | OFlags::DIRECTORY
         } else {
             flags
@@ -38,11 +48,7 @@ pub fn open(path: &Path) -> io::Result<File> {
         };
         dir = Some(fd);
     }
-    let file = File::from(dir.ok_or(io::ErrorKind::InvalidInput)?);
-    if !file.metadata()?.is_file() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    Ok(file)
+    Ok(File::from(dir.ok_or(io::ErrorKind::InvalidInput)?))
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]

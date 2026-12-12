@@ -1,8 +1,8 @@
 use crate::{Result, provider::Key};
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use std::{
-    fs::{self, DirBuilder, File},
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    fs::{self, File},
+    os::unix::fs::MetadataExt,
     path::Path,
 };
 
@@ -14,20 +14,14 @@ pub struct State {
 }
 impl State {
     pub async fn open(dir: &Path) -> Result<Self> {
-        if !dir.try_exists()? {
-            DirBuilder::new().mode(0o700).create(dir)?;
-        }
-        let m = fs::symlink_metadata(dir)?;
-        if !m.is_dir() || m.uid() != rustix::process::getuid().as_raw() || m.mode() & 0o077 != 0 {
-            return Err("private directory required".into());
-        }
-        let lock = File::open(dir)?;
-        lock.try_lock()?;
+        let lock = private_directory(dir)?;
         let file = dir.join("live.sqlite");
         for entry in fs::read_dir(dir)? {
             let item = entry?;
             let meta = fs::symlink_metadata(item.path())?;
-            if !meta.is_file()
+            if meta.uid() != rustix::process::getuid().as_raw()
+                || meta.mode() & 0o077 != 0
+                || !meta.is_file()
                 || meta.nlink() != 1
                 || !matches!(
                     item.file_name().to_str(),
@@ -76,4 +70,30 @@ impl State {
             _lock: lock,
         })
     }
+}
+
+pub fn private_directory(dir: &Path) -> Result<File> {
+    use crate::reader::directory;
+    let lock = match directory(dir) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let parent = dir
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            rustix::fs::mkdirat(
+                directory(parent)?,
+                dir.file_name().ok_or("missing name")?,
+                rustix::fs::Mode::RWXU,
+            )?;
+            directory(dir)?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let m = lock.metadata()?;
+    if m.uid() != rustix::process::getuid().as_raw() || m.mode() & 0o077 != 0 {
+        return Err("private directory required".into());
+    }
+    lock.try_lock()?;
+    Ok(lock)
 }

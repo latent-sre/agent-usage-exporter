@@ -90,7 +90,7 @@ Keep reset time out of labels. Expire readings on the earlier of the reset bound
 | `ai_sessions_active{agent="agy"} 2` | G | Currently open sessions with reliable lifecycle evidence |
 | `ai_turns_total{agent="codex"} 9` | C | Completed turns. One turn can contain several model requests |
 
-The Codex reader counts a non-fork session metadata start once and accepts `task_complete` and `turn_complete` with stable turn IDs. Replay keys are private and session-scoped. Only numeric three-part CLI versions are admitted, at most eight distinct values per process. Capability 1 records positive evidence from a recognized observation. Feature enablement follows the configuration, and feature health describes the last check. Native telemetry in a shared profile is the Claude token writer. Missing or unsupported fields remain absent.
+The Codex reader counts a non-fork session metadata start once and accepts `task_complete` and `turn_complete` with stable turn IDs. Replay keys are private and session-scoped. Only numeric three-part CLI versions are admitted, at most eight distinct values per process. Capability 1 records positive evidence from a recognized observation. Feature enablement follows the configuration, and feature health describes the last check. Selecting a native mapping makes it the sole token writer for its agent. Missing or unsupported fields remain absent.
 
 Use a fixed feature list covering discovery, tokens, cache, reasoning, model, account attribution, quota, context, sessions, turns, tools, subagents, history and native OTLP. A collector can successfully process tokens while quota collection fails. A quiet but healthy reader stays up. Do not infer open sessions from the number of files.
 

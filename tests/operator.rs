@@ -164,3 +164,34 @@ fn invalid_configuration_fails_closed_without_writing_state() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(!run(root, &["doctor"]).status.success());
 }
+
+#[test]
+fn refuses_symlink_ancestors_for_state_and_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let real = root.join("PRIVATE");
+    fs::create_dir(&real).unwrap();
+    fs::write(real.join("source"), "").unwrap();
+    symlink(&real, root.join("alias")).unwrap();
+    assert!(
+        !run(root, &["discover", "--claude", "alias/source"])
+            .status
+            .success()
+    );
+    // A reserved scrape port also forces an unsafe implementation to terminate.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let out = run(
+        root,
+        &[
+            "serve",
+            "--claude",
+            "PRIVATE/source",
+            "--state-dir",
+            "alias/state",
+            "--port",
+            &port,
+        ],
+    );
+    assert!(!out.status.success() && !real.join("state").exists());
+}
