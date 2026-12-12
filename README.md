@@ -23,7 +23,11 @@ The [first export walkthrough](docs/telemetry.md) starts with a single counter a
 - **In Grafana**, watch live activity and investigate a spike without exporting prompts, commands or source code. Compare a monthly estimate with actual payments.
 - **As a contributor**, add a provider once and exercise it against the same accounting tests in all three storage modes.
 
-## Choose a deployment
+## One Rust binary, two ways to run it
+
+Use the native executable on the machine running the CLIs, or run the same executable in a Docker image. One exporter can collect all three agents, expose Prometheus metrics and receive or send OTLP. The [packaging plan](docs/decisions.md) describes file access, network boundaries and how to test both distributions. Grafana, Prometheus, Alloy and an optional shared PostgreSQL server run separately.
+
+## Choose a storage mode
 
 | Mode | Where the records live | What happens while disconnected |
 | --- | --- | --- |
@@ -42,6 +46,7 @@ OpenTelemetry metrics travel in **both directions** from the first milestone. A 
 | What will the installation, commands and reports look like? | [User workflows and interfaces](docs/interfaces.md) |
 | How do we avoid counting a request twice? | [Accounting and provider contracts](docs/accounting.md) |
 | What survives a crash, outage or migration? | [Storage and recovery](docs/storage.md) |
+| What does each metric measure, and what labels are allowed? | [Metrics catalog](docs/metrics.md) |
 | How will OTel, Prometheus and Grafana fit together? | [Telemetry and dashboards](docs/telemetry.md) |
 | What data can leave the machine? | [Privacy and security](SECURITY.md) |
 | Which designs have we compared? | [Research and open decisions](docs/decisions.md) |

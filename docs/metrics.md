@@ -1,0 +1,203 @@
+# Metrics catalog
+
+**Proposed contract.** No instrument has shipped. Start with one output-token counter and the [first export walkthrough](telemetry.md). The first preview covers reliable usage, quota, capability and delivery measurements. Additional families below are conditional or later work. A provider can pass the token test even if it exposes no quota or latency data.
+
+## How to read the tables
+
+Each sample is synthetic. Its label keys are the complete application label set for that instrument. Scrape infrastructure may add target labels. The kind defines the [Prometheus representation](https://prometheus.io/docs/practices/naming/), [OTLP mapping](https://opentelemetry.io/docs/specs/otel/metrics/data-model/) and lifetime.
+
+| Kind | Prometheus | OTLP output | Reset and missing data |
+| --- | --- | --- | --- |
+| C | Counter ending in `_total` | Cumulative monotonic Sum | Start a new sequence on exporter restart. Restore source checkpoints to avoid recounting. Never decrement a live counter for a correction |
+| G | Gauge | Gauge | Replace on observation. Omit unavailable values. Expire stale current readings |
+| H | Classic histogram | Cumulative explicit-bucket Histogram | Reset with the process. Observe only measured operations. Samples below show a single observation before bucketing |
+
+For this project use the Prometheus base name as the OTLP instrument name, dropping the final `_total` for counters. Map labels to attributes. Units are seconds (`s`), Unix seconds for timestamps, tokens (`{token}`), USD (`USD`), dimensionless (`1`) for ratios and flags, and counts of the named objects otherwise. Native vendor and GenAI names are mapped **on input**. Test round trips for duplicated unit suffixes, counter suffixes and changes to histogram boundaries. For example, `ai_tokens_total` maps to `ai_tokens`, a monotonic Sum in `{token}`.
+
+Only emit zero for a known zero. Once enabled, initialize bounded operational counters before the first event. Keep last-observation timestamps available after data expires. Omit a timestamp until the first observation. Missing data, disabled capabilities and exhausted quotas must remain distinguishable.
+
+## Input coverage
+
+These are candidate sources for version-specific tests. Publish verified support by feature, CLI version and collection mode. Never infer support for every instrument from the presence of a source.
+
+| Agent | Token and session evidence | Capacity and context evidence | Additional signals to qualify |
+| --- | --- | --- | --- |
+| `claude` | Recursive usage records and native OTLP | Optional status line snapshots | Native active time, code changes, commits, pull requests and permission decisions |
+| `codex` | Current and archived sessions, turn deltas and native OTLP | Rate-limit snapshots and supported app-server interfaces | Request and turn durations, retries, errors and model changes |
+| `agy` | Interactive step records or headless usage for the same run | Quota command and optional status line snapshots | Agent state and subagent observations |
+| `generic` | Versioned OTel mappings with declared units | Only explicit mapped readings | Approved structured instruments |
+
+Select one live writer per measure as described in [telemetry](telemetry.md). All agent families below apply only to verified inputs in this matrix. The exporter supplies its own health, delivery and storage measurements. Keep a specific capability disabled when the source lacks the needed evidence.
+
+Use bounded agent, model, tool, reason, state and destination values. Use a catalog fallback of `unknown` for unrecognized models. Reserve explicit aliases for destinations and quota scopes. Never label by request, session, task, account ID, email, filesystem path, URL, raw tool name or error text. Evaluate provider, billing mode, execution mode and reasoning effort as optional bounded reporting dimensions before adding them to any live series.
+
+## First preview
+
+### Token consumption
+
+| Example | Kind | Source and meaning |
+| --- | --- | --- |
+| `ai_tokens_total{agent="claude",model="demo",type="output"} 80` | C | Verified disjoint token contributions. Start with output, then add the categories below |
+| `ai_reported_tokens_total{agent="codex",model="demo"} 1080` | C | Total explicitly supplied by the source, converted from running totals where necessary. Independent cross-check |
+| `ai_unclassified_tokens_total{agent="codex",model="demo"} 37` | C | Known tokens with no safe allocation. Includes total-only events and verified residuals |
+
+**Choose one counting basis per chart.** For the classified series use `input` for uncached input, `cache_read` and `cache_write` for separable input portions, `output` for non-reasoning output and `reasoning` for separable reasoning. When a source supplies only inclusive counts use `input_inclusive` or `output_inclusive` for that side and omit its components for that observation. Allow separate categories only when the inclusion rules are verified. Preserve [provider evidence and discrepancies](accounting.md) when unsure.
+
+For example, 1,000 input including 600 cache reads and 80 output including 30 reasoning yields 400 input, 600 cache reads, 50 output and 30 reasoning. Classified usage is 1,080. If the provider also reported 1,080, adding the reported counter would double it. A separate total-only event of 37 adds 37 to reported and 37 to unclassified, with no classified increment. The two valid totals for that fixture are 1,117 reported or 1,080 classified plus 37 unclassified. Check reported coverage before comparing. Reject negative residuals and count a discrepancy.
+
+### Quotas
+
+Every series uses the same identity. `scope` is a configured non-identifying alias, `bucket` distinguishes independent limits, and `window` is a bounded duration alias based on provider evidence. Use `local` for a single local scope. Omit ambiguous account-specific readings. Keep a shared quota once per account and bucket, even with multiple reporting machines. Never sum percentages across replicas.
+
+| Example | Kind | Source and meaning |
+| --- | --- | --- |
+| `ai_quota_remaining_ratio{agent="agy",scope="local",bucket="model_a",window="weekly"} 0.35` | G | Fresh fraction remaining, from 0 through 1 |
+| `ai_quota_reset_timestamp_seconds{agent="agy",scope="local",bucket="model_a",window="weekly"} 1800000000` | G | Next known provider reset |
+| `ai_quota_window_duration_seconds{agent="agy",scope="local",bucket="model_a",window="weekly"} 604800` | G | Explicit window length. Never assume the first bucket is a five-hour window |
+| `ai_quota_last_observation_timestamp_seconds{agent="agy",scope="local",bucket="model_a",window="weekly"} 1799996400` | G | Time of last valid observation, independent of scrape time |
+| `ai_quota_available{agent="agy",scope="local",bucket="model_a",window="weekly"} 1` | G | 1 for a fresh usable reading, 0 when stale or unavailable for a known bucket |
+| `ai_quota_exhausted{agent="agy",scope="local",bucket="model_a",window="weekly"} 0` | G | 1 for confirmed exhaustion, 0 for known remaining capacity. Omit on expiry |
+| `ai_quota_remaining_units{agent="generic",scope="local",bucket="pool_b",window="weekly",unit="credits"} 70` | G | Absolute remainder only when explicitly reported |
+| `ai_quota_limit_units{agent="generic",scope="local",bucket="pool_b",window="weekly",unit="credits"} 200` | G | Confirmed ceiling in the same bounded unit |
+
+Keep reset time out of labels. Expire readings on the earlier of the reset boundary and the configured freshness deadline. Compute a ratio from absolute units only with a known positive matching denominator. Keep independent model, shared and purchased pools separate. Test four buckets across two window values, including a weekly primary, stale data, a temporary dip and a subsequent reset.
+
+### Agent activity, versions and capabilities
+
+| Example | Kind | Source and meaning |
+| --- | --- | --- |
+| `ai_agent_build_info{agent="claude",version="2.1.346"} 1` | G | Detected CLI release. Sanitize the version and omit path or build metadata |
+| `ai_collector_capability{agent="agy",feature="tokens"} 1` | G | Verified support for this version and mode. Use 0 for known unsupported. Omit for unknown |
+| `ai_collector_feature_enabled{agent="agy",feature="tokens"} 1` | G | Operator enabled collection of this feature |
+| `ai_collector_feature_up{agent="agy",feature="tokens"} 1` | G | Most recent collection check succeeded. Omit before the first check and when disabled |
+| `ai_sessions_started_total{agent="claude"} 3` | C | Live start events with stable session identity |
+| `ai_sessions_active{agent="agy"} 2` | G | Currently open sessions with reliable lifecycle evidence |
+| `ai_turns_total{agent="codex"} 9` | C | Completed turns. One turn can contain several model requests |
+
+Use a fixed feature list covering discovery, tokens, cache, reasoning, model, account attribution, quota, context, sessions, turns, tools, subagents, history and native OTLP. A collector can successfully process tokens while quota collection fails. A quiet but healthy reader stays up. Do not infer open sessions from the number of files.
+
+### Reader health and accounting quality
+
+| Example | Kind | Exporter observation |
+| --- | --- | --- |
+| `ai_collector_up{agent="claude"} 1` | G | Last reader check succeeded |
+| `ai_collector_last_success_timestamp_seconds{agent="claude"} 1799996400` | G | Last successful check, including quiet scans |
+| `ai_collector_last_event_timestamp_seconds{agent="claude"} 1799900000` | G | Latest accepted live source event time |
+| `ai_collector_files_discovered{agent="claude"} 12` | G | Eligible files found on last completed discovery |
+| `ai_collector_files_tracked{agent="claude"} 10` | G | Files with active checkpoint state |
+| `ai_collector_records_processed_total{agent="claude"} 100` | C | Source records examined, including exclusions |
+| `ai_collector_parse_errors_total{agent="claude",reason="schema"} 1` | C | Invalid complete records by bounded error class |
+| `ai_collector_duplicates_suppressed_total{agent="claude"} 8` | C | Identified repeats removed before accounting |
+| `ai_collector_unclassified_records_total{agent="codex"} 1` | C | Records with unallocated usage |
+| `ai_collector_unknown_models_total{agent="agy"} 2` | C | Observations with missing or unmapped model |
+| `ai_collector_accounting_discrepancies_total{agent="codex"} 1` | C | Unresolved conflicts or inconsistent totals |
+| `ai_collector_scan_duration_seconds{agent="agy"} 0.04` | H | Duration of one scan |
+
+### Exporter and transport health
+
+A point is one numeric or histogram data point. Keep request, point and retry counts distinct. An OTLP acknowledgment proves receiver acceptance only. For Prometheus pull, check scrape health and backend samples separately. Avoid feeding self-observations back into agent accounting.
+
+| Example | Kind | Exporter observation |
+| --- | --- | --- |
+| `ai_exporter_build_info{version="0.1.0"} 1` | G | Running exporter version |
+| `ai_exporter_start_time_seconds 1799900000` | G | Process start time |
+| `ai_exporter_metrics_received_total{source="otlp"} 90` | C | Incoming points before validation |
+| `ai_exporter_metrics_rejected_total{source="otlp",reason="invalid"} 1` | C | Refused at ingestion |
+| `ai_exporter_metrics_sent_total{destination="lab"} 80` | C | Points acknowledged by a push destination, excluding partial rejections |
+| `ai_exporter_metrics_dropped_total{destination="lab",reason="queue_full"} 2` | C | Discarded permanently after local acceptance |
+| `ai_exporter_export_duration_seconds{destination="lab"} 0.13` | H | One push attempt |
+| `ai_exporter_export_errors_total{destination="lab",reason="timeout"} 1` | C | Failed or partially rejected push attempts |
+| `ai_exporter_export_retries_total{destination="lab"} 1` | C | Additional delivery attempts |
+| `ai_exporter_queue_size{destination="lab"} 8` | G | Buffered points awaiting delivery |
+| `ai_exporter_queue_capacity{destination="lab"} 1000` | G | Configured queue limit in points |
+| `ai_exporter_last_success_timestamp_seconds{destination="lab"} 1799996400` | G | Last fully acknowledged push |
+| `ai_otlp_receiver_requests_total{transport="grpc"} 10` | C | Incoming HTTP/protobuf or gRPC export requests |
+| `ai_otlp_duplicate_points_total{transport="grpc"} 1` | C | Identified replayed points |
+| `ai_otlp_out_of_order_points_total{transport="grpc"} 2` | C | Older points received after newer ones |
+| `ai_otlp_temporality_conversions_total{direction="delta_to_cumulative"} 8` | C | Converted points by direction |
+
+Use the receiver rejection series with `source="otlp"` for OTLP rejection totals. Record a downstream partial rejection as a destination error and count permanently rejected points as drops. Do not retry accepted points. Count ambiguous delivery separately from confirmed loss.
+
+## Conditional and later measurements
+
+Expose request timing and context during the preview only when the source supports them. Cost and sync measurements follow their v0.1 subsystems. Deeper execution, tool and code activity can follow in [v0.2](v0.2.md). Gate each family on the relevant capability. Do not enable log or trace capture merely to populate a panel.
+
+### Request and model performance
+
+Use native metrics or sanitized execution evidence. Separate one logical model request from its retry attempts. Require measured boundaries for duration and streaming data. Never infer latency from file modification times.
+
+| Example | Kind | Meaning |
+| --- | --- | --- |
+| `ai_requests_total{agent="codex",model="demo"} 10` | C | Finished requests across all outcomes. Also supplies per-model request counts |
+| `ai_request_errors_total{agent="codex",model="demo",reason="timeout"} 1` | C | Terminal failures by bounded class |
+| `ai_request_retries_total{agent="codex",model="demo"} 2` | C | Additional attempts |
+| `ai_request_cancellations_total{agent="codex",model="demo"} 1` | C | Explicit cancellations |
+| `ai_rate_limit_events_total{agent="codex",model="demo"} 1` | C | Observed throttling events, including retried attempts |
+| `ai_requests_in_flight{agent="codex",model="demo"} 2` | G | Started requests awaiting a terminal event |
+| `ai_request_duration_seconds{agent="codex",model="demo"} 4.5` | H | Logical request elapsed time including retries |
+| `ai_time_to_first_chunk_seconds{agent="codex",model="demo"} 0.8` | H | Request start to first received streaming chunk |
+| `ai_request_backoff_seconds_total{agent="codex",model="demo"} 3` | C | Observed delay between attempts |
+| `ai_tokens_per_request{agent="codex",model="demo"} 1080` | H | Complete request total in tokens |
+| `ai_tokens_per_turn{agent="codex",model="demo"} 2160` | H | Complete turn total in tokens |
+| `ai_model_switches_total{agent="agy"} 2` | C | Explicit changes within a session |
+| `ai_model_fallbacks_total{agent="agy"} 1` | C | Confirmed fallback events |
+
+### Context and sessions
+
+Use supported status snapshots and lifecycle events. For concurrent sessions group by agent and model, select the session with the highest verified utilization and use its values for all four context gauges. Mark the panel as the busiest context. Use a consistent window definition and expire snapshots together. Keep the model's published maximum separate from the effective context available to a session.
+
+| Example | Kind | Meaning |
+| --- | --- | --- |
+| `ai_context_window_tokens{agent="agy",model="demo"} 100000` | G | Effective context limit |
+| `ai_context_used_tokens{agent="agy",model="demo"} 65000` | G | Current occupancy |
+| `ai_context_remaining_tokens{agent="agy",model="demo"} 35000` | G | Remaining context |
+| `ai_context_utilization_ratio{agent="agy",model="demo"} 0.65` | G | Occupancy divided by a known positive limit |
+| `ai_model_context_limit_tokens{agent="agy",model="demo"} 200000` | G | Verified model maximum |
+| `ai_context_compactions_total{agent="claude"} 3` | C | Completed compactions |
+| `ai_context_compaction_duration_seconds{agent="claude"} 2.2` | H | One measured compaction |
+| `ai_agent_sessions{agent="agy",state="working"} 2` | G | Sessions by bounded state, including idle, working, tool execution, approval, review, throttling and error |
+| `ai_sessions_completed_total{agent="claude"} 6` | C | Confirmed successful session endings |
+| `ai_sessions_failed_total{agent="claude"} 1` | C | Confirmed unsuccessful endings |
+| `ai_session_duration_seconds{agent="claude"} 420` | H | Elapsed time for a finished session |
+| `ai_active_time_seconds_total{agent="claude"} 120` | C | Provider-recorded active time |
+| `ai_waiting_time_seconds_total{agent="agy"} 30` | C | Observed waiting intervals |
+| `ai_subagents_started_total{agent="agy"} 4` | C | Distinct child starts |
+| `ai_subagents_active{agent="agy"} 1` | G | Children known to be running |
+
+### Tools and code activity
+
+Use approved structured events and native counters. Tool groups are `shell`, `file_read`, `file_write`, `search`, `web`, `mcp`, `subagent` and `other`. MCP measurements are a subset of tool activity. Never include a command, server address, filename or response. Use explicit provider evidence for code activity. Evaluate test and build outcomes only if a source directly reports them.
+
+| Example | Kind | Meaning |
+| --- | --- | --- |
+| `ai_tool_calls_total{agent="claude",tool="mcp"} 7` | C | Invocations |
+| `ai_tool_errors_total{agent="claude",tool="mcp"} 1` | C | Failed invocations |
+| `ai_tool_duration_seconds{agent="claude",tool="mcp"} 1.2` | H | Elapsed invocation time |
+| `ai_tool_permission_decisions_total{agent="claude",decision="approved"} 2` | C | Approval or denial decisions |
+| `ai_mcp_calls_total{agent="claude"} 7` | C | MCP requests, including multiple requests per tool call if applicable |
+| `ai_mcp_errors_total{agent="claude"} 1` | C | Failed MCP requests |
+| `ai_mcp_request_duration_seconds{agent="claude"} 0.9` | H | Elapsed MCP request time |
+| `ai_tool_result_tokens_total{agent="claude",tool="mcp"} 700` | C | Measured result tokens, never added to the main token total |
+| `ai_code_lines_added_total{agent="claude"} 42` | C | Lines added |
+| `ai_code_lines_removed_total{agent="claude"} 10` | C | Lines removed |
+| `ai_commits_created_total{agent="claude"} 1` | C | Reported commits |
+| `ai_pull_requests_created_total{agent="claude"} 1` | C | Reported pull requests |
+| `ai_code_edit_decisions_total{agent="claude",decision="denied"} 1` | C | Provider-reported edit decisions |
+
+### Pricing and synchronization
+
+| Example | Kind | Source and meaning |
+| --- | --- | --- |
+| `ai_estimated_cost_usd_total{agent="claude",model="demo",type="input"} 0.02` | C | Live priced usage by non-overlapping billing class using the effective price table |
+| `ai_estimated_cache_savings_usd_total{agent="claude",model="demo"} 0.01` | C | Positive modeled cache savings against documented uncached pricing. Omit if the comparison is unavailable or net savings could be negative |
+| `ai_unpriced_tokens_total{agent="agy",model="unknown"} 900` | C | Tokens without a valid price |
+| `ai_sync_pending_events 6` | G | Events awaiting durable delivery in the accounting outbox |
+| `ai_sync_oldest_pending_timestamp_seconds 1799996100` | G | Oldest pending event, omitted for an empty outbox |
+| `ai_sync_last_success_timestamp_seconds 1799996400` | G | Last confirmed accounting delivery |
+| `ai_sync_reconciliation_discrepancies 1` | G | Outstanding conflicts from the most recent comparison |
+
+Keep historical repricing, credits and actual expenditure in the [accounting reports](accounting.md). Calculate cache utilization, estimated cost per turn, reasoning share and tokens per active hour from aligned populations over the same interval. Hide a derived value when the denominator is zero or unknown, the source lacks a breakdown or the pricing coverage is incomplete.
+
+## Contract checks
+
+For every supported version, compare the exported Prometheus families and decoded OTLP points against the same synthetic observations. Check label sets, units, reset behavior and missing readings. Include one idle source, one failed feature, two same-window quota buckets, a total-only event, an unknown model, one stalled destination and a process restart. Verify independent scopes stay separate. A future machine-readable catalog should generate these tables and test cases from a single source.

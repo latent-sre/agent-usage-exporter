@@ -13,7 +13,8 @@ This is a plan. Check boxes only after recording the tested revision, environmen
 
 ## 2. Make export reliable and diagnosable
 
-- [ ] Add input, output, cache, reasoning, model and quota measurements where verified. Publish source capabilities by version. Surface unknown account, bucket and token semantics explicitly.
+- [ ] Implement the [first preview metrics](metrics.md) incrementally. Add token classes, independent reported totals, unclassified tokens, bounded quota bucket identity, sessions, turns and agent versions where verified. Publish feature support separately from enablement and collection health.
+- [ ] Check idle activity versus reader failure and partial capability loss. Assert point delivery, rejections, retries, queue pressure and drops per destination. Test two buckets sharing one window, a total-only record and overlapping reasoning or cache subtotals. Surface unknown account, bucket and token semantics explicitly. Keep later metric families outside the first preview.
 - [ ] Provide the minimum operator workflow for discovery, safe configuration, serving, source health and destination diagnostics. Start with read-only inputs. Exercise malformed data, missing files, a stale provider and unauthorized clients.
 - [ ] Receive **and** export OTLP metrics over HTTP/protobuf and gRPC. Verify both directions with an OpenTelemetry Collector and Grafana Alloy. Scrape the Prometheus endpoint and check numerical results through queries.
 - [ ] Exercise simultaneous writers, resets, missing intervals, repeated batches, out-of-order data, delta and cumulative streams, and exporter loop prevention.
@@ -53,7 +54,7 @@ This is a plan. Check boxes only after recording the tested revision, environmen
 
 - [ ] Run portable CI checks for formatting, linting, synthetic replays, storage conformance, OTLP interoperability, dependencies, licenses and release artifacts. Keep the same commands usable locally.
 - [ ] Preview upgrades with old configuration, database, sync peer, dashboard and collector versions. Report incompatible schemas and unsupported combinations before writing changes.
-- [ ] Deliver Linux amd64 and arm64 binaries and container images, user and system service examples, upgrade notes and recovery documentation. Exercise clean installations and upgrades on the advertised targets.
+- [ ] Deliver Linux amd64 and arm64 binaries and container images, user and system service examples, upgrade notes and recovery documentation. Verify [native and container parity](decisions.md) using the same binary per platform. Exercise clean installations and upgrades on the advertised targets.
 - [ ] Publish checksums, signed artifacts, a software bill of materials and dependency and license review. Record the public name, license, security contact and supported platforms before publication.
 - [ ] Record results for each storage mode on specified hardware. Include cold starts, indexing, steady state, offline queues and concurrent scrapes. Measure import time per GiB, bytes per million events, series count, query latency over a year, sync bandwidth and catch-up time after a week offline.
 
