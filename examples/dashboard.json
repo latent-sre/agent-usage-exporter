@@ -127,6 +127,33 @@
       "fieldConfig": {"defaults": {"unit": "percentunit", "noValue": "Unknown", "decimals": 1}}
     },
     {
+      "id": 21, "type": "stat", "title": "Accounting exclusions by reason",
+      "description": "Records excluded since startup. Check the reason before investigating missing usage. Each record contributes to exactly one reason.",
+      "gridPos": {"x": 0, "y": 35, "w": 11, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_collector_accounting_exclusions_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{reason}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"decimals": 0, "noValue": "No observations"}}
+    },
+    {
+      "id": 22, "type": "stat", "title": "Rejected quota readings",
+      "description": "Quota observations rejected since startup. One update can contain multiple quota windows. Token usage is checked separately.",
+      "gridPos": {"x": 11, "y": 35, "w": 8, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_collector_quota_rejections_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{reason}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"decimals": 0, "noValue": "No observations"}}
+    },
+    {
+      "id": 23, "type": "stat", "title": "Duplicates suppressed",
+      "description": "Repeated records identified before accounting, including unchanged Codex snapshots. No extra tokens are credited.",
+      "gridPos": {"x": 19, "y": 35, "w": 5, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_collector_duplicates_suppressed_total", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"decimals": 0, "noValue": "No observations"}}
+    },
+    {
       "id": 15,
       "type": "stat",
       "title": "Quota available",

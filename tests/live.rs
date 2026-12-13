@@ -7,6 +7,8 @@ use std::{
 };
 use tempfile::tempdir;
 
+#[path = "live/diagnostics.rs"]
+mod diagnostics;
 #[path = "live/watch.rs"]
 mod watch;
 
@@ -118,6 +120,7 @@ async fn live_claude() {
             EIGHTY,
             r#"ai_collector_duplicates_suppressed_total{agent="claude"} 1"#,
             r#"ai_collector_accounting_discrepancies_total{agent="claude"} 2"#,
+            r#"ai_collector_accounting_exclusions_total{agent="claude",reason="conflicting_evidence"} 2"#,
             r#"ai_collector_parse_errors_total{agent="claude",reason="schema"} 1"#,
         ])
         .await;
@@ -502,7 +505,10 @@ async fn codex_inheritance_and_restart() {
     server
         .expect(&[
             expected,
-            r#"ai_collector_accounting_discrepancies_total{agent="codex"} >0"#,
+            // A changed session header and two inherited totals (120 and 200).
+            r#"ai_collector_accounting_discrepancies_total{agent="codex"} 3"#,
+            r#"ai_collector_accounting_exclusions_total{agent="codex",reason="session_mismatch"} 1"#,
+            r#"ai_collector_accounting_exclusions_total{agent="codex",reason="ambiguous_inheritance"} 2"#,
         ])
         .await;
 }
@@ -1393,6 +1399,7 @@ async fn malformed_quota_does_not_hide_valid_tokens() {
             r#"ai_collector_feature_enabled{agent="codex",feature="quota"} 1"#,
             r#"ai_collector_feature_enabled{agent="codex",feature="account_attribution"} 0"#,
             r#"ai_collector_quota_rejections_total{agent="codex",reason="unknown_bucket"} 1"#,
+            r#"ai_collector_accounting_discrepancies_total{agent="codex"} 0"#,
             r#"ai_collector_feature_up{agent="codex",feature="tokens"} 1"#,
             r#"ai_collector_feature_up{agent="codex",feature="quota"} 0"#,
         ])

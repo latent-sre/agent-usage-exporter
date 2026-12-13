@@ -16,6 +16,8 @@ The script warms up Codex with one output token, then appends the same synthetic
 | Codex | 400 uncached input, 600 reads, 50 output, 30 reasoning, followed by 37 total-only tokens | 51 output including warm-up, 1,118 reported including warm-up, 37 unclassified |
 | agy | 31 inclusive output | 31 with an unknown model |
 
+The three diagnostic panels separate accounting exclusions, quota rejections and suppressed duplicates. The test sends one regressing Codex total and one unsupported quota pool. It expects one exclusion, one rejected quota observation and one aggregate discrepancy. A subsequent valid increment still uses the original baseline. See the [reason catalog](../docs/metrics.md#reader-health-and-accounting-quality).
+
 The [counting rules](../docs/metrics.md#token-consumption) explain why the Codex reported total already includes the 37. The chart uses a five-minute rate estimate. Stat panels show the exact values. Times printed are cumulative elapsed times for sequential checks and include polling delays.
 
 Add `--native` to send four synthetic Claude cumulative streams from a second OpenTelemetry Collector to both input transports. The sender uses a disposable private token and uncompressed protobuf. The exporter keeps observing the matching Claude file for diagnostics. Only native observations contribute to live Claude usage. The script waits for two deliveries per point, then checks the same deltas at every output. Neither mode reads personal sessions or changes any CLI configuration.

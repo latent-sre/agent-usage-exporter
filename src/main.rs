@@ -308,14 +308,14 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     let mut directories: Vec<_> = args.watch.selected().map(watch::Directory::new).collect();
     for dir in &directories {
         metrics.enable_source(dir.agent, native == Some(dir.agent), true);
-        metrics.scan(dir.agent, 0, 0, 0, 0, 0);
+        metrics.scan(dir.agent, 0, 0, 0, 0, &Default::default());
     }
     for source in &sources {
         metrics.enable_source(source.agent(), native == Some(source.agent()), true);
         if let Some(version) = source.version() {
             metrics.version(source.agent(), version)
         }
-        metrics.scan(source.agent(), 0, 0, 0, 0, 0)
+        metrics.scan(source.agent(), 0, 0, 0, 0, &Default::default())
     }
     let ready = Arc::new(AtomicBool::default());
     let check_ready = ready.clone();

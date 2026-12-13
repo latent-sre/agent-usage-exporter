@@ -1,6 +1,6 @@
 use crate::{
     now,
-    provider::{Agent, Model, Usage},
+    provider::{Agent, Exclusion, Model, Usage},
     quota::Quota,
 };
 use opentelemetry::{
@@ -51,6 +51,7 @@ pub struct Metrics {
     invalid: Counter<u64>,
     duplicates: Counter<u64>,
     ambiguous: Counter<u64>,
+    exclusions: Counter<u64>,
     unknown: Counter<u64>,
     sent: Counter<u64>,
     errors: Counter<u64>,
@@ -100,6 +101,7 @@ impl Metrics {
             invalid: counter("ai_collector_parse_errors", "{record}"),
             duplicates: counter("ai_collector_duplicates_suppressed", "{record}"),
             ambiguous: counter("ai_collector_accounting_discrepancies", "{record}"),
+            exclusions: counter("ai_collector_accounting_exclusions", "{record}"),
             unknown: counter("ai_collector_unknown_models", "{record}"),
             sent: counter("ai_exporter_metrics_sent", "{point}"),
             errors: counter("ai_exporter_export_errors", "{attempt}"),
@@ -237,13 +239,19 @@ impl Metrics {
         invalid: u64,
         huge: u64,
         duplicates: u64,
-        ambiguous: u64,
+        exclusions: &std::collections::BTreeMap<Exclusion, u64>,
     ) {
         let labels = [KeyValue::new("agent", agent.name())];
         self.rows.add(rows, &labels);
         self.unclassified_records.add(0, &labels);
         self.duplicates.add(duplicates, &labels);
-        self.ambiguous.add(ambiguous, &labels);
+        self.ambiguous.add(exclusions.values().sum(), &labels);
+        for (reason, count) in exclusions {
+            self.exclusions.add(
+                *count,
+                &[labels[0].clone(), KeyValue::new("reason", reason.label())],
+            );
+        }
         for (reason, count) in [("schema", invalid), ("oversize", huge)] {
             self.invalid
                 .add(count, &[labels[0].clone(), KeyValue::new("reason", reason)]);
