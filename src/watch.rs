@@ -101,7 +101,7 @@ pub struct Directory {
     pub agent: Agent,
     root: PathBuf,
     pub sources: BTreeMap<PathBuf, Source>,
-    started: Option<i64>,
+    started: Option<time::OffsetDateTime>,
     pub healthy: bool,
 }
 impl Directory {
@@ -115,7 +115,20 @@ impl Directory {
         }
     }
     pub async fn refresh(&mut self, state: &mut State) -> Result<()> {
-        let paths = tokio::task::block_in_place(|| enumerate(self.agent, &self.root))?;
+        let scan_start = time::OffsetDateTime::now_utc();
+        let paths = tokio::task::block_in_place(|| {
+            // An absent root establishes an empty baseline. A permission error
+            // or incomplete walk tells us nothing about existing history.
+            if self.started.is_none()
+                && let Err(error) = reader::directory(&self.root)
+            {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    self.started = Some(scan_start);
+                }
+                return Err(error.into());
+            }
+            enumerate(self.agent, &self.root)
+        })?;
         // Keep the last successful set intact if loading a checkpoint fails.
         let mut additions = BTreeMap::new();
         for (agent, path, alias) in &paths {
@@ -128,7 +141,7 @@ impl Directory {
         self.sources.append(&mut additions);
         let present: std::collections::BTreeSet<_> = paths.into_iter().map(|(_, p, _)| p).collect();
         self.sources.retain(|path, _| present.contains(path));
-        self.started.get_or_insert(crate::now() as i64);
+        self.started.get_or_insert(scan_start);
         Ok(())
     }
 }

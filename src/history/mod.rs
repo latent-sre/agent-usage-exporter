@@ -1,5 +1,7 @@
 //! Offline history. No path from these transactions to the live SDK instruments.
 mod changes;
+mod intervals;
+use intervals::cross_basis_overlap;
 mod demo;
 pub use changes::{Correct, Sync};
 pub use demo::demo;
@@ -39,6 +41,8 @@ struct Fact {
     span: Option<crate::tokens::Span>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workload: Option<crate::provider::Workload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retained: Option<Vec<crate::tokens::Span>>,
 }
 
 impl Fact {
@@ -329,8 +333,8 @@ impl Import {
                         // Earlier files can split or combine intervals already
                         // credited from another copy. Keep the original intact.
                         if let Some(span) = u.span.as_deref().filter(|s| s.recovered) {
-                            let reserved: Option<i64> = sqlx::query_scalar(
-                                "SELECT begin_at FROM aue_spans WHERE scope=$1 AND session_id=$2
+                            let reserved: Option<(i64,i64)> = sqlx::query_as(
+                                "SELECT begin_at,finish FROM aue_spans WHERE scope=$1 AND session_id=$2
                                  AND basis=$3 AND finish>$4 ORDER BY finish LIMIT 1",
                             )
                             .bind(writer.scope)
@@ -339,10 +343,24 @@ impl Import {
                             .bind(span.start)
                             .fetch_optional(&mut *writer.tx)
                             .await?;
-                            if reserved.is_some_and(|begin| begin < span.end) {
-                                summary.ambiguous += 1;
+                            if let Some((begin, finish)) = reserved
+                                && begin < span.end
+                            {
+                                if (begin, finish) == (span.start, span.end) {
+                                    repeats += 1;
+                                    summary.repeats += 1;
+                                    continue;
+                                }
+                                // This file alone cannot establish which token
+                                // classes or billing date belong to the gap.
+                                if span.start < begin || span.end > finish {
+                                    summary.conflicts += 1;
+                                    counts.conflicting_evidence += 1;
+                                } else {
+                                    summary.ambiguous += 1;
+                                    counts.ambiguous_identity_or_total += 1;
+                                }
                                 batch.ambiguous += 1;
-                                counts.ambiguous_identity_or_total += 1;
                                 continue;
                             }
                         }
@@ -357,6 +375,7 @@ impl Import {
                             deleted: false,
                             span: u.span.map(|s| *s),
                             workload: u.workload,
+                            retained: None,
                         };
                         match writer.apply(&hex(u.id), 1, &fact).await? {
                             Applied::New => {

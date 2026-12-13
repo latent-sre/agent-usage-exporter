@@ -107,7 +107,7 @@ pub(super) async fn deliver(
         let batch:Vec<Delivery>=sqlx::query_as("SELECT o.seq,o.event_id,o.revision,o.digest,r.payload
               FROM aue_outbox o JOIN aue_revisions r ON o.scope=r.scope AND o.event_id=r.event_id AND o.revision=r.revision AND o.digest=r.digest
               WHERE o.scope=$1 AND o.installation=$2 ORDER BY o.seq LIMIT $3")
-                .bind(&local.scope).bind(&local.installation).bind(batch_size).fetch_all(&mut local.db).await?;
+                .bind(&local.scope).bind(&local.delivery).bind(batch_size).fetch_all(&mut local.db).await?;
         if batch.is_empty() {
             break;
         }
@@ -130,7 +130,7 @@ pub(super) async fn deliver(
                 "INSERT INTO aue_receipts VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
             )
             .bind(w.scope)
-            .bind(&local.installation)
+            .bind(&local.delivery)
             .bind(seq)
             .bind(digest)
             .bind(crate::now() as i64)
@@ -141,7 +141,7 @@ pub(super) async fn deliver(
                     "SELECT digest FROM aue_receipts WHERE scope=$1 AND installation=$2 AND seq=$3",
                 )
                 .bind(w.scope)
-                .bind(&local.installation)
+                .bind(&local.delivery)
                 .bind(seq)
                 .fetch_one(&mut *w.tx)
                 .await?;
@@ -156,7 +156,7 @@ pub(super) async fn deliver(
         let mut ack = local.db.begin().await?;
         for (seq, _, _, digest, _) in &batch {
             let deleted=sqlx::query("DELETE FROM aue_outbox WHERE scope=$1 AND installation=$2 AND seq=$3 AND digest=$4")
-                    .bind(&local.scope).bind(&local.installation).bind(seq).bind(digest).execute(&mut *ack).await?;
+                    .bind(&local.scope).bind(&local.delivery).bind(seq).bind(digest).execute(&mut *ack).await?;
             if deleted.rows_affected() != 1 {
                 return Err("invalid receipt".into());
             }

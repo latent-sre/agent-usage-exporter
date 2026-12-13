@@ -129,11 +129,15 @@ impl Report {
             }
             for (id, rev, payload, conflict, tombstone) in rows {
                 after = id;
+                let fact: Fact = serde_json::from_str(&payload)?;
+                if bounded && fact.at.is_none() {
+                    unknown_time += i32::from(tombstone == 0 && conflict == 0);
+                    continue;
+                }
                 if tombstone != 0 {
                     deleted += 1;
                     continue;
                 }
-                let fact: Fact = serde_json::from_str(&payload)?;
                 if explain && sample.len() < 50 {
                     sample.push(serde_json::json!({"event":after,"revision":rev,"at":fact.at,"conflict":conflict!=0,"parser":fact.parser,"project":fact.project,"task":fact.task,"workload":fact.workload}));
                 }
@@ -143,9 +147,6 @@ impl Report {
                 }
                 if fact.at.is_none() {
                     unknown_time += 1;
-                    if bounded {
-                        continue;
-                    }
                 }
                 let day = match fact.at {
                     Some(t) if self.daily => Timestamp::from_second(t)?
@@ -203,7 +204,7 @@ impl Report {
                 let rows:Vec<_>=groups.into_iter().map(|((date,agent,model),v)|serde_json::json!({"date":date,"agent":agent,"model":model,"usage":v})).collect();
                 let shared =
                     self.fleet || self.storage.postgres_file.is_some() && !self.storage.hybrid;
-                let report = serde_json::json!({
+                let mut report = serde_json::json!({
                     "unit":"token",
                     "pricing_version":prices.as_ref().map(|b|b.version),
                     "zone":self.zone,
@@ -226,8 +227,10 @@ impl Report {
                     "lifetime_reconciliation":reasons,
                     "provenance":"derived_from_observations",
                     "coverage":if conflicts>0||coverage.1>0||coverage.2>0||bounded&&unknown_time>0{"partial"}else{"selected_inputs"},
-                    "sample":sample
                 });
+                if explain {
+                    report["sample"] = serde_json::Value::Array(sample);
+                }
                 Ok(serde_json::to_string(&report)?)
             }
             Format::Csv => {

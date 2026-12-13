@@ -380,12 +380,13 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 .chain(watched)
             {
                 enabled = true;
+                // Discovery describes the selected set even if a poll fails.
+                discovered += 1;
                 match source
                     .poll(&mut state, &metrics, native != Some(agent))
                     .await
                 {
                     Ok(ready) => {
-                        discovered += 1;
                         valid &= source.valid();
                         busy |= !ready;
                         healthy &= ready

@@ -92,8 +92,8 @@ pub struct Serve {
     #[schemars(range(min = 100, max = 60000))]
     pub export_ms: u64,
     /// Maximum queued and in-flight OTLP points for each destination.
-    #[arg(long,default_value_t=1024,value_parser=clap::value_parser!(u32).range(32..=65536))]
-    #[schemars(range(min = 32, max = 65536))]
+    #[arg(long,default_value_t=1024,value_parser=clap::value_parser!(u32).range(64..=65536))]
+    #[schemars(range(min = 64, max = 65536))]
     pub queue_points: u32,
     /// This profile represents one local Codex account. Read its quota snapshots.
     #[arg(long)]
@@ -214,9 +214,11 @@ impl Serve {
             || !(1..=86400).contains(&self.quota_ttl)
             || !(50..=60000).contains(&self.poll_ms)
             || !(100..=60000).contains(&self.export_ms)
-            || !(32..=65536).contains(&self.queue_points)
         {
             return Err("Unsupported config version or out-of-range collection limits.");
+        }
+        if !(64..=65536).contains(&self.queue_points) {
+            return Err("Set queue_points to 64..=65536 and allow room for a full OTLP snapshot.");
         }
         let native = self.receive_http.is_some() || self.receive_grpc.is_some();
         if native != self.receiver_token_file.is_some()

@@ -79,7 +79,7 @@ pub struct Source {
     scope: Option<Key>,
     cursor: Cursor,
     baseline: Option<u64>,
-    started: i64,
+    started: time::OffsetDateTime,
     new_after_start: bool,
     watched: bool,
     next_poll: Option<std::time::Instant>,
@@ -122,7 +122,7 @@ impl Source {
             scope: (!headless).then_some(scope),
             cursor: Cursor::default(),
             baseline: None,
-            started: crate::now() as i64,
+            started: time::OffsetDateTime::now_utc(),
             new_after_start: false,
             watched: false,
             next_poll: None,
@@ -130,11 +130,11 @@ impl Source {
             token_valid: true,
         }
     }
-    pub fn watch(&mut self, started: Option<i64>) {
+    pub fn watch(&mut self, started: Option<time::OffsetDateTime>) {
         self.watched = true;
         if let Some(start) = started {
             self.started = start;
-            self.new_after_start = true;
+            self.new_after_start = !self.tracked();
         }
     }
     pub fn id(&self) -> Key {
@@ -218,15 +218,10 @@ impl Source {
                 guard: key(secret, &[b""]),
                 ..Cursor::default()
             };
-            // A file discovered after the first successful directory scan can
-            // already contain a complete turn. Require fresh source timestamps.
-            self.baseline = Some(
-                if self.new_after_start && self.baseline.is_none() && !self.tracked() {
-                    0
-                } else {
-                    m.len()
-                },
-            );
+            if self.tracked() {
+                self.new_after_start = false;
+            }
+            self.baseline = Some(m.len());
         }
         let boundary = *self.baseline.get_or_insert(m.len());
         let len = (m.len() - c.offset).min((LIMIT + 1) as u64) as usize;
@@ -246,7 +241,9 @@ impl Source {
                 }
                 break;
             }
-            let live = c.offset >= boundary;
+            // A newly discovered file can contain a complete fresh turn.
+            // Its existing quota prefix may also contain historical copies.
+            let prefix = c.offset < boundary;
             c.offset += line.len() as u64;
             consumed += line.len();
             if !c.skip && line.len() > LIMIT {
@@ -265,16 +262,26 @@ impl Source {
                 continue;
             }
             let eligible = |time: Option<i64>| {
-                live && (!self.watched || time.is_some_and(|t| t > self.started))
-                    && time.is_none_or(|t| {
-                        t >= self.started && live_cutoff.is_none_or(|limit| t <= limit)
-                    })
+                if prefix && !self.new_after_start {
+                    return false;
+                }
+                let Some(t) = time else { return !self.watched };
+                if live_cutoff.is_some_and(|limit| t > limit) {
+                    return false;
+                }
+                // Re-read fractional seconds only at the watch boundary.
+                let start = self.started.unix_timestamp();
+                t > start
+                    || t == start
+                        && (!self.watched
+                            || crate::provider::observed(line)
+                                .is_some_and(|stamp| stamp > self.started))
             };
-            if quota_enabled && self.agent == Agent::Codex && quota::present(line) {
+            if quota_enabled && self.agent == Agent::Codex && quota::present(line, &c.context) {
                 match quota::decode(line) {
                     Ok(readings) => batch
                         .quotas
-                        .extend(readings.into_iter().map(|r| (r, self.watched && !live))),
+                        .extend(readings.into_iter().map(|r| (r, self.watched && prefix))),
                     Err(reason) => batch.quota_invalid.push(reason),
                 }
             }
@@ -456,10 +463,10 @@ impl Source {
         if let Some(quota) = &metrics.quota {
             let mut observed = false;
             for (reading, historical) in batch.quotas {
-                if quota.update(reading, historical) {
-                    observed = true;
-                } else {
-                    batch.quota_invalid.push("out_of_order")
+                match quota.update(reading, historical) {
+                    quota::Update::Accepted => observed = true,
+                    quota::Update::Ignored => {}
+                    quota::Update::Rejected => batch.quota_invalid.push("out_of_order"),
                 }
             }
             for reason in &batch.quota_invalid {
@@ -486,4 +493,27 @@ impl Source {
         }
         Ok(ready)
     }
+}
+
+#[test]
+fn watched_prefix_distinguishes_observations_in_the_startup_second() {
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    let mut rows = String::new();
+    for (id, suffix) in ["", ".100", ".500", ".900"].into_iter().enumerate() {
+        rows.push_str(&format!(r#"{{"type":"assistant","requestId":"{id}","timestamp":"2026-03-08T00:00:00{suffix}Z","message":{{"id":"m","usage":{{"output_tokens":80}}}}}}
+"#));
+    }
+    std::fs::write(&path, rows).unwrap();
+    let secret = [0; 32];
+    let mut source = Source::new(Agent::Claude, path, "", &secret);
+    source.watch(Some(
+        OffsetDateTime::parse("2026-03-08T00:00:00.500Z", &Rfc3339).unwrap(),
+    ));
+    let (_, batch, _) = source
+        .read(&secret, ReadMode::Live { quota: false })
+        .unwrap();
+    let credited: Vec<_> = batch.usage.iter().map(|(_, live)| *live).collect();
+    assert_eq!(credited, [false, false, false, true]);
 }

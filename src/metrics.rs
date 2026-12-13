@@ -59,6 +59,7 @@ pub struct Metrics {
     retries: Counter<u64>,
     queued: Gauge<u64>,
     capacity: Gauge<u64>,
+    snapshot_points: Gauge<u64>,
 }
 impl Metrics {
     pub fn new(m: &Meter, quota_ttl: Option<u64>, prices: Option<crate::prices::Book>) -> Self {
@@ -106,6 +107,7 @@ impl Metrics {
             retries: counter("ai_exporter_export_retries", "{attempt}"),
             queued: gauge("ai_exporter_queue_size", "{point}"),
             capacity: gauge("ai_exporter_queue_capacity", "{point}"),
+            snapshot_points: gauge("ai_exporter_snapshot_points", "{point}"),
             delivered: gauge("ai_exporter_last_success_timestamp_seconds", "s"),
         }
     }
@@ -323,9 +325,19 @@ impl Metrics {
             self.errors
                 .add(0, &[labels[0].clone(), KeyValue::new("reason", reason)]);
         }
-        for reason in ["rejected", "queue_full", "retry_exhausted", "unknown"] {
+        for reason in [
+            "rejected",
+            "queue_full",
+            "snapshot_too_large",
+            "retry_exhausted",
+            "unknown",
+        ] {
             self.drop_points(name, reason, 0);
         }
+    }
+    pub fn snapshot_points(&self, name: &'static str, points: usize) {
+        self.snapshot_points
+            .record(points as u64, &[KeyValue::new("destination", name)]);
     }
     pub fn backlog(&self, name: &'static str, points: usize) {
         self.queued

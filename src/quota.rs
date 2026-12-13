@@ -107,6 +107,12 @@ type Readings = Arc<Mutex<BTreeMap<&'static str, Reading>>>;
 #[derive(Default)]
 pub struct Quota(Readings);
 
+pub enum Update {
+    Accepted,
+    Ignored,
+    Rejected,
+}
+
 impl Quota {
     pub fn register(meter: &Meter, age: u64) -> Self {
         let store = Self::default();
@@ -157,31 +163,32 @@ impl Quota {
         store
     }
 
-    pub fn update(&self, reading: Reading, historical: bool) -> bool {
+    pub fn update(&self, reading: Reading, historical: bool) -> Update {
         let Ok(mut values) = self.0.lock() else {
-            return false;
+            return Update::Rejected;
         };
         if let Some(previous) = values.get(reading.bucket) {
-            if *previous == reading {
-                return true;
-            }
             // The reset is an estimate, not a sequence number. A newer
             // observation can legitimately move it earlier. History across
-            // files has no chronological ordering and cannot replace live data.
+            // files has no chronological ordering and cannot heal a failure.
+            if *previous == reading || historical && reading.observed < previous.observed {
+                return Update::Ignored;
+            }
             if reading.observed <= previous.observed {
-                return historical && reading.observed < previous.observed;
+                return Update::Rejected;
             }
         }
         values.insert(reading.bucket, reading);
-        true
+        Update::Accepted
     }
 }
 
 // A malformed quota must not discard an otherwise valid token delta.
-pub fn present(row: &[u8]) -> bool {
+pub fn present(row: &[u8], context: &crate::provider::Context) -> bool {
     #[derive(Deserialize)]
     struct Entry {
         r#type: String,
+        ordinal: Option<u64>,
         payload: Header,
     }
     #[derive(Deserialize)]
@@ -193,5 +200,6 @@ pub fn present(row: &[u8]) -> bool {
         e.r#type == "event_msg"
             && e.payload.r#type == "token_count"
             && e.payload.rate_limits.is_some()
+            && context.allows_quota(e.ordinal)
     })
 }

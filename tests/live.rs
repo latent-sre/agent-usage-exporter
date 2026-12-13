@@ -7,6 +7,9 @@ use std::{
 };
 use tempfile::tempdir;
 
+#[path = "live/watch.rs"]
+mod watch;
+
 struct Server(Child, String);
 impl Drop for Server {
     fn drop(&mut self) {
@@ -553,16 +556,8 @@ fn native(start: u64, end: u64, tokens: i64, temp: AggregationTemporality) -> Ba
     }
 }
 
-#[tokio::test]
-async fn native_writer_authenticated_replay_and_overlap() {
-    use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
-    use std::{
-        os::unix::fs::OpenOptionsExt,
-        time::{SystemTime, UNIX_EPOCH},
-    };
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("claude");
-    fs::write(&path, "").unwrap();
+fn receiver_token(dir: &Path) -> String {
+    use std::os::unix::fs::OpenOptionsExt;
     let token = blake3::hash(&getrandom::u64().unwrap().to_le_bytes())
         .to_hex()
         .to_string();
@@ -570,10 +565,21 @@ async fn native_writer_authenticated_replay_and_overlap() {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(dir.path().join("auth"))
+        .open(dir.join("auth"))
         .unwrap()
         .write_all(token.as_bytes())
         .unwrap();
+    token
+}
+
+#[tokio::test]
+async fn native_writer_authenticated_replay_and_overlap() {
+    use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("claude");
+    fs::write(&path, "").unwrap();
+    let token = receiver_token(dir.path());
     let h = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let g = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let hp = h.local_addr().unwrap().port().to_string();
@@ -785,6 +791,70 @@ async fn native_writer_authenticated_replay_and_overlap() {
 }
 
 #[tokio::test]
+async fn native_cumulative_baselines_preserve_small_increments() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let dir = tempdir().unwrap();
+    let token = receiver_token(dir.path());
+    let h = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = h.local_addr().unwrap().port().to_string();
+    drop(h);
+    let server = Server::start(
+        dir.path(),
+        &["--receive-http", &port, "--receiver-token-file", "auth"],
+    );
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let send = |a, b, value, temp| {
+        let mut batch = native(start + a, start + b, 0, temp);
+        let Some(Data::Sum(s)) = &mut batch.resource_metrics[0].scope_metrics[0].metrics[0].data
+        else {
+            panic!()
+        };
+        s.data_points[0].value = Some(value);
+        let request = client
+            .post(format!("http://127.0.0.1:{port}/v1/metrics"))
+            .header("content-type", "application/x-protobuf")
+            .bearer_auth(&token)
+            .body(batch.encode_to_vec());
+        async move {
+            let body = request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            Ack::decode(body).unwrap().partial_success.is_none()
+        }
+    };
+    use AggregationTemporality::{Cumulative, Delta};
+    use Value::{AsDouble, AsInt};
+    assert!(!send(0, 0, AsInt(100), Delta).await);
+    assert!(send(0, 0, AsInt(100), Cumulative).await);
+    assert!(send(0, 0, AsInt(100), Cumulative).await);
+    assert!(send(0, 1, AsInt(180), Cumulative).await);
+    server.expect(&[EIGHTY]).await;
+    let big = 1_i64 << 32;
+    assert!(send(1, 2, AsInt(big), Cumulative).await);
+    assert!(!send(1, 3, AsInt(2 * big), Cumulative).await);
+    assert!(send(1, 4, AsInt(big + 80), Cumulative).await);
+    assert!(send(4, 4, AsDouble(big as f64), Cumulative).await);
+    assert!(!send(4, 4, AsDouble(100.), Cumulative).await);
+    assert!(send(4, 6, AsDouble((big + 80) as f64), Cumulative).await);
+    assert!(!send(6, 7, AsInt(big), Delta).await);
+    assert!(!send(6, 7, AsDouble((1_u64 << 53) as f64), Cumulative).await);
+    assert!(!send(6, 7, AsInt(-1), Cumulative).await);
+    server
+        .expect(&[r#"ai_tokens_total{agent="claude",model="demo",type="output"} 240"#])
+        .await;
+}
+
+#[tokio::test]
 async fn rotated_codex_missing_intermediate_snapshot() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("session");
@@ -951,6 +1021,175 @@ async fn codex_rejects_impossible_deltas_and_preserves_zero() {
             r#"ai_unclassified_tokens_total{agent="codex",model="unknown"} 5"#,
         ])
         .await;
+}
+
+#[tokio::test]
+async fn grpc_throttling_requires_recovery_signal_and_respects_delay() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tonic::Code;
+    use tonic_types::{ErrorDetails, StatusExt};
+    struct Throttle {
+        attempt: AtomicUsize,
+        tx: mpsc::Sender<(Instant, Batch)>,
+    }
+    #[tonic::async_trait]
+    impl MetricsService for Throttle {
+        async fn export(&self, request: Request<Batch>) -> Result<Response<Ack>, Status> {
+            self.tx
+                .send((Instant::now(), request.into_inner()))
+                .await
+                .unwrap();
+            let throttle = |code, ms| {
+                Status::with_error_details(
+                    code,
+                    "PRIVATE",
+                    ErrorDetails::with_retry_info(Some(Duration::from_millis(ms))),
+                )
+            };
+            match self.attempt.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(Status::resource_exhausted("PRIVATE")),
+                1 => Err(throttle(Code::ResourceExhausted, 300)),
+                2 => Err(throttle(Code::Unavailable, 300)),
+                4 => Err(throttle(Code::ResourceExhausted, 61_000)),
+                _ => Ok(Response::new(Ack::default())),
+            }
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let (tx, mut rx) = mpsc::channel(64);
+    let relay = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(MetricsServiceServer::new(Throttle {
+                attempt: AtomicUsize::new(0),
+                tx,
+            }))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("source"), "").unwrap();
+    let server = Server::start(
+        dir.path(),
+        &[
+            "--claude",
+            "source",
+            "--otlp-grpc",
+            &port,
+            "--export-ms",
+            "100",
+        ],
+    );
+    let mut calls = Vec::new();
+    for _ in 0..6 {
+        calls.push(
+            timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert_ne!(calls[0].1, calls[1].1);
+    // The exporter observes a snapshot after collection, so the next
+    // snapshot must report the point count we actually received.
+    let first_count: usize = calls[0]
+        .1
+        .resource_metrics
+        .iter()
+        .flat_map(|r| &r.scope_metrics)
+        .flat_map(|s| &s.metrics)
+        .map(|m| match &m.data {
+            Some(Data::Gauge(g)) => g.data_points.len(),
+            Some(Data::Sum(s)) => s.data_points.len(),
+            _ => panic!("unexpected idle instrument"),
+        })
+        .sum();
+    let size = calls[1]
+        .1
+        .resource_metrics
+        .iter()
+        .flat_map(|r| &r.scope_metrics)
+        .flat_map(|s| &s.metrics)
+        .find(|m| m.name == "ai_exporter_snapshot_points")
+        .unwrap();
+    let Some(Data::Gauge(g)) = &size.data else {
+        panic!()
+    };
+    assert_eq!(size.unit, "{point}");
+    assert_eq!(
+        g.data_points[0].value,
+        Some(Value::AsInt(first_count as i64))
+    );
+    for i in [1, 2] {
+        assert!(calls[i].1 == calls[i + 1].1);
+        assert!(calls[i + 1].0.duration_since(calls[i].0) >= Duration::from_millis(i as u64 * 300));
+    }
+    assert_ne!(calls[4].1, calls[5].1);
+    server
+        .expect(&[
+            r#"ai_exporter_export_retries_total{destination="grpc"} 2"#,
+            r#"ai_exporter_metrics_dropped_total{destination="grpc",reason="rejected"} >0"#,
+            r#"ai_exporter_metrics_dropped_total{destination="grpc",reason="retry_exhausted"} >0"#,
+        ])
+        .await;
+    relay.abort();
+}
+
+#[tokio::test]
+async fn oversized_snapshot_is_distinct_from_queue_pressure() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let dir = tempdir().unwrap();
+    let mut rows = String::new();
+    for model in [
+        "demo",
+        "claude-sonnet-4-6",
+        "claude-opus-4-6",
+        "gpt-5",
+        "gpt-5.4",
+        "claude-fable-5-2",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "gpt-6.2-astra",
+    ] {
+        let mut event: serde_json::Value = serde_json::from_str(&row(model, 80)).unwrap();
+        event["message"]["model"] = model.into();
+        event["message"]["usage"] = serde_json::json!({"input_tokens":5,"output_tokens":80,"cache_read_input_tokens":5,"cache_creation_input_tokens":10});
+        rows.push_str(&format!("{event}\n"));
+    }
+    fs::write(dir.path().join("source"), rows).unwrap();
+    let server = Server::start(
+        dir.path(),
+        &[
+            "--claude",
+            "source",
+            "--otlp-http",
+            &port,
+            "--export-ms",
+            "200",
+            "--queue-points",
+            "64",
+        ],
+    );
+    let body = server.expect(&[
+        r#"ai_exporter_metrics_dropped_total{destination="http",reason="snapshot_too_large"} >0"#,
+        r#"ai_exporter_metrics_dropped_total{destination="http",reason="queue_full"} 0"#,
+    ]).await;
+    let size = body
+        .lines()
+        .find_map(|line| line.strip_prefix(r#"ai_exporter_snapshot_points{destination="http"} "#))
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(size > 64);
+    let schema = Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
+        .arg("config-schema")
+        .output()
+        .unwrap();
+    let schema: serde_json::Value = serde_json::from_slice(&schema.stdout).unwrap();
+    assert_eq!(schema["properties"]["queue_points"]["minimum"], 64);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1164,16 +1403,10 @@ async fn malformed_quota_does_not_hide_valid_tokens() {
 #[tokio::test]
 async fn explicit_native_mappings_require_matching_shape_and_unit() {
     use opentelemetry_proto::tonic::metrics::v1::{Histogram, HistogramDataPoint};
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
     for mapping in ["codex", "genai-agy"] {
         let dir = tempdir().unwrap();
-        let token = blake3::hash(&getrandom::u64().unwrap().to_le_bytes())
-            .to_hex()
-            .to_string();
-        let auth = dir.path().join("auth");
-        fs::write(&auth, &token).unwrap();
-        fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+        let token = receiver_token(dir.path());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port().to_string();
         drop(listener);

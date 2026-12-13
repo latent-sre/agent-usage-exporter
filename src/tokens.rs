@@ -117,6 +117,10 @@ pub struct Baseline {
     // Legacy checkpoints only stored Unix seconds.
     #[serde(default)]
     nanos: u32,
+    // An undated observation breaks interval attribution but must not
+    // allow a subsequent dated copy to move backwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_dated: Option<(i64, u32)>,
     #[serde(flatten)]
     pub last: Totals,
     #[serde(default)]
@@ -130,11 +134,12 @@ impl Baseline {
             high: last,
             observed: time.map(|t| t.unix_timestamp()),
             nanos: time.map_or(0, |t| t.nanosecond()),
+            last_dated: None,
         }
     }
 
     pub fn timestamp(&self) -> Option<(i64, u32)> {
-        self.observed.map(|s| (s, self.nanos))
+        self.observed.map(|s| (s, self.nanos)).or(self.last_dated)
     }
 
     pub fn repeat(&mut self, time: Option<time::OffsetDateTime>) {
@@ -143,6 +148,7 @@ impl Baseline {
         {
             self.observed = Some(t.unix_timestamp());
             self.nanos = t.nanosecond();
+            self.last_dated = None;
         }
     }
 
@@ -187,6 +193,11 @@ impl Baseline {
         let tokens = next.difference(self.last)?;
         *self = Self {
             high,
+            last_dated: if time.is_none() {
+                self.timestamp()
+            } else {
+                None
+            },
             ..Self::new(next, time)
         };
         Ok(tokens)
@@ -230,6 +241,10 @@ pub struct Span {
     pub basis: i64,
     pub start: i64,
     pub end: i64,
+    // The same increment can be represented by a different cumulative
+    // field on another replica. Only store endpoints, never raw rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comparable: Vec<(i64, i64, i64)>,
     // Import hint only. The stored fact must match the same forward delta.
     #[serde(skip)]
     pub recovered: bool,
@@ -245,27 +260,36 @@ impl Totals {
     }
 
     pub fn span(self, old: Self, session: Key) -> Option<Span> {
-        for (basis, prior, current) in [
+        let mut ranges = [
             (0, old.total_tokens, self.total_tokens),
             (1, old.output_tokens, self.output_tokens),
             (2, old.input_tokens, self.input_tokens),
-        ] {
-            if let (Some(a), Some(b)) = (prior, current)
-                && b > a
-            {
-                return Some(Span {
-                    session,
-                    basis,
-                    start: a.try_into().ok()?,
-                    end: b.try_into().ok()?,
-                    recovered: false,
-                });
-            }
-        }
-        None
+        ]
+        .into_iter()
+        .filter_map(|(basis, prior, current)| {
+            let (start, end) = prior.zip(current)?;
+            (end > start).then_some((basis, i64::try_from(start).ok()?, i64::try_from(end).ok()?))
+        });
+        let (basis, start, end) = ranges.next()?;
+        Some(Span {
+            session,
+            basis,
+            start,
+            end,
+            comparable: ranges.collect(),
+            recovered: false,
+        })
     }
 
     pub fn validate(self) -> Result<(), Failure> {
+        // Every credit must fit the signed SQLite and PostgreSQL guard keys.
+        if [self.input_tokens, self.output_tokens, self.total_tokens]
+            .into_iter()
+            .flatten()
+            .any(|n| n > i64::MAX as u64)
+        {
+            return Err(Failure::Ambiguous);
+        }
         if self.input_tokens.is_none()
             && self.output_tokens.is_none()
             && self.total_tokens.is_none()

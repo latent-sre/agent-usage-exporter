@@ -466,6 +466,19 @@ codex = "codex"
                 'ai_tokens_total{agent="claude",type="cache_read"}')), "second Claude request")
             coverage(0)
             assert cache_ratio() == [], "missing cache creation must hide the ratio"
+    # The gauge describes the previous export. Use consecutive snapshots
+    # after the fixture settles and count decoded points independently.
+    def snapshot_size(transport):
+        lines = (work / (transport + ".jsonl")).read_text().splitlines()
+        sizes = [sum(len(kind["dataPoints"]) for r in json.loads(line)["resourceMetrics"]
+                     for scope in r["scopeMetrics"] for metric in scope["metrics"]
+                     for kind in metric.values() if isinstance(kind, dict) and "dataPoints" in kind)
+                 for line in lines[-2:]]
+        return sizes[0] if len(sizes) == 2 and sizes[0] == sizes[1] else None
+
+    sizes = {(name,): wait(lambda: snapshot_size(name), name + " stable point count")
+             for name in ("http", "grpc")}
+    check(None, "ai_exporter_snapshot_points", sizes, ("destination",), gauge=True)
     amount = "1080" if codex_native else "1117 (37 unclassified)"
     print(f"Verified Claude +1105, Codex +{amount}, agy +{1031 if args.headless else 31}", ui + "/d/agent-live", flush=True)
     if args.hold:

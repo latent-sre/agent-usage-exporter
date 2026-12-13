@@ -8,6 +8,9 @@ use std::{
 };
 use tempfile::tempdir;
 
+#[path = "history/codex.rs"]
+mod codex;
+
 fn command(root: &Path, store: &[&str], args: &[&str]) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
         .current_dir(root)
@@ -206,8 +209,8 @@ fn codex_archives_and_inheritance() {
         ],
     );
     assert_eq!(a["accepted"], 1);
-    assert_eq!(a["ambiguous"], 3); // two inherited rows and one older session snapshot
-    assert_eq!(a["baselines"], 1);
+    assert_eq!(a["ambiguous"], 2); // two inherited rows
+    assert_eq!(a["baselines"], 2);
     let r = run(root, &[], &["report"]);
     assert_eq!(r["total"]["tokens"], 1080);
     assert_eq!(r["total"]["quantities"]["output"], 50);
@@ -1317,5 +1320,272 @@ fn correction_can_retain_a_guard_on_an_earlier_basis() {
         ],
     );
     run(root, &store, &["sync"]);
-    assert_eq!(run(root, &store[..8], &["verify"])["tokens"], 110);
+    let direct = &store[..8];
+    assert_eq!(run(root, direct, &["verify"])["tokens"], 110);
+    run(
+        root,
+        direct,
+        &["retention", "--before", "2026-03-09", "--apply"],
+    );
+    let retained = run(root, direct, &["verify"]);
+    assert_eq!(retained["tokens"], 0);
+    assert_eq!(retained["revisions"], 1);
+    let copied = run(root, &store, &["migrate", "--to", "sqlite", "--apply"]);
+    assert_eq!(copied["destination"]["digest"], retained["digest"]);
+    assert_eq!(run(root, &store, &["backup", "--to", "saved"]), retained);
+    assert_eq!(
+        run(root, &store, &["migrate", "--to", "postgres", "--apply"])["matched"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn verification_requires_the_winning_revision_and_unresolved_conflicts() {
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    for conflict in [false, true] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fixture(root);
+        run(root, &[], &["import", "--claude-root", "PRIVATE"]);
+        let first = run(root, &[], &["explain"]);
+        let id = first["sample"][0]["event"].as_str().unwrap();
+        let corruption = if conflict {
+            fs::write(root.join("changed"), row("R", START, 90)).unwrap();
+            run(root, &[], &["import", "--claude", "changed"]);
+            assert_eq!(run(root, &[], &["verify"])["conflicts"], 1);
+            "UPDATE aue_events SET conflicted=0"
+        } else {
+            run(
+                root,
+                &[],
+                &[
+                    "correct",
+                    "--event",
+                    id,
+                    "--revision",
+                    "1",
+                    "--output",
+                    "90",
+                    "--apply",
+                ],
+            );
+            assert_eq!(run(root, &[], &["verify"])["tokens"], 1090);
+            "UPDATE aue_events SET (revision, digest, payload) =
+             (SELECT revision,digest,payload FROM aue_revisions WHERE revision=1)"
+        };
+        let mut db = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new().filename(root.join("history/ledger.sqlite")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sqlx::query(corruption)
+                .execute(&mut db)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        db.close().await.unwrap();
+        for args in [&["verify"][..], &["backup", "--to", "saved"]] {
+            assert!(!command(root, &[], args).status.success());
+        }
+    }
+}
+
+fn replica<'a>(uri: &'a str, machine: &'a str, dir: &'a str) -> [&'a str; 11] {
+    [
+        "--postgres-file",
+        uri,
+        "--key-file",
+        "key",
+        "--account",
+        "restore",
+        "--installation",
+        machine,
+        "--history-dir",
+        dir,
+        "--hybrid",
+    ]
+}
+
+#[test]
+#[ignore = "requires AUE_TEST_POSTGRES_FILE pointing to a disposable PostgreSQL database"]
+fn restore_keeps_the_source_identity_but_separates_receipts_from_late_deliveries() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let old = replica(&uri, "a", "old");
+    let restored = replica(&uri, "a", "restored");
+    let import = ["import", "--claude-root", "PRIVATE"];
+    run(root, &old, &import);
+    run(root, &old, &["sync"]);
+    run(root, &old, &["import", "--claude", "outside"]);
+    let restore = ["migrate", "--to", "sqlite", "--apply"];
+    run(root, &restored, &restore);
+    assert_eq!(run(root, &old, &["sync"])["acknowledged"], 1);
+    fs::write(root.join("new"), row("new", START, 50)).unwrap();
+    run(root, &restored, &["import", "--claude", "new"]);
+    let local = root.join("restored/ledger.sqlite");
+    let pending = fs::read(&local).unwrap();
+    assert_eq!(run(root, &restored, &["sync"])["acknowledged"], 1);
+    fs::write(&local, pending).unwrap();
+    // Even when the manifests match, never abandon an undrained queue.
+    assert!(!command(root, &restored, &restore).status.success());
+    assert_eq!(run(root, &restored, &["sync"])["duplicate_receipts"], 1);
+    run(root, &restored, &restore);
+    assert_eq!(
+        run(root, &restored, &["import", "--claude", "new"])["rows"],
+        0
+    );
+    assert_eq!(
+        run(root, &restored, &["report", "--fleet"])["total"]["tokens"],
+        4120
+    );
+}
+
+#[test]
+#[ignore = "requires AUE_TEST_POSTGRES_FILE pointing to a disposable PostgreSQL database"]
+fn compacted_history_reconciles_only_older_revisions_of_suppressed_events() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let local = replica(&uri, "a", "old");
+    let direct = &local[..8];
+    run(root, &local, &["import", "--claude-root", "PRIVATE"]);
+    run(root, &local, &["sync"]);
+    run(
+        root,
+        &local,
+        &["retention", "--before", "2026-03-09", "--apply"],
+    );
+    let retained = run(root, &local, &["verify"]);
+    assert_eq!(retained["revisions"], 1);
+    run(root, &local, &["sync"]);
+    assert_eq!(run(root, direct, &["verify"])["revisions"], 2);
+    // Importing the peer's older evidence must not undo local retention.
+    assert!(
+        !command(root, &local, &["migrate", "--to", "sqlite", "--apply"])
+            .status
+            .success()
+    );
+    assert_eq!(run(root, &local, &["verify"])["revisions"], 1);
+    let migrate = ["migrate", "--to", "postgres", "--apply"];
+    let copied = run(root, &local, &migrate);
+    assert_eq!(copied["destination"]["digest"], retained["digest"]);
+    assert_eq!(run(root, direct, &["verify"])["revisions"], 1);
+    run(root, direct, &["import", "--claude", "outside"]);
+    let before = run(root, direct, &["verify"]);
+    assert!(!command(root, &local, &migrate).status.success());
+    assert_eq!(run(root, direct, &["verify"]), before);
+}
+
+#[tokio::test]
+#[ignore = "requires AUE_TEST_POSTGRES_FILE pointing to a disposable PostgreSQL database"]
+async fn suppression_wins_in_both_delivery_orders() {
+    use sqlx::{Connection, PgConnection};
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let a = replica(&uri, "a", "a");
+    let b = replica(&uri, "b", "b");
+    for store in [a, b] {
+        run(root, &store, &["import", "--claude-root", "PRIVATE"]);
+        let local = run(root, &store, &["explain"]);
+        let id = local["sample"][0]["event"].as_str().unwrap();
+        let revision = if store == b {
+            run(
+                root,
+                &store,
+                &[
+                    "correct",
+                    "--event",
+                    id,
+                    "--revision",
+                    "1",
+                    "--output",
+                    "90",
+                    "--apply",
+                ],
+            );
+            "2"
+        } else {
+            "1"
+        };
+        run(
+            root,
+            &store,
+            &[
+                "correct",
+                "--event",
+                id,
+                "--revision",
+                revision,
+                "--delete",
+                "--apply",
+            ],
+        );
+    }
+    // Use another empty PostgreSQL schema in the disposable cluster to
+    // deliver the exact same signed revisions in the opposite order.
+    let url = fs::read_to_string(&uri).unwrap();
+    let mut db = PgConnection::connect(url.trim()).await.unwrap();
+    sqlx::raw_sql("CREATE SCHEMA delete_ab; CREATE SCHEMA delete_ba;")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let mut manifests = Vec::new();
+    for (schema, order) in [("delete_ab", [a, b]), ("delete_ba", [b, a])] {
+        private(
+            root,
+            schema,
+            &format!("{}&options=-csearch_path%3D{schema}", url.trim()),
+        );
+        for mut store in order {
+            store[1] = schema;
+            let file = root.join(store[9]).join("ledger.sqlite");
+            let pending = fs::read(&file).unwrap();
+            run(root, &store, &["sync"]);
+            fs::write(&file, pending).unwrap();
+        }
+        let mut direct = a;
+        direct[1] = schema;
+        let result = run(root, &direct[..8], &["verify"]);
+        assert_eq!(result["tokens"], 0);
+        assert_eq!(result["deletions"], 1);
+        manifests.push(result);
+    }
+    assert_eq!(manifests[0], manifests[1]);
+}
+
+#[test]
+#[ignore = "requires AUE_TEST_POSTGRES_FILE pointing to a disposable PostgreSQL database"]
+fn retention_cannot_discard_a_peers_wider_reservation() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let wide = replica(&uri, "a", "wide");
+    let narrow = replica(&uri, "b", "narrow");
+    for (store, start) in [(wide, 100), (narrow, 150)] {
+        write_codex_interval(root, start, 200);
+        run(root, &store, &["import", "--codex", "interval"]);
+        run(root, &store, &["sync"]);
+    }
+    run(
+        root,
+        &narrow,
+        &["retention", "--before", "2026-03-09", "--apply"],
+    );
+    run(root, &narrow, &["sync"]);
+    let before = run(root, &narrow[..8], &["verify"]);
+    assert!(
+        !command(root, &narrow, &["migrate", "--to", "postgres", "--apply"])
+            .status
+            .success()
+    );
+    assert_eq!(run(root, &narrow[..8], &["verify"]), before);
 }

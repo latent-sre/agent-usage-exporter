@@ -44,6 +44,7 @@ pub struct Store {
     pub scope: String,
     pub secret: Key,
     pub installation: String,
+    pub(super) delivery: String,
     pub enqueue: bool,
     max_pending: i64,
     pub(super) available: Option<i64>,
@@ -204,12 +205,27 @@ impl Storage {
                 .execute(&mut *tx)
                 .await?;
         }
+        // An older writer may still have unsent deliveries, invisible to
+        // PostgreSQL at restore time. Only receipts use the fresh identity.
+        let delivery = if write && self.hybrid && !direct {
+            sqlx::query_scalar(
+                "SELECT delivery FROM aue_delivery_epochs WHERE scope=$1 AND installation=$2",
+            )
+            .bind(&scope)
+            .bind(&installation)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            None
+        }
+        .unwrap_or_else(|| installation.clone());
         tx.commit().await?;
         Ok(Store {
             db,
             scope,
             secret,
             installation,
+            delivery,
             enqueue: self.hybrid && !direct,
             max_pending: self.max_pending,
             available: None,
@@ -253,7 +269,7 @@ impl Store {
         Ok(Writer {
             tx,
             scope: &self.scope,
-            installation: &self.installation,
+            installation: &self.delivery,
             remaining: self.available,
             available: &mut self.available,
             secret: &self.secret,
@@ -268,6 +284,11 @@ impl Writer<'_> {
         Ok(())
     }
     pub(super) async fn apply(&mut self, id: &str, revision: i64, fact: &Fact) -> Result<Applied> {
+        // Legacy outboxes could contain an increment with no representable
+        // interval. Never acknowledge it as safe to credit on another peer.
+        if fact.agent == Agent::Codex && !fact.deleted && fact.span.is_none() {
+            return Err("missing Codex interval".into());
+        }
         let mut payload = serde_json::to_string(fact)?;
         let mut digest = fingerprint(self.secret, id, revision, &payload);
         let now = crate::now() as i64;
@@ -280,9 +301,26 @@ impl Writer<'_> {
             .bind(id)
             .fetch_optional(&mut *db)
             .await?;
-            if let Some((deleted, rev, prior_digest, prior_payload)) = current {
+            if let Some((deleted, mut rev, mut prior_digest, mut prior_payload)) = current {
                 if deleted != 0 {
-                    return Ok(Applied::Older);
+                    // A logical deletion keeps earlier normalized history.
+                    // A replica's delayed correction belongs to that history,
+                    // but must never recreate data after retention or win.
+                    if revision == 1 {
+                        return Ok(Applied::Older);
+                    }
+                    let original = sqlx::query_as(
+                        "SELECT revision,digest,payload FROM aue_revisions
+                         WHERE scope=$1 AND event_id=$2 AND revision=1 ORDER BY digest LIMIT 1",
+                    )
+                    .bind(self.scope)
+                    .bind(id)
+                    .fetch_optional(&mut *db)
+                    .await?;
+                    let Some(original) = original else {
+                        return Ok(Applied::Older);
+                    };
+                    (rev, prior_digest, prior_payload) = original;
                 }
                 if prior_digest != digest {
                     // Receipts bind the incoming payload. The ledger binds the
@@ -291,13 +329,22 @@ impl Writer<'_> {
                         return Err("invalid prior fingerprint".into());
                     }
                     let prior: Fact = serde_json::from_str(&prior_payload)?;
-                    if prior.project != fact.project || prior.task != fact.task {
-                        let mut canonical = fact.clone();
-                        canonical.project = prior.project;
-                        canonical.task = prior.task;
-                        payload = serde_json::to_string(&canonical)?;
-                        digest = fingerprint(self.secret, id, revision, &payload);
+                    let mut canonical = fact.clone();
+                    canonical.project = prior.project;
+                    canonical.task = prior.task;
+                    // Older peers sent only the primary interval. Missing
+                    // secondary coordinates alone are not a conflict. Match
+                    // the original encoding without relaxing any usage checks.
+                    if revision == rev
+                        && let (Some(old), Some(new)) = (&prior.span, &mut canonical.span)
+                        && (old.comparable.is_empty() || new.comparable.is_empty())
+                        && (old.session, old.basis, old.start, old.end)
+                            == (new.session, new.basis, new.start, new.end)
+                    {
+                        new.comparable.clone_from(&old.comparable);
                     }
+                    payload = serde_json::to_string(&canonical)?;
+                    digest = fingerprint(self.secret, id, revision, &payload);
                 }
             }
         }
@@ -319,7 +366,9 @@ impl Writer<'_> {
         let changed=sqlx::query("INSERT INTO aue_events VALUES($1,$2,$3,$4,$5,$6,0,$7)
             ON CONFLICT(scope,event_id) DO UPDATE SET revision=excluded.revision,digest=excluded.digest,
             happened=excluded.happened,payload=excluded.payload,conflicted=0,deleted=excluded.deleted
-            WHERE aue_events.deleted=0 AND (excluded.revision>aue_events.revision OR excluded.deleted=1)")
+            WHERE (aue_events.deleted=0 AND (excluded.revision>aue_events.revision OR excluded.deleted=1))
+               OR (aue_events.deleted=1 AND excluded.deleted=1 AND
+                   (excluded.revision,excluded.digest)>(aue_events.revision,aue_events.digest))")
             .bind(self.scope).bind(id).bind(revision).bind(&digest).bind(fact.at).bind(&payload).bind(deleted).execute(&mut *db).await?;
         let mut result = if changed.rows_affected() == 1 {
             if revision == 1 {
@@ -343,9 +392,10 @@ impl Writer<'_> {
             && !fact.deleted
         {
             let session = hex(span.session);
+            let incomparable = super::cross_basis_overlap(db, self.scope, id, span).await?;
             let overlap:Option<i64>=sqlx::query_scalar("SELECT finish FROM aue_spans WHERE scope=$1 AND session_id=$2 AND basis=$3 AND begin_at<$4 AND finish>$5 AND event_id<>$6 LIMIT 1")
                 .bind(self.scope).bind(&session).bind(span.basis).bind(span.end).bind(span.start).bind(id).fetch_optional(&mut *db).await?;
-            if overlap.is_some() {
+            if incomparable || overlap.is_some() {
                 sqlx::query("UPDATE aue_events SET conflicted=1 WHERE scope=$1 AND event_id=$2")
                     .bind(self.scope)
                     .bind(id)
