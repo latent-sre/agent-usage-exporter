@@ -2,7 +2,9 @@
 
 A local-first Rust application for understanding what AI coding agents consume, how much subscription capacity remains, and how reliable those numbers are.
 
-**Development preview.** [Build and run the local exporter](docs/preview.md) with synthetic Claude Code, Codex and Antigravity CLI JSONL. The binary serves Prometheus and sends OTLP over HTTP/protobuf and gRPC. Both transports can receive authenticated Claude token sums. Use the [disposable stack](examples/README.md) to check the live Grafana panel. The broader workflows below are planned. See [roadmap progress](docs/roadmap.md) for evidence and limits. The project is private pending licensing and a public name.
+**Private v0.1 candidate.** [Build and run the local exporter](docs/preview.md) with synthetic Claude Code, Codex and Antigravity CLI JSONL. The binary serves Prometheus and sends OTLP over HTTP/protobuf and gRPC. Both transports accept authenticated Claude sums, Codex histograms or explicit GenAI counter mappings. Try the [private history preview](docs/history.md) for offline imports, reports and shared storage tests. Use the [disposable stack](examples/README.md) to check the live Grafana panel. See [qualification results](docs/qualification.md) for synthetic coverage and limitations. The [roadmap](docs/roadmap.md) tracks deferred release gates. The project is private pending licensing and a public name.
+
+For a login-free first run, use `cargo run --locked --release -- demo`. The [synthetic month](examples/README.md#try-the-synthetic-month) also supports a retained private dataset for reports and a live dashboard.
 
 ## First milestone — see real usage in Grafana
 
@@ -14,7 +16,7 @@ Local usage records ──┐                          ┌─ /metrics → Alloy
 OTLP metrics ─────────┘                          └─ OTLP → independent collector
 ```
 
-The [first export walkthrough](docs/telemetry.md) starts with a single counter and follows it through both outputs. It uses private local checkpoints and works without a shared database. The broader [v0.1 release plan](docs/roadmap.md) adds historical reporting, all three storage modes and operator tools once the live path is proven.
+The [first export walkthrough](docs/telemetry.md) starts with a single counter and follows it through both outputs. It uses private local checkpoints and works without a shared database. Historical reporting is a separate opt-in workflow with three storage modes.
 
 ## What should I be able to do?
 
@@ -33,7 +35,7 @@ Use the native executable on the machine running the CLIs, or run the same execu
 | --- | --- | --- |
 | SQLite | One local file per installation | Local history and reports continue offline |
 | PostgreSQL | One shared database with direct writers | Durable ingestion pauses. Retained source files can be replayed. Live observations may be missed |
-| Hybrid | Local SQLite plus a shared PostgreSQL history | A local queue holds committed changes until delivery resumes, within a configured disk budget |
+| Hybrid | Local SQLite plus a shared PostgreSQL history | A local queue holds committed changes until delivery resumes, within a configured revision limit |
 
 OpenTelemetry metrics travel in **both directions** from the first milestone. A live measure uses one source at a time. The historical ledger counts identifiable requests separately so an import cannot inflate today's chart.
 

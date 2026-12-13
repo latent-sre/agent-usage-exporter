@@ -18,6 +18,15 @@ Only emit zero for a known zero. Once enabled, initialize bounded operational co
 
 ## Input coverage
 
+The table below records implementation evidence separately from installed CLI qualification. All provider inputs are synthetic. A version string in a fixture tests parsing only.
+
+| Reference | Exercised | Coverage limit |
+| --- | --- | --- |
+| Claude Code JSONL and [monitoring documentation](https://code.claude.com/docs/en/monitoring-usage), CLI version unverified | Request and message identity, optional sidechain flag, four token classes, native token sums | No identity from a transcript path or automatic provider configuration |
+| Codex fixture version 0.177.3 and [source snapshot 640a5d9](https://github.com/openai/codex/blob/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/rollout/src/recorder_tests.rs#L806-L876) | Active and archived running totals, paginated forks, lifecycle, quota, turn histogram sums | A paginated child must match the parent, history-base cutoff, logical cutoff and header ordinal. Only rows above the boundary qualify. The first child total establishes a new baseline. Legacy forks and ambiguous reverts remain excluded |
+| agy [headless documentation](https://antigravity.google/docs/cli/headless/) and [interactive trial](../trials/parser-comparison/README.md), [1.5.29 print-mode check](qualification.md#antigravity-cli-provider-check) | Selected transcript steps or one final result per fresh conversation | No provider-native OTLP proof or database reader. Repeated changed results remain ambiguous |
+| GenAI revision 203e363 | Explicit inference counters with inclusive parents | No automatic fallback to legacy histograms |
+
 These are candidate sources for version-specific tests. Publish verified support by feature, CLI version and collection mode. Never infer support for every instrument from the presence of a source.
 
 | Agent | Token and session evidence | Capacity and context evidence | Additional signals to qualify |
@@ -29,7 +38,7 @@ These are candidate sources for version-specific tests. Publish verified support
 
 Select one live writer per measure as described in [telemetry](telemetry.md). All agent families below apply only to verified inputs in this matrix. The exporter supplies its own health, delivery and storage measurements. Keep a specific capability disabled when the source lacks the needed evidence.
 
-Use bounded agent, model, tool, reason, state and destination values. Use a catalog fallback of `unknown` for unrecognized models. Reserve explicit aliases for destinations and quota scopes. Never label by request, session, task, account ID, email, filesystem path, URL, raw tool name or error text. Evaluate provider, billing mode, execution mode and reasoning effort as optional bounded reporting dimensions before adding them to any live series.
+Use bounded agent, model, tool, reason, state and destination values. The [exact model allowlist](../src/provider.rs) includes selected [Claude](https://platform.claude.com/docs/en/models/overview) and [Codex](https://developers.openai.com/codex/models/) IDs. Unrecognized models map to `unknown`. Reserve explicit aliases for destinations and quota scopes. Never label by request, session, task, account ID, email, filesystem path, URL, raw tool name or error text. Evaluate provider, billing mode, execution mode and reasoning effort as optional bounded reporting dimensions before adding them to any live series.
 
 ## First preview
 
@@ -38,6 +47,8 @@ Use bounded agent, model, tool, reason, state and destination values. Use a cata
 | Example | Kind | Source and meaning |
 | --- | --- | --- |
 | `ai_tokens_total{agent="claude",model="demo",type="output"} 80` | C | Verified disjoint token contributions. Start with output, then add the categories below |
+| `ai_input_breakdown_complete{agent="claude"} 1` | G | File input starts at 1. A live credited request missing uncached input, cache reads or cache writes sets it to 0 until the process counters reset. Explicit zeroes are complete. Native Claude streams report 0 because their per-request alignment is unknown. Require 1 and a positive input total before displaying cache share |
+| `ai_included_tokens_total{agent="codex",model="demo",type="cache_read"} 600` | C | Native cache read, cache write or reasoning subtotal. Never add to classified usage |
 | `ai_reported_tokens_total{agent="codex",model="demo"} 1080` | C | Total explicitly supplied by the source, converted from running totals where necessary. Independent cross-check |
 | `ai_unclassified_tokens_total{agent="codex",model="demo"} 37` | C | Known tokens with no safe allocation. Includes total-only events and verified residuals |
 
@@ -52,11 +63,16 @@ For example, 1,000 input including 600 cache reads and 80 output including 30 re
 | Claude assistant usage | The [uncached input and cache fields](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) are disjoint. Use `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens` and `output_tokens`. Never add nested cache lifetime subtotals again. Output and both request identifiers are required |
 | Claude native | Map [token counter](https://code.claude.com/docs/en/monitoring-usage) types `input`, `cacheRead`, `cacheCreation` and `output` to `input`, `cache_read`, `cache_write` and `output`. Each stream has its own baseline |
 | Codex session | Subtract adjacent compatible [running totals](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs) before splitting cached input and reasoning from their parents. When a subtotal is missing, emit the corresponding inclusive side. Use inclusive input for ambiguous cache writes. Do not add `last_token_usage` |
+| Codex native | [Per-model turn histograms](https://github.com/openai/codex/blob/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/core/src/state/turn_token_usage.rs) use `codex.turn.token_usage`, [empty unit](https://github.com/openai/codex/blob/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/otel/src/metrics/client.rs) and `token_type`. Sum input and output separately as inclusive quantities. Report total independently. Track cached input, cache writes and reasoning as subtotals. Histogram count cannot establish a turn count. Independent intervals cannot prove a residual |
+| Generic OTLP | [GenAI conventions at 203e363](https://github.com/open-telemetry/semantic-conventions-genai/blob/203e363943bd35b0f1d32cc9ba8bc17bb64b181d/docs/gen-ai/gen-ai-token-metrics.md) define monotonic `gen_ai.client.inference.usage.*` counters in `{token}`. Accept inclusive input and output and the three separate subtotals. Reject per-operation histograms and legacy names to prevent overlap |
+| agy headless | Count one successful final result per fresh conversation. Require input plus output to equal total. Emit both sides as inclusive and report total separately. Do not infer separate cache or thinking contributions or invent a timestamp |
 | agy transcript | Only `output_inclusive` is verified. The transcript cache and input relationship remains unresolved |
 
 A Codex `total_tokens` delta independently increments `ai_reported_tokens_total`. Any positive remainder after subtracting the disjoint classified deltas increments `ai_unclassified_tokens_total` and counts one live unclassified record. A total-only interval contributes entirely to that remainder. A field that reappears needs another reading before it can contribute a delta. This avoids reclassifying usage already counted during the gap. Missing reported totals can reduce coverage, so compare counters only for matching intervals. Regressions, impossible splits and negative remainders count as discrepancies and leave the previous accepted baseline intact.
 
 ### Quotas
+
+The optional [Codex snapshot reader](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs) accepts the `codex` pool and the synthetic compatibility aliases `codex_spark` and `codex-spark`. It maps primary and secondary slots to `primary`, `secondary`, `spark_primary` and `spark_secondary`. The supported durations are 60, 300, 1,440 and 10,080 minutes. Input must include a timestamp, a known pool, a valid reset and a nonnegative used percentage. Usage of 100% or above means zero remaining. Order by the full RFC 3339 observation time, including fractional seconds. Export timestamps and calculate freshness in whole seconds. A newer valid snapshot can revise the estimated reset in either direction. Older readings cannot replace it. The initial scan establishes quota health. Later file discoveries can refresh readings without replacing the last live health check. Conflicting and malformed rows in those files still count as rejections. Appends update health. Older live appends are rejected. Inherited quota rows in unresolved forks and rows at or before a paginated fork cutoff cannot update quota. Freshness expires at the earlier of reset and TTL. Unknown pools and unsupported windows do not become labels. The live readings are in memory and resume on a new observation.
 
 Every series uses the same identity. `scope` is a configured non-identifying alias, `bucket` distinguishes independent limits, and `window` is a bounded duration alias based on provider evidence. Use `local` for a single local scope. Omit ambiguous account-specific readings. Keep a shared quota once per account and bucket, even with multiple reporting machines. Never sum percentages across replicas.
 
@@ -85,7 +101,11 @@ Keep reset time out of labels. Expire readings on the earlier of the reset bound
 | `ai_sessions_active{agent="agy"} 2` | G | Currently open sessions with reliable lifecycle evidence |
 | `ai_turns_total{agent="codex"} 9` | C | Completed turns. One turn can contain several model requests |
 
-Use a fixed feature list covering discovery, tokens, cache, reasoning, model, account attribution, quota, context, sessions, turns, tools, subagents, history and native OTLP. A collector can successfully process tokens while quota collection fails. A quiet but healthy reader stays up. Do not infer open sessions from the number of files.
+The Codex reader counts a non-fork session metadata start once and accepts `task_complete` and `turn_complete` with stable turn IDs. Replay keys are private and session-scoped. Only numeric three-part CLI versions are admitted, at most eight distinct values per process. Capability 1 records positive evidence from a recognized observation. Feature enablement follows the configuration, and feature health describes the last check. Selecting a native mapping makes it the sole token writer for its agent. Missing or unsupported fields remain absent.
+
+For native input, a rejected point on a mapped instrument sets both `tokens` and `native_otlp` health to zero, even when the batch also contains valid points. Valid points still contribute. A subsequent batch with fresh credit and no mapped rejections restores health. Unrelated instruments and duplicate-only retries leave health unchanged. Capability evidence survives a failed check.
+
+Use a fixed feature list covering discovery, tokens, cache, reasoning, model, account attribution, quota, context, sessions, turns, tools, subagents, history and native OTLP. A collector can successfully process tokens while quota collection fails. Live billing identity is unknown, represented by disabled `account_attribution`. A configured local quota profile does not identify a payer for live tokens. A quiet but healthy reader stays up. When Codex input becomes readable again, previously observed session and turn checks recover without a new event. Quota retains its last validation status across the outage. Freshness is reported separately. Do not infer open sessions from the number of files.
 
 ### Reader health and accounting quality
 
@@ -100,6 +120,7 @@ Use a fixed feature list covering discovery, tokens, cache, reasoning, model, ac
 | `ai_collector_parse_errors_total{agent="claude",reason="schema"} 1` | C | Invalid complete records by bounded error class |
 | `ai_collector_duplicates_suppressed_total{agent="claude"} 8` | C | Identified repeats removed before accounting |
 | `ai_collector_unclassified_records_total{agent="codex"} 1` | C | Records with unallocated usage |
+| `ai_collector_quota_rejections_total{agent="codex",reason="unknown_bucket"} 1` | C | Invalid or unrecognized local quota observation. Other bounded reasons are `schema`, `timestamp`, `unsupported_window`, `invalid_value`, `missing_window` and `out_of_order` |
 | `ai_collector_unknown_models_total{agent="agy"} 2` | C | Observations with missing or unmapped model |
 | `ai_collector_accounting_discrepancies_total{agent="codex"} 1` | C | Unresolved conflicts or inconsistent totals |
 | `ai_collector_scan_duration_seconds{agent="agy"} 0.04` | H | Duration of one scan |
@@ -121,10 +142,12 @@ A point is one numeric or histogram data point. Keep request, point and retry co
 | `ai_exporter_export_retries_total{destination="lab"} 1` | C | Additional delivery attempts |
 | `ai_exporter_queue_size{destination="lab"} 8` | G | Buffered points awaiting delivery |
 | `ai_exporter_queue_capacity{destination="lab"} 1000` | G | Configured queue limit in points |
+| `ai_exporter_snapshot_points{destination="lab"} 37` | G | Points in the most recent attempted snapshot, including failed queue admissions. Each push observes the previous measurement |
 | `ai_exporter_last_success_timestamp_seconds{destination="lab"} 1799996400` | G | Last fully acknowledged push |
 | `ai_otlp_receiver_requests_total{transport="grpc"} 10` | C | Incoming HTTP/protobuf or gRPC export requests |
 | `ai_otlp_duplicate_points_total{transport="grpc"} 1` | C | Identified replayed points |
 | `ai_otlp_out_of_order_points_total{transport="grpc"} 2` | C | Older points received after newer ones |
+| `ai_otlp_interval_gaps_total{transport="http"} 1` | C | New accepted interval starts after the end of the prior interval. Missing volume is unknown |
 | `ai_otlp_temporality_conversions_total{direction="delta_to_cumulative"} 8` | C | Converted points by direction |
 
 Use the receiver rejection series with `source="otlp"` for OTLP rejection totals. Record a downstream partial rejection as a destination error and count permanently rejected points as drops. Do not retry accepted points. Count ambiguous delivery separately from confirmed loss.

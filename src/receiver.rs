@@ -1,10 +1,11 @@
-//! Authenticated loopback Claude output sums. Both transports share stream state.
+//! Authenticated loopback token metrics. Both transports share stream state.
 //! No raw resources or point attributes survive a request.
 use crate::{
     Result,
+    access::Bearer,
+    mapping::{Interval, Kind, Mapping, Observation},
     metrics::Metrics,
-    provider::{Agent, Key, Model, Usage, key},
-    tokens::Tokens,
+    provider::{Key, Usage},
 };
 use axum::{Router, body::to_bytes, extract::Request, http::StatusCode, routing::post};
 use opentelemetry::{
@@ -17,17 +18,11 @@ use opentelemetry_proto::tonic::{
         ExportMetricsServiceResponse as Ack,
         metrics_service_server::{MetricsService, MetricsServiceServer},
     },
-    common::v1::any_value::Value::StringValue,
-    metrics::v1::{
-        AggregationTemporality as Temp, NumberDataPoint, metric::Data, number_data_point::Value,
-    },
+    metrics::v1::{AggregationTemporality as Temp, metric::Data},
 };
 use prost::Message;
 use std::{
     collections::HashMap,
-    io::Read,
-    os::unix::fs::MetadataExt,
-    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -44,23 +39,18 @@ fn nanos() -> u64 {
         .as_nanos() as u64
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct Interval {
-    start: u64,
-    end: u64,
-    value: u64,
-    temporality: Temp,
-}
 enum Outcome {
-    Credit(u64),
+    Credit(u64, bool),
     Duplicate,
     Older,
     Invalid,
 }
 
 fn advance(streams: &mut HashMap<Key, Interval>, id: Key, next: Interval, started: u64) -> Outcome {
+    // A zero-duration cumulative point supplies a baseline after an unknown start.
+    let reset = next.temporality == Temp::Cumulative && next.start == next.end;
     if next.start == 0
-        || next.start >= next.end
+        || (next.start >= next.end && !reset)
         || next.end < started
         || next.end > nanos() + 2_000_000_000
     {
@@ -74,7 +64,7 @@ fn advance(streams: &mut HashMap<Key, Interval>, id: Key, next: Interval, starte
         if *old == next {
             return Outcome::Duplicate;
         }
-        if next.end <= old.end {
+        if next.end < old.end || (next.end == old.end && (!reset || old.start == old.end)) {
             return Outcome::Older;
         }
     }
@@ -85,20 +75,36 @@ fn advance(streams: &mut HashMap<Key, Interval>, id: Key, next: Interval, starte
         (Temp::Cumulative, Some(old))
             if old.temporality == Temp::Cumulative
                 && old.start == next.start
-                && old.value <= next.value =>
+                && old.value <= next.value
+                && match (old.distribution, next.distribution) {
+                    (Some((bounds, count)), Some((next_bounds, next_count))) => {
+                        bounds == next_bounds
+                            && (next_count > count
+                                || next_count == count && next.value == old.value)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                } =>
         {
             next.value - old.value
         }
         (Temp::Cumulative, old) if old.is_none_or(|p| next.start >= p.end) => 0,
         _ => return Outcome::Invalid,
     };
+    // Bound individual credits, not long-lived cumulative totals. A rejected
+    // jump must not replace the baseline for the next valid observation.
+    if delta > u64::from(u32::MAX) {
+        return Outcome::Invalid;
+    }
+    let gap = previous.is_some_and(|p| next.start > p.end);
     streams.insert(id, next);
-    Outcome::Credit(delta)
+    Outcome::Credit(delta, gap)
 }
 
 struct Inner {
     secret: Key,
-    auth: Key,
+    auth: Bearer,
+    mapping: Mapping,
     started: u64,
     streams: Mutex<HashMap<Key, Interval>>,
     metrics: Arc<Metrics>,
@@ -106,6 +112,8 @@ struct Inner {
     rejected: Counter<u64>,
     duplicates: Counter<u64>,
     older: Counter<u64>,
+    gaps: Counter<u64>,
+    subtotals: Counter<u64>,
     requests: Counter<u64>,
     permits: Semaphore,
 }
@@ -113,105 +121,83 @@ struct Inner {
 struct Receiver(Arc<Inner>);
 
 impl Receiver {
-    fn new(file: &Path, secret: Key, meter: &Meter, metrics: Arc<Metrics>) -> Result<Self> {
-        let file = crate::reader::open(file)?;
-        let meta = file.metadata()?;
-        if meta.mode() & 0o077 != 0
-            || meta.uid() != rustix::process::getuid().as_raw()
-            || meta.len() > 129
-        {
-            return Err("private token file required".into());
-        }
-        let mut token = String::new();
-        file.take(130).read_to_string(&mut token)?;
-        let token = token.trim_end();
-        if !(32..=128).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err("invalid token".into());
-        }
-        let auth = key(&secret, &[format!("Bearer {token}").as_bytes()]);
+    fn new(
+        mapping: Mapping,
+        auth: Bearer,
+        secret: Key,
+        meter: &Meter,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         let count = |name| meter.u64_counter(name).with_unit("{point}").build();
-        Ok(Self(Arc::new(Inner {
+        Self(Arc::new(Inner {
             secret,
             auth,
+            mapping,
             started: nanos(),
             streams: Mutex::default(),
             metrics,
             received: count("ai_exporter_metrics_received"),
             rejected: count("ai_exporter_metrics_rejected"),
             duplicates: count("ai_otlp_duplicate_points"),
+            gaps: meter
+                .u64_counter("ai_otlp_interval_gaps")
+                .with_unit("{gap}")
+                .build(),
+            subtotals: meter
+                .u64_counter("ai_included_tokens")
+                .with_unit("{token}")
+                .build(),
             older: count("ai_otlp_out_of_order_points"),
             requests: meter
                 .u64_counter("ai_otlp_receiver_requests")
                 .with_unit("{request}")
                 .build(),
             permits: Semaphore::new(8),
-        })))
+        }))
     }
     fn authorized(&self, value: Option<&[u8]>) -> bool {
-        value.is_some_and(|bytes| blake3::Hash::from(key(&self.0.secret, &[bytes])) == self.0.auth)
+        self.0.auth.accepts(value)
     }
-    fn point(&self, p: &NumberDataPoint, temporality: Temp) -> Outcome {
-        if p.flags != 0 || p.attributes.len() > 32 {
-            return Outcome::Invalid;
-        }
-        let mut fields = [None; 5];
-        for attr in &p.attributes {
-            let slot = match attr.key.as_str() {
-                "session.id" => 0,
-                "model" => 1,
-                "type" => 2,
-                "query_source" => 3,
-                "effort" => 4,
-                _ => continue,
-            };
-            let Some(StringValue(s)) = attr.value.as_ref().and_then(|v| v.value.as_ref()) else {
-                return Outcome::Invalid;
-            };
-            if s.trim().is_empty() || s.len() > 256 || fields[slot].replace(s.as_str()).is_some() {
-                return Outcome::Invalid;
-            }
-        }
-        if fields[0].is_none() {
-            return Outcome::Invalid;
-        }
-        let Some(kind) = fields[2] else {
+    fn point(&self, observation: Option<Observation>) -> Outcome {
+        let Some(Observation {
+            id,
+            model,
+            kind,
+            interval,
+        }) = observation
+        else {
             return Outcome::Invalid;
         };
-        let mut tokens = Tokens::default();
-        let Some(field) = tokens.claude_field(kind) else {
-            return Outcome::Invalid;
-        };
-        let model = Model::parse(fields[1]);
-        let id = key(&self.0.secret, &fields.map(|s| s.unwrap_or("").as_bytes()));
-        let value = match p.value {
-            Some(Value::AsInt(v)) if v >= 0 && v <= u32::MAX.into() => v as u64,
-            Some(Value::AsDouble(v)) if v >= 0. && v <= u32::MAX.into() && v.fract() == 0. => {
-                v as u64
-            }
-            _ => return Outcome::Invalid,
-        };
-        let interval = Interval {
-            start: p.start_time_unix_nano,
-            end: p.time_unix_nano,
-            value,
-            temporality,
-        };
+        let agent = self.0.mapping.agent();
         let Ok(mut streams) = self.0.streams.lock() else {
             return Outcome::Invalid;
         };
         let result = advance(&mut streams, id, interval, self.0.started);
-        if let Outcome::Credit(value) = result {
-            *field = Some(value);
-            self.0.metrics.usage(
-                Agent::Claude,
-                &Usage {
-                    id,
-                    model,
-                    tokens,
-                    time: Some((interval.end / 1_000_000_000) as i64),
-                },
-                true,
-            )
+        if let Outcome::Credit(value, _) = result {
+            if let Kind::Subtotal(name) = kind {
+                self.0.subtotals.add(
+                    value,
+                    &[
+                        KeyValue::new("agent", agent.name()),
+                        KeyValue::new("model", model.name()),
+                        KeyValue::new("type", name),
+                    ],
+                );
+            } else {
+                self.0.metrics.usage(
+                    agent,
+                    &Usage {
+                        workload: None,
+                        span: None,
+                        interval_start: None,
+                        id,
+                        model,
+                        tokens: kind.tokens(value),
+                        time: Some((interval.end / 1_000_000_000) as i64),
+                    },
+                    true,
+                )
+            }
         }
         result
     }
@@ -219,7 +205,10 @@ impl Receiver {
         let labels = [KeyValue::new("transport", transport)];
         self.0.requests.add(1, &labels);
         let mut received = 0;
-        let mut rejected = 0;
+        let mut unmapped = 0;
+        let mut invalid = 0;
+        let mapper = self.0.mapping;
+        let mut credited = false;
         for m in batch
             .resource_metrics
             .iter()
@@ -235,30 +224,66 @@ impl Receiver {
                 None => 0,
             } as u64;
             received += n;
-            let Some(Data::Sum(sum)) = &m.data else {
-                rejected += n;
-                continue;
-            };
-            if !sum.is_monotonic
-                || m.name != "claude_code.token.usage"
-                || m.unit != "tokens"
-                || received > 512
-            {
-                rejected += n;
+            if !mapper.recognizes(&m.name) {
+                unmapped += n;
                 continue;
             }
-            for p in &sum.data_points {
-                match self.point(p, sum.aggregation_temporality()) {
-                    Outcome::Credit(_) => {}
-                    Outcome::Duplicate => self.0.duplicates.add(1, &labels),
-                    Outcome::Older => {
-                        self.0.older.add(1, &labels);
-                        rejected += 1
+            if received > 512 {
+                invalid += n;
+                continue;
+            }
+            let mut process = |p| match self.point(p) {
+                Outcome::Credit(_, gap) => {
+                    credited = true;
+                    if gap {
+                        self.0.gaps.add(1, &labels);
                     }
-                    Outcome::Invalid => rejected += 1,
                 }
+                Outcome::Duplicate => self.0.duplicates.add(1, &labels),
+                Outcome::Older => {
+                    self.0.older.add(1, &labels);
+                    invalid += 1
+                }
+                Outcome::Invalid => invalid += 1,
+            };
+            let secret = &self.0.secret;
+            match &m.data {
+                Some(Data::Sum(s)) if s.is_monotonic => {
+                    for p in &s.data_points {
+                        process(mapper.sum(
+                            secret,
+                            &m.name,
+                            &m.unit,
+                            p,
+                            s.aggregation_temporality(),
+                        ));
+                    }
+                }
+                Some(Data::Histogram(h)) => {
+                    for p in &h.data_points {
+                        process(mapper.histogram(
+                            secret,
+                            &m.name,
+                            &m.unit,
+                            p,
+                            h.aggregation_temporality(),
+                        ));
+                    }
+                }
+                _ => invalid += n,
             }
         }
+        // A partial batch can prove support while failing its latest check.
+        if credited || invalid > 0 {
+            let agent = mapper.agent();
+            for feature in ["tokens", "native_otlp"] {
+                if credited {
+                    self.0.metrics.supported(agent, feature);
+                }
+                self.0.metrics.feature(agent, feature, invalid == 0);
+            }
+        }
+        let rejected = invalid + unmapped;
         self.0
             .received
             .add(received, &[KeyValue::new("source", "otlp")]);
@@ -330,13 +355,14 @@ impl MetricsService for Receiver {
 }
 pub async fn start(
     ports: [Option<u16>; 2],
-    token: &Path,
+    mapping: Mapping,
+    token: Bearer,
     secret: Key,
     meter: &Meter,
     metrics: Arc<Metrics>,
     tasks: &mut JoinSet<()>,
 ) -> Result<()> {
-    let receiver = Receiver::new(token, secret, meter, metrics)?;
+    let receiver = Receiver::new(mapping, token, secret, meter, metrics);
     if let Some(port) = ports[0] {
         let listener = TcpListener::bind(("127.0.0.1", port)).await?;
         let handler = receiver.clone();

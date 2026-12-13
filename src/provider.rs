@@ -3,7 +3,8 @@ use crate::tokens::{Baseline, ClaudeUsage, Tokens, Totals};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
 pub enum Agent {
     Claude,
     Codex,
@@ -26,6 +27,14 @@ pub enum Model {
     Opus,
     Gpt5,
     Gpt54,
+    Fable52,
+    Opus55,
+    Sonnet55,
+    Haiku55,
+    Astra62,
+    Astra63,
+    Sol62,
+    Terra61,
     Flash,
     #[default]
     Unknown,
@@ -38,6 +47,14 @@ impl Model {
             Some("claude-opus-4-6") => Self::Opus,
             Some("gpt-5") => Self::Gpt5,
             Some("gpt-5.4") => Self::Gpt54,
+            Some("claude-fable-5-2") => Self::Fable52,
+            Some("claude-opus-5-5") => Self::Opus55,
+            Some("claude-sonnet-5-5") => Self::Sonnet55,
+            Some("claude-haiku-5-5") => Self::Haiku55,
+            Some("gpt-6.2-astra") => Self::Astra62,
+            Some("gpt-6.3-astra") => Self::Astra63,
+            Some("gpt-6.2-sol") => Self::Sol62,
+            Some("gpt-6.1-terra") => Self::Terra61,
             Some("gemini-3-flash") => Self::Flash,
             _ => Self::Unknown,
         }
@@ -49,6 +66,14 @@ impl Model {
             Self::Opus => "claude-opus-4-6",
             Self::Gpt5 => "gpt-5",
             Self::Gpt54 => "gpt-5.4",
+            Self::Fable52 => "claude-fable-5-2",
+            Self::Opus55 => "claude-opus-5-5",
+            Self::Sonnet55 => "claude-sonnet-5-5",
+            Self::Haiku55 => "claude-haiku-5-5",
+            Self::Astra62 => "gpt-6.2-astra",
+            Self::Astra63 => "gpt-6.3-astra",
+            Self::Sol62 => "gpt-6.2-sol",
+            Self::Terra61 => "gpt-6.1-terra",
             Self::Flash => "gemini-3-flash",
             Self::Unknown => "unknown",
         }
@@ -68,15 +93,37 @@ pub fn key(secret: &Key, parts: &[&[u8]]) -> Key {
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Context {
     model: Model,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_at: Option<(i64, u32)>,
     pub session: Option<Key>,
     pub previous: Option<Baseline>,
+    // A new history file may start before a different file's last sample.
+    // Keep that session checkpoint intact while following the older file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frontier: Option<Baseline>,
     fork: bool,
+    #[serde(default)]
+    child_after: Option<u64>,
+    #[serde(default)]
+    pub version: Option<String>,
 }
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Workload {
+    Fork,
+    Sidechain,
+    Interactive,
+    Headless,
+}
+
 pub struct Usage {
+    pub interval_start: Option<i64>,
+    pub workload: Option<Workload>,
     pub id: Key,
     pub model: Model,
     pub tokens: Tokens,
     pub time: Option<i64>,
+    pub span: Option<Box<crate::tokens::Span>>,
 }
 pub enum Failure {
     Invalid,
@@ -85,13 +132,24 @@ pub enum Failure {
 
 pub enum Record {
     Ignore,
-    SessionStart,
+    SessionStart {
+        time: Option<i64>,
+        version: Option<String>,
+        start: Option<Key>,
+    },
+    Turn {
+        time: Option<i64>,
+        id: Key,
+    },
+    Baseline,
     Repeat,
     Usage(Usage),
 }
 
 #[derive(Deserialize)]
 struct Claude {
+    #[serde(rename = "isSidechain")]
+    sidechain: Option<bool>,
     #[serde(rename = "requestId")]
     request: Option<String>,
     message: Message,
@@ -118,6 +176,31 @@ struct Header {
     created_at: Option<String>,
 }
 
+/// Recognize only the canonical prefix of large, non-accounting Codex rows.
+/// Unknown event types and unrecognized layouts stay on the error path.
+/// Never decode or retain the content body.
+pub fn oversized_content(agent: Agent, line: &[u8]) -> bool {
+    if agent != Agent::Codex {
+        return false;
+    }
+    const PAYLOAD: &[u8] = br#","payload":"#;
+    let prefix = &line[..line.len().min(512)];
+    let Some(end) = prefix.windows(PAYLOAD.len()).position(|w| w == PAYLOAD) else {
+        return false;
+    };
+    let mut header = prefix[..end].to_vec();
+    header.push(b'}');
+    let Ok(header) = serde_json::from_slice::<Header>(&header) else {
+        return false;
+    };
+    let payload = &prefix[end + PAYLOAD.len()..];
+    match header.kind.as_str() {
+        "response_item" => payload.starts_with(br#"{"type":""#),
+        "event_msg" => payload.starts_with(br#"{"type":"item_completed","#),
+        _ => false,
+    }
+}
+
 fn identity(s: Option<&str>) -> Option<&[u8]> {
     s.filter(|s| !s.trim().is_empty() && s.len() <= 512)
         .map(str::as_bytes)
@@ -126,27 +209,59 @@ fn decode<'a, T: Deserialize<'a>>(row: &'a [u8]) -> Result<T, Failure> {
     serde_json::from_slice(row).map_err(|_| Failure::Invalid)
 }
 
+pub fn observed(row: &[u8]) -> Option<OffsetDateTime> {
+    let header: Header = decode(row).ok()?;
+    OffsetDateTime::parse(&header.timestamp.or(header.created_at)?, &Rfc3339).ok()
+}
+
 impl Context {
+    pub fn allows_quota(&self, ordinal: Option<u64>) -> bool {
+        !self.fork
+            && self
+                .child_after
+                .is_none_or(|end| ordinal.is_some_and(|n| n > end))
+    }
+
+    pub fn resume_history(&mut self, latest: Baseline) {
+        if self.previous.is_none() || self.frontier.is_some() {
+            self.frontier = Some(latest);
+        } else {
+            self.previous = Some(latest);
+        }
+    }
+
+    pub fn history_checkpoint(&self) -> Option<Baseline> {
+        self.frontier.or(self.previous)
+    }
+
     pub fn parse(
         &mut self,
         agent: Agent,
         secret: &Key,
-        scope: &Key,
+        scope: Option<&Key>,
         row: &[u8],
+        live_cutoff: Option<i64>,
     ) -> Result<Record, Failure> {
+        if agent == Agent::Agy && scope.is_none() {
+            return headless(secret, row);
+        }
         let header: Header = decode(row)?;
-        let time = header
+        let observed = header
             .timestamp
             .or(header.created_at)
-            .map(|s| OffsetDateTime::parse(&s, &Rfc3339).map(|t| t.unix_timestamp()))
+            .map(|s| OffsetDateTime::parse(&s, &Rfc3339))
             .transpose()
             .map_err(|_| Failure::Invalid)?;
+        let time = observed.map(|t| t.unix_timestamp());
         let usage = match (agent, header.kind.as_str()) {
             (Agent::Claude, "assistant") => {
                 let c: Claude = decode(row)?;
                 let request = identity(c.request.as_deref()).ok_or(Failure::Ambiguous)?;
                 let message = identity(c.message.id.as_deref()).ok_or(Failure::Ambiguous)?;
                 Usage {
+                    span: None,
+                    interval_start: None,
+                    workload: c.sidechain.filter(|v| *v).map(|_| Workload::Sidechain),
                     id: key(secret, &[b"claude", request, message]),
                     model: Model::parse(c.message.model.as_deref()),
                     tokens: c.message.usage.into(),
@@ -159,7 +274,17 @@ impl Context {
                     return Ok(Record::Ignore);
                 }
                 Usage {
-                    id: key(secret, &[b"agy", scope, &a.step_index.to_le_bytes()]),
+                    span: None,
+                    interval_start: None,
+                    workload: Some(Workload::Interactive),
+                    id: key(
+                        secret,
+                        &[
+                            b"agy",
+                            scope.ok_or(Failure::Invalid)?,
+                            &a.step_index.to_le_bytes(),
+                        ],
+                    ),
                     model: Model::parse(a.model.as_deref()),
                     tokens: Tokens {
                         output_inclusive: Some(a.output_tokens.into()),
@@ -169,7 +294,7 @@ impl Context {
                 }
             }
             (Agent::Codex, "session_meta" | "turn_context" | "event_msg") => {
-                return self.codex(secret, row, &header.kind, time);
+                return self.codex(secret, row, &header.kind, observed, live_cutoff);
             }
             _ => return Ok(Record::Ignore),
         };
@@ -181,25 +306,56 @@ impl Context {
         secret: &Key,
         row: &[u8],
         kind: &str,
-        time: Option<i64>,
+        observed: Option<OffsetDateTime>,
+        live_cutoff: Option<i64>,
     ) -> Result<Record, Failure> {
+        let time = observed.map(|t| t.unix_timestamp());
         #[derive(Deserialize)]
         struct Event {
+            ordinal: Option<u64>,
             payload: Payload,
         }
         #[derive(Deserialize)]
+        struct HistoryBase {
+            thread_id: String,
+            end_ordinal_exclusive: u64,
+        }
+        #[derive(Deserialize)]
         struct Payload {
+            history_mode: Option<String>,
+            history_base: Option<HistoryBase>,
+            forked_from_ordinal_exclusive: Option<u64>,
             id: Option<String>,
             forked_from_id: Option<String>,
             model: Option<String>,
             r#type: Option<String>,
             info: Option<Info>,
+            cli_version: Option<String>,
+            turn_id: Option<String>,
+            rate_limits: Option<serde::de::IgnoredAny>,
         }
         #[derive(Deserialize)]
         struct Info {
             total_token_usage: Totals,
         }
-        let p = decode::<Event>(row)?.payload;
+        let Event {
+            payload: p,
+            ordinal,
+        } = decode::<Event>(row)?;
+        if kind == "event_msg"
+            && p.r#type.as_deref() == Some("token_count")
+            && p.info.is_none()
+            && p.rate_limits.is_some()
+        {
+            return Ok(Record::Ignore);
+        }
+        if kind != "session_meta"
+            && self
+                .child_after
+                .is_some_and(|cutoff| ordinal.is_none_or(|n| n <= cutoff))
+        {
+            return Err(Failure::Ambiguous);
+        }
         match kind {
             "session_meta" => {
                 let id = identity(p.id.as_deref()).ok_or(Failure::Ambiguous)?;
@@ -208,20 +364,73 @@ impl Context {
                     self.fork = true;
                     return Err(Failure::Ambiguous);
                 }
+                // A paginated child starts at the exact exclusive ordinal of
+                // its referenced prefix. Reverts can point to a different base.
+                let child_after = match (
+                    p.history_mode.as_deref(),
+                    p.forked_from_id.as_deref(),
+                    p.history_base,
+                    p.forked_from_ordinal_exclusive,
+                ) {
+                    (Some("paginated"), Some(parent), Some(base), Some(end))
+                        if identity(Some(parent)).is_some_and(|v| v != id)
+                            && base.thread_id == parent
+                            && base.end_ordinal_exclusive == end
+                            && ordinal == Some(end) =>
+                    {
+                        Some(end)
+                    }
+                    _ => None,
+                };
+                let unresolved = p.forked_from_id.is_some() && child_after.is_none();
                 if self.session != Some(session) {
                     *self = Self {
                         session: Some(session),
-                        fork: p.forked_from_id.is_some(),
+                        child_after,
+                        fork: unresolved,
                         ..Self::default()
                     };
-                    return Ok(Record::SessionStart);
+                    self.version = p.cli_version.filter(|value| valid_version(value));
+                    return Ok(Record::SessionStart {
+                        time,
+                        version: self.version.clone(),
+                        start: p
+                            .forked_from_id
+                            .is_none()
+                            .then(|| key(secret, &[b"session-start", &session])),
+                    });
                 }
-                self.fork |= p.forked_from_id.is_some();
+                self.fork |= unresolved || self.child_after != child_after;
                 return Ok(Record::Ignore);
             }
             "turn_context" => {
+                if let Some(t) = observed {
+                    let at = (t.unix_timestamp(), t.nanosecond());
+                    // The model can arrive before the first token snapshot
+                    // repairs an out-of-bounds checkpoint from an older build.
+                    let future = |(s, _): (i64, u32)| live_cutoff.is_some_and(|limit| s > limit);
+                    let stale = |last| !future(last) && at < last;
+                    if future(at)
+                        || self.model_at.is_some_and(stale)
+                        || self.previous.and_then(|b| b.timestamp()).is_some_and(stale)
+                    {
+                        return Err(Failure::Ambiguous);
+                    }
+                    self.model_at = Some(at);
+                }
                 self.model = Model::parse(p.model.as_deref());
                 return Ok(Record::Ignore);
+            }
+            _ if matches!(p.r#type.as_deref(), Some("task_complete" | "turn_complete")) => {
+                let session = self
+                    .session
+                    .filter(|_| !self.fork)
+                    .ok_or(Failure::Ambiguous)?;
+                let turn = identity(p.turn_id.as_deref()).ok_or(Failure::Ambiguous)?;
+                return Ok(Record::Turn {
+                    time,
+                    id: key(secret, &[b"turn", &session, turn]),
+                });
             }
             _ if p.r#type.as_deref() != Some("token_count") => return Ok(Record::Ignore),
             _ => {}
@@ -232,25 +441,156 @@ impl Context {
         }
         let total = p.info.ok_or(Failure::Invalid)?.total_token_usage;
         total.validate()?;
-        let Some(old) = &mut self.previous else {
-            self.previous = Some(Baseline::new(total));
-            return Ok(Record::Ignore);
+        if let Some(limit) = live_cutoff {
+            // Apply the live time bound before even a baseline or repeat
+            // mutates the durable session watermark.
+            if time.is_some_and(|t| t > limit) {
+                return Err(Failure::Ambiguous);
+            }
+            // A prior build could persist a future watermark. Treat the
+            // first trustworthy snapshot as a fresh baseline in that case.
+            if self
+                .previous
+                .and_then(|b| b.timestamp())
+                .is_some_and(|t| t.0 > limit)
+            {
+                self.previous = None;
+            }
+        }
+        // Stage the join on a copy. No invalid sample may evict the file
+        // checkpoint or replace the shared session checkpoint.
+        let mut base = self.previous;
+        let mut recovering = false;
+        let mut joining = false;
+        if let Some(latest) = self.frontier {
+            let comparable = total
+                .basis()
+                .zip(latest.last.basis())
+                .filter(|((a, _), (b, _))| a == b);
+            let before = comparable.is_some_and(|((_, n), (_, m))| n < m)
+                && match (observed, latest.timestamp()) {
+                    (Some(t), Some(last)) => (t.unix_timestamp(), t.nanosecond()) <= last,
+                    (None, None) => true,
+                    _ => false,
+                };
+            // An exact join may be the only proof of usage up to a
+            // baseline-only tail. Let the ledger check for prior credit.
+            // A different breakdown at the same endpoint is evidence
+            // for comparison, never a replacement for the shared baseline.
+            joining = base.is_some() && comparable.is_some_and(|((_, n), (_, m))| n == m);
+            recovering = before || joining;
+            if !recovering {
+                base = Some(latest);
+            }
+        }
+        let Some(mut old) = base else {
+            self.previous = Some(Baseline::new(total, observed));
+            return Ok(Record::Baseline);
         };
         if old.last == total {
+            old.repeat(observed);
+            if !recovering {
+                self.frontier = None;
+            }
+            self.previous = Some(old);
             return Ok(Record::Repeat);
         }
-        // Never advance a checkpoint for a regression or impossible subtotal.
-        let tokens = old.advance(total)?;
+        // Live collection never stores historical interval coordinates.
+        let mut span = if live_cutoff.is_none() {
+            total.span(old.last, session).map(Box::new)
+        } else {
+            None
+        };
+        if recovering {
+            let guard = span.as_mut().ok_or(Failure::Ambiguous)?;
+            if total.basis().is_none_or(|(basis, _)| guard.basis != basis) {
+                return Err(Failure::Ambiguous);
+            }
+            guard.recovered = true;
+        }
+        let interval_start = old.observed;
+        let tokens = old.advance(total, observed)?;
+        if joining && let Some(mut latest) = self.frontier.take() {
+            if total == latest.last {
+                latest.repeat(observed);
+            }
+            old = latest;
+        } else if !recovering {
+            self.frontier = None;
+        }
+        self.previous = Some(old);
         if tokens.classified().iter().all(|(_, n)| n.unwrap_or(0) == 0)
             && tokens.reported.unwrap_or(0) == 0
         {
             return Ok(Record::Ignore);
         }
         Ok(Record::Usage(Usage {
+            span,
+            interval_start,
+            workload: self.child_after.map(|_| Workload::Fork),
             id: total.identity(secret, &session),
             model: self.model,
             tokens,
             time,
         }))
     }
+}
+
+pub fn valid_version(value: &str) -> bool {
+    value.split('.').count() == 3
+        && value
+            .split('.')
+            .all(|n| !n.is_empty() && n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+// Checkpoints are partial. Only a final successful envelope can contribute.
+// Without a run identifier a resumed conversation cannot be disambiguated.
+fn headless(secret: &Key, row: &[u8]) -> Result<Record, Failure> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        event: Option<String>,
+        result: Option<Final>,
+    }
+    #[derive(Deserialize)]
+    struct Final {
+        status: String,
+        conversation_id: String,
+        usage: Counts,
+    }
+    #[derive(Deserialize)]
+    struct Counts {
+        input_tokens: u32,
+        output_tokens: u32,
+        total_tokens: u32,
+    }
+    let envelope: Envelope = decode(row)?;
+    let result = match envelope.event.as_deref() {
+        Some("init" | "step_update") => return Ok(Record::Ignore),
+        Some("result") => envelope.result.ok_or(Failure::Invalid)?,
+        None if envelope.result.is_none() => decode(row)?,
+        _ => return Err(Failure::Invalid),
+    };
+    if result.status != "SUCCESS" {
+        return Err(Failure::Ambiguous);
+    }
+    let conversation = identity(Some(&result.conversation_id)).ok_or(Failure::Ambiguous)?;
+    let u = result.usage;
+    if u.input_tokens.checked_add(u.output_tokens) != Some(u.total_tokens) {
+        return Err(Failure::Ambiguous);
+    }
+    Ok(Record::Usage(Usage {
+        span: None,
+        interval_start: None,
+        workload: Some(Workload::Headless),
+        id: key(secret, &[b"agy-result", conversation]),
+        model: Model::Unknown,
+        time: None,
+        tokens: Tokens {
+            input_inclusive: Some(u.input_tokens.into()),
+            output_inclusive: Some(u.output_tokens.into()),
+            reported: Some(u.total_tokens.into()),
+            unclassified: Some(0),
+            ..Tokens::default()
+        },
+    }))
 }

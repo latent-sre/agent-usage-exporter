@@ -3,7 +3,8 @@
 use crate::provider::{Failure, Key, key};
 use serde::{Deserialize, Serialize};
 
-#[derive(Default)]
+#[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Tokens {
     pub input: Option<u64>,
     pub input_inclusive: Option<u64>,
@@ -111,6 +112,15 @@ pub struct Totals {
 // Flattening the snapshot keeps old output-only checkpoints readable.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Baseline {
+    #[serde(default)]
+    pub observed: Option<i64>,
+    // Legacy checkpoints only stored Unix seconds.
+    #[serde(default)]
+    nanos: u32,
+    // An undated observation breaks interval attribution but must not
+    // allow a subsequent dated copy to move backwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_dated: Option<(i64, u32)>,
     #[serde(flatten)]
     pub last: Totals,
     #[serde(default)]
@@ -118,12 +128,48 @@ pub struct Baseline {
 }
 
 impl Baseline {
-    pub fn new(last: Totals) -> Self {
-        Self { last, high: last }
+    pub fn new(last: Totals, time: Option<time::OffsetDateTime>) -> Self {
+        Self {
+            last,
+            high: last,
+            observed: time.map(|t| t.unix_timestamp()),
+            nanos: time.map_or(0, |t| t.nanosecond()),
+            last_dated: None,
+        }
     }
 
-    pub fn advance(&mut self, next: Totals) -> Result<Tokens, Failure> {
-        let observed = |previous: Option<u64>, current: Option<u64>| {
+    pub fn timestamp(&self) -> Option<(i64, u32)> {
+        self.observed.map(|s| (s, self.nanos)).or(self.last_dated)
+    }
+
+    pub fn repeat(&mut self, time: Option<time::OffsetDateTime>) {
+        let Some(t) = time else {
+            // An undated repeat breaks attribution just like an increment.
+            self.last_dated = self.timestamp();
+            self.observed = None;
+            self.nanos = 0;
+            return;
+        };
+        if Some((t.unix_timestamp(), t.nanosecond())) > self.timestamp() {
+            self.observed = Some(t.unix_timestamp());
+            self.nanos = t.nanosecond();
+            self.last_dated = None;
+        }
+    }
+
+    pub fn advance(
+        &mut self,
+        next: Totals,
+        time: Option<time::OffsetDateTime>,
+    ) -> Result<Tokens, Failure> {
+        // Reject stale copies before they can change the breakdown.
+        if time
+            .zip(self.timestamp())
+            .is_some_and(|(new, old)| (new.unix_timestamp(), new.nanosecond()) < old)
+        {
+            return Err(Failure::Ambiguous);
+        }
+        let watermark = |previous: Option<u64>, current: Option<u64>| {
             if current.zip(previous).is_some_and(|(n, old)| n < old) {
                 Err(Failure::Ambiguous)
             } else {
@@ -132,25 +178,33 @@ impl Baseline {
         };
         let h = self.high;
         let high = Totals {
-            input_tokens: observed(h.input_tokens, next.input_tokens)?,
-            cached_input_tokens: observed(h.cached_input_tokens, next.cached_input_tokens)?,
-            cache_write_input_tokens: observed(
+            input_tokens: watermark(h.input_tokens, next.input_tokens)?,
+            cached_input_tokens: watermark(h.cached_input_tokens, next.cached_input_tokens)?,
+            cache_write_input_tokens: watermark(
                 h.cache_write_input_tokens,
                 next.cache_write_input_tokens,
             )?,
-            output_tokens: observed(
+            output_tokens: watermark(
                 h.output_tokens.or(self.last.output_tokens),
                 next.output_tokens,
             )?,
-            reasoning_output_tokens: observed(
+            reasoning_output_tokens: watermark(
                 h.reasoning_output_tokens
                     .or(self.last.reasoning_output_tokens),
                 next.reasoning_output_tokens,
             )?,
-            total_tokens: observed(h.total_tokens, next.total_tokens)?,
+            total_tokens: watermark(h.total_tokens, next.total_tokens)?,
         };
         let tokens = next.difference(self.last)?;
-        *self = Self { last: next, high };
+        *self = Self {
+            high,
+            last_dated: if time.is_none() {
+                self.timestamp()
+            } else {
+                None
+            },
+            ..Self::new(next, time)
+        };
         Ok(tokens)
     }
 }
@@ -186,8 +240,61 @@ fn split(whole: Option<u64>, part: Option<u64>) -> Result<Split, Failure> {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Span {
+    pub session: Key,
+    pub basis: i64,
+    pub start: i64,
+    pub end: i64,
+    // The same increment can be represented by a different cumulative
+    // field on another replica. Only store endpoints, never raw rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comparable: Vec<(i64, i64, i64)>,
+    // Import hint only. The stored fact must match the same forward delta.
+    #[serde(skip)]
+    pub recovered: bool,
+}
 impl Totals {
+    // Only recover earlier segments on the same cumulative basis. A
+    // missing breakdown must not turn an equal total into an earlier one.
+    pub fn basis(self) -> Option<(i64, u64)> {
+        self.total_tokens
+            .map(|v| (0, v))
+            .or_else(|| self.output_tokens.map(|v| (1, v)))
+            .or_else(|| self.input_tokens.map(|v| (2, v)))
+    }
+
+    pub fn span(self, old: Self, session: Key) -> Option<Span> {
+        let mut ranges = [
+            (0, old.total_tokens, self.total_tokens),
+            (1, old.output_tokens, self.output_tokens),
+            (2, old.input_tokens, self.input_tokens),
+        ]
+        .into_iter()
+        .filter_map(|(basis, prior, current)| {
+            let (start, end) = prior.zip(current)?;
+            (end > start).then_some((basis, i64::try_from(start).ok()?, i64::try_from(end).ok()?))
+        });
+        let (basis, start, end) = ranges.next()?;
+        Some(Span {
+            session,
+            basis,
+            start,
+            end,
+            comparable: ranges.collect(),
+            recovered: false,
+        })
+    }
+
     pub fn validate(self) -> Result<(), Failure> {
+        // Every credit must fit the signed SQLite and PostgreSQL guard keys.
+        if [self.input_tokens, self.output_tokens, self.total_tokens]
+            .into_iter()
+            .flatten()
+            .any(|n| n > i64::MAX as u64)
+        {
+            return Err(Failure::Ambiguous);
+        }
         if self.input_tokens.is_none()
             && self.output_tokens.is_none()
             && self.total_tokens.is_none()

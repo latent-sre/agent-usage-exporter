@@ -1,8 +1,9 @@
 //! Append-only JSONL. Commit the cursor and request identities before publishing.
 use crate::{
     Result,
-    metrics::Metrics,
+    metrics::{Activity, Metrics},
     provider::{Agent, Context, Failure, Key, Record, Usage, key},
+    quota,
     state::State,
 };
 use rustix::fs::{CWD, Mode, OFlags, openat};
@@ -19,6 +20,16 @@ const LIMIT: usize = 1024 * 1024;
 const BATCH: usize = 512;
 
 pub fn open(path: &Path) -> io::Result<File> {
+    let file = walk(path, false)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+pub fn directory(path: &Path) -> io::Result<File> {
+    walk(path, true)
+}
+fn walk(path: &Path, directory: bool) -> io::Result<File> {
     let mut parts = path.components().peekable();
     let mut dir = None;
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
@@ -27,6 +38,10 @@ pub fn open(path: &Path) -> io::Result<File> {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let flags = if parts.peek().is_some() {
+            // Traverse a search-only parent without listing it. DIRECTORY
+            // rejects a symlink descriptor even with PATH and NOFOLLOW.
+            OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY
+        } else if directory {
             flags | OFlags::DIRECTORY
         } else {
             flags
@@ -37,41 +52,63 @@ pub fn open(path: &Path) -> io::Result<File> {
         };
         dir = Some(fd);
     }
-    let file = File::from(dir.ok_or(io::ErrorKind::InvalidInput)?);
-    if !file.metadata()?.is_file() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    Ok(file)
+    Ok(File::from(dir.ok_or(io::ErrorKind::InvalidInput)?))
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
-struct Cursor {
+pub(crate) struct Cursor {
     device: u64,
     inode: u64,
     offset: u64,
     guard: Key,
     skip: bool,
-    context: Context,
+    // Older cursors that stopped mid-row conservatively report an oversize error.
+    #[serde(default)]
+    skip_content: bool,
+    pub(crate) context: Context,
 }
+pub(crate) enum ReadMode {
+    History,
+    Live { quota: bool },
+}
+
+// A watched file's existing prefix has different eligibility for live
+// tokens and quota health. Reopened files may have an older checkpoint.
+#[derive(Clone, Copy, PartialEq)]
+enum Watch {
+    Initial,
+    New,
+    Reopened,
+}
+
 pub struct Source {
     agent: Agent,
     path: PathBuf,
     source: Key,
-    scope: Key,
+    scope: Option<Key>,
     cursor: Cursor,
     baseline: Option<u64>,
-    started: i64,
+    started: time::OffsetDateTime,
+    watched: Option<Watch>,
+    next_poll: Option<std::time::Instant>,
+    token_valid: bool,
     partial: Option<(u64, u64, u64, i64, i64)>,
 }
 #[derive(Default)]
-struct Batch {
-    rows: u64,
-    invalid: u64,
-    huge: u64,
-    ambiguous: u64,
-    duplicates: u64,
-    usage: Vec<(Usage, bool)>,
-    new_session: bool,
+pub(crate) struct Batch {
+    pub(crate) rows: u64,
+    pub(crate) invalid: u64,
+    pub(crate) huge: u64,
+    pub(crate) ambiguous: u64,
+    pub(crate) duplicates: u64,
+    pub(crate) usage: Vec<(Usage, bool)>,
+    pub(crate) new_session: bool,
+    pub(crate) activity: Vec<(Activity, Key, bool)>,
+    pub(crate) version: Option<String>,
+    pub(crate) quotas: Vec<(quota::Reading, bool)>,
+    quota_invalid: Vec<(&'static str, bool)>,
+    pub(crate) token_seen: bool,
+    pub(crate) baselines: u64,
 }
 
 fn guard(file: &mut File, offset: u64, secret: &Key) -> io::Result<Key> {
@@ -82,15 +119,50 @@ fn guard(file: &mut File, offset: u64, secret: &Key) -> io::Result<Key> {
     Ok(key(secret, &[&buf[..len as usize]]))
 }
 impl Source {
+    pub fn new(agent: Agent, path: PathBuf, scope: &str, secret: &Key) -> Self {
+        let headless = agent == Agent::Agy && scope.is_empty();
+        let scope = key(secret, &[agent.name().as_bytes(), scope.as_bytes()]);
+        let source = key(secret, &[&scope, path.as_os_str().as_encoded_bytes()]);
+        Self {
+            agent,
+            path,
+            source,
+            scope: (!headless).then_some(scope),
+            cursor: Cursor::default(),
+            baseline: None,
+            started: time::OffsetDateTime::now_utc(),
+            watched: None,
+            next_poll: None,
+            partial: None,
+            token_valid: true,
+        }
+    }
+    pub fn watch(&mut self, started: Option<time::OffsetDateTime>) {
+        self.watched = Some(if let Some(start) = started {
+            self.started = start;
+            if self.tracked() {
+                Watch::Reopened
+            } else {
+                Watch::New
+            }
+        } else {
+            Watch::Initial
+        });
+    }
+    pub fn id(&self) -> Key {
+        self.source
+    }
+    pub fn context(&mut self) -> &mut Context {
+        &mut self.cursor.context
+    }
+    pub fn resume(&mut self, cursor: Cursor) {
+        self.cursor = cursor
+    }
     pub async fn load(agent: Agent, path: PathBuf, scope: &str, state: &mut State) -> Result<Self> {
-        let scope = key(&state.secret, &[agent.name().as_bytes(), scope.as_bytes()]);
-        let source = key(
-            &state.secret,
-            &[&scope, path.as_os_str().as_encoded_bytes()],
-        );
+        let mut input = Self::new(agent, path, scope, &state.secret);
         let mut cursor: Cursor =
             sqlx::query_scalar::<_, String>("SELECT cursor FROM cursors WHERE source=?")
-                .bind(source.to_vec())
+                .bind(input.source.to_vec())
                 .fetch_optional(&mut state.db)
                 .await?
                 .map(|data| serde_json::from_str(&data))
@@ -112,23 +184,32 @@ impl Source {
                     .await?;
             }
         }
-        Ok(Self {
-            agent,
-            path,
-            source,
-            scope,
-            cursor,
-            baseline: None,
-            started: crate::now() as i64,
-            partial: None,
-        })
+        input.resume(cursor);
+        Ok(input)
+    }
+    pub fn valid(&self) -> bool {
+        self.token_valid
+    }
+    pub fn tracked(&self) -> bool {
+        self.cursor.inode != 0
+    }
+    pub fn version(&self) -> Option<&str> {
+        self.cursor
+            .context
+            .version
+            .as_deref()
+            .filter(|s| crate::provider::valid_version(s))
     }
     pub fn agent(&self) -> Agent {
         self.agent
     }
     // A new file generation is a coverage boundary. Never assume a replacement
     // contains only fresh records, even if its length exceeds the previous one.
-    fn read(&mut self, secret: &Key) -> Result<(Cursor, Batch, bool)> {
+    pub(crate) fn read(&mut self, secret: &Key, mode: ReadMode) -> Result<(Cursor, Batch, bool)> {
+        let (live_cutoff, quota_enabled) = match mode {
+            ReadMode::History => (None, false),
+            ReadMode::Live { quota } => (Some(crate::now() as i64 + 60), quota),
+        };
         let mut file = open(&self.path)?;
         let m = file.metadata()?;
         let mut c = self.cursor.clone();
@@ -149,6 +230,9 @@ impl Source {
                 guard: key(secret, &[b""]),
                 ..Cursor::default()
             };
+            if self.tracked() && self.watched.is_some() {
+                self.watched = Some(Watch::Reopened);
+            }
             self.baseline = Some(m.len());
         }
         let boundary = *self.baseline.get_or_insert(m.len());
@@ -169,9 +253,14 @@ impl Source {
                 }
                 break;
             }
-            let live = c.offset >= boundary;
+            // A newly discovered file can contain a complete fresh turn.
+            // Its existing quota prefix may also contain historical copies.
+            let prefix = c.offset < boundary;
             c.offset += line.len() as u64;
             consumed += line.len();
+            if !c.skip && line.len() > LIMIT {
+                c.skip_content = crate::provider::oversized_content(self.agent, line);
+            }
             if !complete {
                 c.skip = true;
                 break;
@@ -179,12 +268,59 @@ impl Source {
             batch.rows += 1;
             if c.skip || line.len() > LIMIT {
                 c.skip = false;
-                batch.huge += 1;
+                if !std::mem::take(&mut c.skip_content) {
+                    batch.huge += 1;
+                }
                 continue;
             }
-            match c.context.parse(self.agent, secret, &self.scope, line) {
+            let eligible = |time: Option<i64>| {
+                if prefix && self.watched != Some(Watch::New) {
+                    return false;
+                }
+                let Some(t) = time else {
+                    return self.watched.is_none();
+                };
+                if live_cutoff.is_some_and(|limit| t > limit) {
+                    return false;
+                }
+                // Re-read fractional seconds only at the watch boundary.
+                let start = self.started.unix_timestamp();
+                t > start
+                    || t == start
+                        && (self.watched.is_none()
+                            || crate::provider::observed(line)
+                                .is_some_and(|stamp| stamp > self.started))
+            };
+            if quota_enabled && self.agent == Agent::Codex && quota::present(line, &c.context) {
+                let historical = self.watched.is_some() && prefix;
+                match quota::decode(line) {
+                    Ok(readings) => batch
+                        .quotas
+                        .extend(readings.into_iter().map(|r| (r, historical))),
+                    Err(reason) => batch.quota_invalid.push((reason, historical)),
+                }
+            }
+            match c
+                .context
+                .parse(self.agent, secret, self.scope.as_ref(), line, live_cutoff)
+            {
                 Ok(Record::Ignore) => {}
-                Ok(Record::SessionStart) => {
+                Ok(Record::Turn { id, time }) => {
+                    batch.activity.push((Activity::Turn, id, eligible(time)))
+                }
+                Ok(Record::Baseline) => {
+                    batch.token_seen = true;
+                    batch.baselines += 1
+                }
+                Ok(Record::SessionStart {
+                    time,
+                    start,
+                    version,
+                }) => {
+                    if let Some(id) = start {
+                        batch.activity.push((Activity::Session, id, eligible(time)))
+                    }
+                    batch.version = version;
                     // Resume the session before decoding any running totals.
                     batch.new_session = true;
                     break;
@@ -193,10 +329,9 @@ impl Source {
                 Ok(Record::Repeat) => batch.duplicates += 1,
                 Err(Failure::Ambiguous) => batch.ambiguous += 1,
                 Ok(Record::Usage(u)) => {
-                    let eligible = live
-                        && u.time
-                            .is_none_or(|t| t >= self.started && t <= crate::now() as i64 + 60);
-                    batch.usage.push((u, eligible))
+                    batch.token_seen = true;
+                    let credit = eligible(u.time);
+                    batch.usage.push((u, credit))
                 }
             }
         }
@@ -214,12 +349,60 @@ impl Source {
         metrics: &Metrics,
         writer: bool,
     ) -> Result<bool> {
-        let (mut c, mut batch, ready) = tokio::task::block_in_place(|| self.read(&state.secret))?;
+        if self
+            .next_poll
+            .is_some_and(|t| std::time::Instant::now() < t)
+        {
+            return Ok(true);
+        }
+        self.next_poll = None;
+        // Session copies can advance the same watermark. Only look it up
+        // before decoding new bytes, never for an unchanged idle file.
+        if self.watched.is_some()
+            && self.baseline.is_some()
+            && self.cursor.context.session.is_some()
+        {
+            let mut file = open(&self.path)?;
+            let m = file.metadata()?;
+            let c = &self.cursor;
+            if m.dev() == c.device
+                && m.ino() == c.inode
+                && m.len() == c.offset
+                && guard(&mut file, c.offset, &state.secret)? == c.guard
+            {
+                self.next_poll =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
+                return Ok(true);
+            }
+        }
+        if self.watched.is_some()
+            && let Some(session) = self.cursor.context.session
+        {
+            let saved: Option<String> = sqlx::query_scalar("SELECT totals FROM streams WHERE id=?")
+                .bind(session.to_vec())
+                .fetch_optional(&mut state.db)
+                .await?;
+            if let Some(saved) = saved {
+                self.cursor.context.previous = Some(serde_json::from_str(&saved)?);
+            }
+        }
+        let (mut c, mut batch, ready) = tokio::task::block_in_place(|| {
+            self.read(
+                &state.secret,
+                ReadMode::Live {
+                    quota: metrics.quota.is_some(),
+                },
+            )
+        })?;
         if c.offset == self.cursor.offset
             && c.inode == self.cursor.inode
             && c.device == self.cursor.device
             && c.guard == self.cursor.guard
         {
+            if self.watched.is_some() && ready {
+                self.next_poll =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
+            }
             return Ok(ready);
         }
         let mut tx = state.db.begin().await?;
@@ -240,6 +423,19 @@ impl Source {
             }
         }
         let mut accepted = Vec::new();
+        let mut activity = Vec::new();
+        for (kind, id, live) in batch.activity {
+            let result = sqlx::query("INSERT INTO seen VALUES(?,?) ON CONFLICT(id) DO NOTHING")
+                .bind(id.to_vec())
+                .bind(Vec::<u8>::new())
+                .execute(&mut *tx)
+                .await?;
+            if result.rows_affected() == 0 {
+                batch.duplicates += 1
+            } else if live {
+                activity.push(kind)
+            }
+        }
         for (usage, live) in batch.usage {
             let evidence = usage.tokens.evidence(&state.secret, usage.model.name());
             let insert = sqlx::query("INSERT INTO seen VALUES(?,?) ON CONFLICT(id) DO NOTHING")
@@ -268,6 +464,55 @@ impl Source {
             .await?;
         tx.commit().await?;
         self.cursor = c;
+        if batch.invalid > 0 || batch.huge > 0 {
+            self.token_valid = false;
+        } else if batch.token_seen {
+            self.token_valid = true;
+        }
+        if batch.token_seen {
+            metrics.supported(self.agent, "tokens")
+        }
+        for kind in activity {
+            metrics.activity(self.agent, kind)
+        }
+        if let Some(version) = batch.version {
+            metrics.version(self.agent, &version)
+        }
+        if let Some(quota) = &metrics.quota {
+            // Bootstrap health during the initial scan. Prefixes discovered
+            // later can refresh values, but only appends can change health.
+            let checks_health =
+                |historical: bool| !historical || self.watched == Some(Watch::Initial);
+            let mut observed = false;
+            let mut check = None;
+            for (reading, historical) in batch.quotas {
+                match quota.update(reading, historical) {
+                    quota::Update::Accepted => {
+                        observed = true;
+                        if checks_health(historical) {
+                            check = Some(true);
+                        }
+                    }
+                    quota::Update::Ignored => {}
+                    quota::Update::Rejected => {
+                        batch.quota_invalid.push(("out_of_order", historical))
+                    }
+                }
+            }
+            for &(reason, historical) in &batch.quota_invalid {
+                metrics.quota_rejected(reason);
+                if checks_health(historical) {
+                    check = Some(false);
+                }
+            }
+            batch.ambiguous += batch.quota_invalid.len() as u64;
+            if let Some(valid) = check {
+                metrics.quota_check(valid);
+            }
+            if observed {
+                metrics.supported(self.agent, "quota");
+            }
+        }
         metrics.scan(
             self.agent,
             batch.rows,
@@ -281,4 +526,27 @@ impl Source {
         }
         Ok(ready)
     }
+}
+
+#[test]
+fn watched_prefix_distinguishes_observations_in_the_startup_second() {
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    let mut rows = String::new();
+    for (id, suffix) in ["", ".100", ".500", ".900"].into_iter().enumerate() {
+        rows.push_str(&format!(r#"{{"type":"assistant","requestId":"{id}","timestamp":"2026-03-08T00:00:00{suffix}Z","message":{{"id":"m","usage":{{"output_tokens":80}}}}}}
+"#));
+    }
+    std::fs::write(&path, rows).unwrap();
+    let secret = [0; 32];
+    let mut source = Source::new(Agent::Claude, path, "", &secret);
+    source.watch(Some(
+        OffsetDateTime::parse("2026-03-08T00:00:00.500Z", &Rfc3339).unwrap(),
+    ));
+    let (_, batch, _) = source
+        .read(&secret, ReadMode::Live { quota: false })
+        .unwrap();
+    let credited: Vec<_> = batch.usage.iter().map(|(_, live)| *live).collect();
+    assert_eq!(credited, [false, false, false, true]);
 }

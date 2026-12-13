@@ -1,5 +1,6 @@
 """Disposable loopback test. Requires the release binary and four local tools."""
 import argparse
+import datetime
 import json
 import os
 import secrets
@@ -18,8 +19,10 @@ LOCAL = "127.0.0.1"
 CLIENT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def read(url, payload=None):
+def read(url, payload=None, token=None):
     req = urllib.request.Request(url)
+    if token:
+        req.add_unredirected_header("Authorization", "Bearer " + token)
     if payload:
         req.add_header("Content-Type", "application/json")
         req.data = json.dumps(payload).encode()
@@ -50,10 +53,15 @@ def ports(count):
 
 
 def run(work, processes, args):
-    scrape, prom, graf, alloy, http, grpc, ingest, rh, rg = ports(9)
+    scrape, prom, graf, alloy, http, grpc, ingest, rh, rg, relay_h, relay_g = ports(11)
     backend = f"http://{LOCAL}:{prom}"
     ui = f"http://{LOCAL}:{graf}"
     metrics = f"http://{LOCAL}:{scrape}/metrics"
+
+    scrape_token = secrets.token_hex(32)
+    auth_path = work / "scrape-token"
+    auth_path.touch(mode=0o600)
+    auth_path.write_text(scrape_token)
 
     def start(name, *command, **env):
         with (work / name).open("w") as log:
@@ -88,6 +96,7 @@ prometheus.scrape "usage" {{
   targets = [{{"__address__" = "{LOCAL}:{scrape}"}}]
   scrape_interval = "1s"
   scrape_timeout = "900ms"
+  bearer_token_file = "{auth_path}"
   forward_to = [prometheus.remote_write.usage.receiver]
 }}
 prometheus.remote_write "usage" {{
@@ -99,7 +108,8 @@ prometheus.remote_write "usage" {{
   }}
 }}
 """)
-    (work / "prom.yml").write_text("scrape_configs: []\n")
+    shutil.copy(HERE / "alerts.yml", work / "alerts.yml")
+    (work / "prom.yml").write_text("scrape_configs: []\nrule_files: [alerts.yml]\n")
     (work / "collector.yml").write_text(f"""receivers:
   otlp/http:
     protocols:
@@ -126,15 +136,37 @@ service:
       receivers: [otlp/grpc]
       exporters: [file/grpc]
 """)
-    receiver = []
+    alloy_env = {}
+    receiver = ""
+    if args.alloy:
+        with (work / "config.alloy").open("a") as out:
+            out.write(f"""
+otelcol.receiver.otlp "out_http" {{
+  http {{ endpoint = "{LOCAL}:{relay_h}" }}
+  output {{ metrics = [otelcol.exporter.otlphttp.to_http.input] }}
+}}
+otelcol.receiver.otlp "out_grpc" {{
+  grpc {{ endpoint = "{LOCAL}:{relay_g}" }}
+  output {{ metrics = [otelcol.exporter.otlp.to_grpc.input] }}
+}}
+otelcol.exporter.otlphttp "to_http" {{
+  client {{ endpoint = "http://{LOCAL}:{http}" }}
+}}
+otelcol.exporter.otlp "to_grpc" {{
+  client {{
+    endpoint = "{LOCAL}:{grpc}"
+    tls {{ insecure = true }}
+  }}
+}}
+""")
+        http, grpc = relay_h, relay_g
     if args.native:
         # Feed the same intervals down both transports to test replay suppression.
         token = secrets.token_hex(32)
         auth = work / "auth"
         auth.touch(mode=0o600)
         auth.write_text(token)
-        receiver = ["--receive-http", str(rh), "--receive-grpc", str(rg),
-                    "--receiver-token-file", "auth"]
+        receiver = f'native_mapping = "{args.native}"\nreceive_http = {rh}\nreceive_grpc = {rg}\nreceiver_token_file = "auth"\n'
         (work / "sender.yml").write_text(f"""receivers:
   otlp:
     protocols:
@@ -162,7 +194,34 @@ service:
       receivers: [otlp]
       exporters: [otlp_http, otlp_grpc]
 """)
-        start("sender.log", "otelcol", "--config=sender.yml", DEMO_TOKEN=token)
+        if args.alloy:
+            alloy_env["DEMO_TOKEN"] = token
+            with (work / "config.alloy").open("a") as out:
+                out.write(f"""
+otelcol.receiver.otlp "native" {{
+  http {{ endpoint = "{LOCAL}:{ingest}" }}
+  output {{ metrics = [otelcol.exporter.otlphttp.input_http.input, otelcol.exporter.otlp.input_grpc.input] }}
+}}
+otelcol.exporter.otlphttp "input_http" {{
+  client {{
+    endpoint = "http://{LOCAL}:{rh}"
+    compression = "none"
+    headers = {{"Authorization" = "Bearer " + sys.env("DEMO_TOKEN")}}
+  }}
+}}
+otelcol.exporter.otlp "input_grpc" {{
+  client {{
+    endpoint = "{LOCAL}:{rg}"
+    compression = "none"
+    headers = {{"Authorization" = "Bearer " + sys.env("DEMO_TOKEN")}}
+    tls {{ insecure = true }}
+  }}
+}}
+""")
+        else:
+            start("sender.log", "otelcol", "--config=sender.yml", DEMO_TOKEN=token)
+
+    codex_native = args.native == "codex"
 
     def native(live):
         points = []
@@ -174,17 +233,28 @@ service:
                                startTimeUnixNano=str(origin), timeUnixNano=end))
         metric = dict(name="claude_code.token.usage", unit="tokens",
                       sum=dict(isMonotonic=True, aggregationTemporality=2, dataPoints=points))
+        if codex_native:
+            points = []
+            for kind, delta in [("input", 1000), ("output", 80), ("total", 1080),
+                                ("cached_input", 600), ("reasoning_output", 30), ("cache_write_input", 0)]:
+                attrs = [dict(key=k, value=dict(stringValue=v)) for k, v in
+                         [("model", "gpt-5"), ("token_type", kind)]]
+                points.append(dict(attributes=attrs, count="3" if live else "1",
+                                   sum=120 + (delta if live else 0),
+                                   startTimeUnixNano=str(origin), timeUnixNano=end))
+            metric = dict(name="codex.turn.token_usage",
+                          histogram=dict(aggregationTemporality=2, dataPoints=points))
         batch = dict(resourceMetrics=[dict(scopeMetrics=[dict(metrics=[metric])])])
         wait(lambda: read(f"http://{LOCAL}:{ingest}/v1/metrics", batch), "sender")
-        target = 16 if live else 8
-        wait(lambda: f'ai_exporter_metrics_received_total{{source="otlp"}} {target}' in read(metrics).splitlines(),
+        target = len(points) * (4 if live else 2)
+        wait(lambda: f'ai_exporter_metrics_received_total{{source="otlp"}} {target}' in read(metrics, token=scrape_token).splitlines(),
              "matched native input on both transports")
 
     start("prom.log", "prometheus", "--config.file=prom.yml",
           f"--web.listen-address={LOCAL}:{prom}", "--web.enable-remote-write-receiver")
     start("collector.log", "otelcol", "--config=collector.yml")
     start("alloy.log", "alloy", "run", "--disable-reporting",
-          f"--server.http.listen-addr={LOCAL}:{alloy}", "config.alloy")
+          f"--server.http.listen-addr={LOCAL}:{alloy}", "config.alloy", **alloy_env)
     start("grafana.log", "grafana", "server", "--homepath", str(args.grafana_home.resolve()),
           GF_SERVER_HTTP_ADDR=LOCAL, GF_SERVER_HTTP_PORT=str(graf),
           GF_PATHS_DATA=str(work / "data-gf"), GF_PATHS_LOGS=str(work / "logs"),
@@ -206,70 +276,106 @@ service:
 
     def fixture(idx, output):
         return [
-            dict(type="assistant", requestId=f"r{idx}", message=dict(
+            dict(type="assistant", requestId=f"r{idx}",
+                 timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(), message=dict(
                 id=f"m{idx}", model="demo", usage=dict(output_tokens=80, input_tokens=400,
                 cache_read_input_tokens=600, cache_creation_input_tokens=25))),
             codex(input_tokens=1500 if idx else 500, cached_input_tokens=700 if idx else 100,
                   output_tokens=output, reasoning_output_tokens=40 if idx else 10,
                   total_tokens=(1500 if idx else 500) + output),
+            dict(event="result", result=dict(conversation_id=str(idx), status="SUCCESS",
+                 usage=dict(input_tokens=1000, output_tokens=31, total_tokens=1031,
+                            cache_read_tokens=600, thinking_tokens=10))) if args.headless else
             dict(type="PLANNER_RESPONSE", step_index=idx, status="DONE", source="MODEL",
                  output_tokens=31),
         ]
 
-    sources[1].write_text('{"type":"session_meta","payload":{"id":"demo"}}\n'
-                          '{"type":"turn_context","payload":{"model":"gpt-5"}}\n')
     append(fixture(0, 120))
-    start("exporter.log", str(args.binary.resolve()), "serve", "--state-dir", "state",
-          "--claude", "claude", "--codex", "codex", "--agy", "agy", "--conversation", "demo",
-          "--port", str(scrape), "--otlp-http", str(http), "--otlp-grpc", str(grpc),
-          "--poll-ms", "100", "--export-ms", "500", *receiver)
+    sources[1].write_text("")
+    config = work / "exporter.toml"
+    config.touch(mode=0o600)
+    prices = work / "prices.toml"
+    prices.touch(mode=0o600)
+    prices.write_text((HERE / "prices.toml").read_text())
+    agy_source = 'agy_headless = "agy"' if args.headless else 'agy = "agy"\nconversation = "demo"'
+    config.write_text(f"""version = 1
+state_dir = "state"
+prices = "prices.toml"
+codex_quota = true
+port = {scrape}
+scrape_token_file = "scrape-token"
+otlp_http = {http}
+otlp_grpc = {grpc}
+poll_ms = 100
+export_ms = 500
+{receiver}
+[sources]
+claude = ["claude"]
+codex = "codex"
+{agy_source}
+""")
+    start("exporter.log", str(args.binary.resolve()), "serve", "--config", "exporter.toml")
     wait(lambda: sum(line.startswith("ai_collector_up{") and line.endswith(" 1")
-                     for line in read(metrics).splitlines()) == 3, "sources")
+                     for line in read(metrics, token=scrape_token).splitlines()) == 3, "sources")
     origin = time.time_ns()
     if args.native:
         native(False)
+    with sources[1].open("a") as out:
+        print(json.dumps(dict(type="session_meta", payload=dict(id="demo", cli_version="0.177.3"))), file=out)
+        print(json.dumps(dict(type="turn_context", payload=dict(model="gpt-5"))), file=out)
+        print(json.dumps(fixture(0, 120)[1]), file=out)
     # Warm up a previously absent Codex series, then measure the next 80.
-    append(fixture(0, 121))
+    if not codex_native:
+        append(fixture(0, 121))
     dashboard = wait(lambda: json.loads(read(ui + "/api/dashboards/uid/agent-live"))["dashboard"],
                      "provisioned dashboard")
     queries = {p["id"]: p["targets"][0]["expr"] for p in dashboard["panels"]}
 
-    def check(panel_id, family, expected):
-        query = queries[panel_id]
+    def frames(query):
+        response = read(ui + "/api/ds/query", dict(
+            queries=[dict(refId="A", datasource=dict(type="prometheus", uid="agent-prom"),
+                          expr=query, instant=True, range=False, intervalMs=1000)],
+            **{"from": "now-5m", "to": "now"}))
+        return json.loads(response)["results"]["A"]["frames"]
+
+    def cache_ratio():
+        return [f["data"]["values"][-1][-1] for f in frames(queries[14])
+                if f["data"]["values"] and f["data"]["values"][-1]]
+
+    def check(panel_id, family, expected, dimensions=("agent", "model", "type"), gauge=False):
+        query = queries[panel_id] if panel_id else family
+        prom_name = family if gauge else family + "_total"
 
         def raw():
-            lines = read(metrics).splitlines()
-            actual = {line for line in lines if line.startswith(family + "_total{")}
+            lines = read(metrics, token=scrape_token).splitlines()
+            actual = {line for line in lines if line.startswith(prom_name + "{")}
             samples = set()
-            for (agent, model, kind), n in expected.items():
-                suffix = f',type="{kind}"' if kind else ""
-                samples.add(f'{family}_total{{agent="{agent}",model="{model}"{suffix}}} {n}')
+            for key, n in expected.items():
+                tags = ",".join(f'{k}="{v}"' for k, v in zip(dimensions, key, strict=True)
+                                if v is not None)
+                samples.add(f"{prom_name}{{{tags}}} {n}")
             return actual == samples
 
         def labels(item):
-            return item["agent"], item["model"], item.get("type")
+            return tuple(item.get(k) for k in dimensions)
 
         def stored():
             result = json.loads(read(backend + "/api/v1/query?" + urllib.parse.urlencode(
                 {"query": query})))["data"]["result"]
-            return {labels(r["metric"]): int(r["value"][1]) for r in result} == expected
+            return {labels(r["metric"]): float(r["value"][1]) for r in result} == expected
 
         def panel():
-            response = read(ui + "/api/ds/query", dict(
-                queries=[dict(refId="A", datasource=dict(type="prometheus", uid="agent-prom"),
-                              expr=query, instant=True, range=False, intervalMs=1000)],
-                **{"from": "now-5m", "to": "now"}))
-            frames = json.loads(response)["results"]["A"]["frames"]
             return {labels(f["schema"]["fields"][-1]["labels"]):
-                    f["data"]["values"][-1][-1] for f in frames} == expected
+                    f["data"]["values"][-1][-1] for f in frames(query)} == expected
 
         def collector(transport):
             lines = (work / (transport + ".jsonl")).read_text().splitlines()
             batch = json.loads(lines[-1])
             return {labels({a["key"]: a["value"]["stringValue"] for a in p["attributes"]}):
-                    int(p["asInt"]) for r in batch["resourceMetrics"] for s in r["scopeMetrics"]
+                    float(p.get("asInt", p.get("asDouble", 0)))
+                    for r in batch["resourceMetrics"] for s in r["scopeMetrics"]
                     for m in s["metrics"] if m["name"] == family
-                    for p in m["sum"]["dataPoints"]} == expected
+                    for p in m["gauge" if gauge else "sum"]["dataPoints"]} == expected
 
         for name, fn in [("raw", raw), ("Prometheus", stored), ("Grafana", panel),
                          ("HTTP", lambda: collector("http")), ("gRPC", lambda: collector("grpc"))]:
@@ -282,22 +388,99 @@ service:
             ("codex", "gpt-5", "output"), ("codex", "gpt-5", "reasoning"),
             ("agy", "unknown", "output_inclusive")]
     codex_key = ("codex", "gpt-5", None)
+    def usage(values, live=False):
+        expected = dict(zip(keys, values, strict=True))
+        if args.headless:
+            expected[("agy", "unknown", "input_inclusive")] = 1000 if live else 0
+        check(1, "ai_tokens", expected)
+
+    def totals(reported, unclassified, live=False):
+        extra = {("agy", "unknown", None): 1031 if live else 0} if args.headless else {}
+        check(6, "ai_reported_tokens", {codex_key: reported, **extra})
+        missing = {("agy", "unknown", None): 0} if args.headless else {}
+        if not codex_native:
+            missing[codex_key] = unclassified
+        if missing:
+            check(7, "ai_unclassified_tokens", missing)
+
     start_time = time.monotonic()
-    check(1, "ai_tokens", dict(zip(keys, [0, 0, 0, 0, 0, 0, 1, 0, 0], strict=True)))
-    check(6, "ai_reported_tokens", {codex_key: 1})
-    check(7, "ai_unclassified_tokens", {codex_key: 0})
+    if codex_native:
+        keys[4:8] = [("codex", "gpt-5", "input_inclusive"), ("codex", "gpt-5", "output_inclusive")]
+        usage([0]*len(keys))
+        totals(0, None)
+    else:
+        usage([0, 0, 0, 0, 0, 0, 1, 0, 0])
+        totals(1, 0)
+    assert cache_ratio() == [], "zero classified input must hide the ratio"
     start_time = time.monotonic()
-    append(fixture(1, 201))
-    append(fixture(1, 201))
+    append(fixture(1, 200 if codex_native else 201))
+    append(fixture(1, 200 if codex_native else 201))
+    reset = int(time.time()) + 3600
+    quota = dict(type="event_msg", timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                 payload=dict(type="token_count", rate_limits=dict(
+                     limit_id="codex", primary=dict(used_percent=65, window_minutes=10080, resets_at=reset),
+                     secondary=dict(used_percent=25, window_minutes=300, resets_at=reset))))
     with sources[1].open("a") as out:
         for _ in range(2):
-            print(json.dumps(codex(total_tokens=1738)), file=out)
+            if not codex_native:
+                print(json.dumps(codex(total_tokens=1738)), file=out)
+            print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete", turn_id="demo"))), file=out)
+            print(json.dumps(quota), file=out)
     if args.native:
         native(True)
-    check(1, "ai_tokens", dict(zip(keys, [400, 600, 25, 80, 400, 600, 51, 30, 31], strict=True)))
-    check(6, "ai_reported_tokens", {codex_key: 1118})
-    check(7, "ai_unclassified_tokens", {codex_key: 37})
-    print("Verified Claude +1105, Codex +1117 (37 unclassified), agy +31", ui + "/d/agent-live", flush=True)
+    if codex_native:
+        usage([400, 600, 25, 80, 1000, 80, 31], live=True)
+        totals(1080, None, live=True)
+        check(11, "ai_included_tokens", {("codex", "gpt-5", kind): n for kind, n in
+                                         [("cache_read", 600), ("cache_write", 0), ("reasoning", 30)]})
+    else:
+        usage([400, 600, 25, 80, 400, 600, 51, 30, 31], live=True)
+        totals(1118, 37, live=True)
+    check(8, "ai_quota_remaining_ratio", {
+        ("codex", "primary", "local", "weekly"): 0.35,
+        ("codex", "secondary", "local", "five_hour"): 0.75,
+    }, ("agent", "bucket", "scope", "window"), gauge=True)
+    check(12, "ai_estimated_cost_usd", {("claude", "demo", kind): n for kind, n in
+                                        [("input", 0.001), ("output", 0.001),
+                                         ("cache_read", 0.00015), ("cache_write", 0.0001)]})
+    check(13, "ai_unpriced_tokens", {codex_key: 1080 if codex_native else 1118,
+                                      ("agy", "unknown", None): 1031 if args.headless else 31})
+    check(9, "ai_sessions_started", {("codex",): 1}, ("agent",))
+    check(10, "ai_turns", {("codex",): 1}, ("agent",))
+    def coverage(value):
+        check(None, "ai_input_breakdown_complete", {("claude",): value}, ("agent",), gauge=True)
+
+    coverage(0 if args.native == "claude" else 1)
+    if args.native == "claude":
+        assert cache_ratio() == [], "independent native streams cannot prove aligned observations"
+    else:
+        wait(lambda: cache_ratio() == [600 / 1025], "complete Claude input breakdown")
+        if not args.hold:
+            # Earlier complete rows leave all three series present. A later
+            # missing write count makes the combined denominator unknown.
+            partial = fixture(2, 0)[0]
+            del partial["message"]["usage"]["cache_creation_input_tokens"]
+            with sources[0].open("a") as out:
+                print(json.dumps(partial), file=out)
+            wait(lambda: any(f["data"]["values"][-1][-1] == 1200 for f in frames(
+                'ai_tokens_total{agent="claude",type="cache_read"}')), "second Claude request")
+            coverage(0)
+            assert cache_ratio() == [], "missing cache creation must hide the ratio"
+    # The gauge describes the previous export. Use consecutive snapshots
+    # after the fixture settles and count decoded points independently.
+    def snapshot_size(transport):
+        lines = (work / (transport + ".jsonl")).read_text().splitlines()
+        sizes = [sum(len(kind["dataPoints"]) for r in json.loads(line)["resourceMetrics"]
+                     for scope in r["scopeMetrics"] for metric in scope["metrics"]
+                     for kind in metric.values() if isinstance(kind, dict) and "dataPoints" in kind)
+                 for line in lines[-2:]]
+        return sizes[0] if len(sizes) == 2 and sizes[0] == sizes[1] else None
+
+    sizes = {(name,): wait(lambda: snapshot_size(name), name + " stable point count")
+             for name in ("http", "grpc")}
+    check(None, "ai_exporter_snapshot_points", sizes, ("destination",), gauge=True)
+    amount = "1080" if codex_native else "1117 (37 unclassified)"
+    print(f"Verified Claude +1105, Codex +{amount}, agy +{1031 if args.headless else 31}", ui + "/d/agent-live", flush=True)
     if args.hold:
         input("Press Enter to stop the temporary stack. ")
 
@@ -306,7 +489,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, default=HERE.parent / "target/release/ai-exporter")
     parser.add_argument("--grafana-home", type=Path, required=True)
-    parser.add_argument("--native", action="store_true")
+    parser.add_argument("--alloy", action="store_true")
+    parser.add_argument("--headless", action="store_true")
+    parser.add_argument("--native", nargs="?", const="claude", choices=["claude", "codex"])
     parser.add_argument("--hold", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:

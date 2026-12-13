@@ -1,8 +1,8 @@
 use crate::{Result, provider::Key};
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use std::{
-    fs::{self, DirBuilder, File},
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    fs::{self, File},
+    os::unix::fs::MetadataExt,
     path::Path,
 };
 
@@ -13,21 +13,13 @@ pub struct State {
     _lock: File,
 }
 impl State {
-    pub async fn open(dir: &Path) -> Result<Self> {
-        if !dir.try_exists()? {
-            DirBuilder::new().mode(0o700).create(dir)?;
-        }
-        let m = fs::symlink_metadata(dir)?;
-        if !m.is_dir() || m.uid() != rustix::process::getuid().as_raw() || m.mode() & 0o077 != 0 {
-            return Err("private directory required".into());
-        }
-        let lock = File::open(dir)?;
-        lock.try_lock()?;
-        let file = dir.join("live.sqlite");
+    fn check_files(dir: &Path) -> Result<()> {
         for entry in fs::read_dir(dir)? {
             let item = entry?;
             let meta = fs::symlink_metadata(item.path())?;
-            if !meta.is_file()
+            if meta.uid() != rustix::process::getuid().as_raw()
+                || meta.mode() & 0o077 != 0
+                || !meta.is_file()
                 || meta.nlink() != 1
                 || !matches!(
                     item.file_name().to_str(),
@@ -37,6 +29,53 @@ impl State {
                 return Err("dedicated directory required".into());
             }
         }
+        Ok(())
+    }
+    pub async fn preview(dir: &Path) -> Result<&'static str> {
+        let directory = match crate::reader::directory(dir) {
+            Ok(fd) => fd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let parent = dir
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                crate::reader::directory(parent)?;
+                return Ok("new");
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let m = directory.metadata()?;
+        if m.uid() != rustix::process::getuid().as_raw() || m.mode() & 0o077 != 0 {
+            return Err("unsafe".into());
+        }
+        Self::check_files(dir)?;
+        let file = dir.join("live.sqlite");
+        if !file.try_exists()? || fs::metadata(&file)?.len() == 0 {
+            return Ok("new");
+        }
+        let mut db = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new().filename(file).read_only(true),
+        )
+        .await?;
+        Self::validate_schema(&mut db).await?;
+        Ok("private-v1")
+    }
+    async fn validate_schema(db: &mut SqliteConnection) -> Result<()> {
+        let versions: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT version,length(secret) FROM settings LIMIT 2")
+                .fetch_all(db)
+                .await?;
+        if versions != [(1, 32)] {
+            return Err("unknown schema".into());
+        }
+        Ok(())
+    }
+
+    pub async fn open(dir: &Path) -> Result<Self> {
+        let lock = private_directory(dir)?;
+        let file = dir.join("live.sqlite");
+        Self::check_files(dir)?;
+        let existing = file.try_exists()? && fs::metadata(&file)?.len() != 0;
         if !file.try_exists()? {
             use std::os::unix::fs::OpenOptionsExt;
             File::options()
@@ -47,6 +86,10 @@ impl State {
         }
         let mut db =
             SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(file)).await?;
+        // The first read may need SQLite to recover an interrupted journal.
+        if existing {
+            Self::validate_schema(&mut db).await?;
+        }
         let mut tx = db.begin().await?;
         sqlx::raw_sql("CREATE TABLE IF NOT EXISTS settings(version INTEGER PRIMARY KEY, secret BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS cursors(source BLOB PRIMARY KEY, cursor TEXT NOT NULL) WITHOUT ROWID;
@@ -76,4 +119,30 @@ impl State {
             _lock: lock,
         })
     }
+}
+
+pub fn private_directory(dir: &Path) -> Result<File> {
+    use crate::reader::directory;
+    let lock = match directory(dir) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let parent = dir
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            rustix::fs::mkdirat(
+                directory(parent)?,
+                dir.file_name().ok_or("missing name")?,
+                rustix::fs::Mode::RWXU,
+            )?;
+            directory(dir)?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let m = lock.metadata()?;
+    if m.uid() != rustix::process::getuid().as_raw() || m.mode() & 0o077 != 0 {
+        return Err("private directory required".into());
+    }
+    lock.try_lock()?;
+    Ok(lock)
 }

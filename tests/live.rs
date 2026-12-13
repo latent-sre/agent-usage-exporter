@@ -7,6 +7,9 @@ use std::{
 };
 use tempfile::tempdir;
 
+#[path = "live/watch.rs"]
+mod watch;
+
 struct Server(Child, String);
 impl Drop for Server {
     fn drop(&mut self) {
@@ -94,14 +97,18 @@ async fn live_claude() {
     let args = ["--claude", "PRIVATE.jsonl"];
     let server = Server::start(dir.path(), &args);
     let zero = r#"ai_tokens_total{agent="claude",model="demo",type="output"} 0"#;
-    server.expect(&[UP, zero]).await;
+    server
+        .expect(&[UP, zero, r#"ai_input_breakdown_complete{agent="claude"} 1"#])
+        .await;
     let new = row("new", 80);
     let (a, b) = new.split_at(41);
     append(&path, a);
     tokio::time::sleep(Duration::from_millis(150)).await;
     server.expect(&[zero]).await;
     append(&path, b);
-    server.expect(&[EIGHTY]).await;
+    server
+        .expect(&[EIGHTY, r#"ai_input_breakdown_complete{agent="claude"} 0"#])
+        .await;
     append(
         &path,
         &format!("{new}{}{}PRIVATE\n", row("new", 12), row("new", 100)),
@@ -549,16 +556,8 @@ fn native(start: u64, end: u64, tokens: i64, temp: AggregationTemporality) -> Ba
     }
 }
 
-#[tokio::test]
-async fn native_writer_authenticated_replay_and_overlap() {
-    use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
-    use std::{
-        os::unix::fs::OpenOptionsExt,
-        time::{SystemTime, UNIX_EPOCH},
-    };
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("claude");
-    fs::write(&path, "").unwrap();
+fn receiver_token(dir: &Path) -> String {
+    use std::os::unix::fs::OpenOptionsExt;
     let token = blake3::hash(&getrandom::u64().unwrap().to_le_bytes())
         .to_hex()
         .to_string();
@@ -566,10 +565,21 @@ async fn native_writer_authenticated_replay_and_overlap() {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(dir.path().join("auth"))
+        .open(dir.join("auth"))
         .unwrap()
         .write_all(token.as_bytes())
         .unwrap();
+    token
+}
+
+#[tokio::test]
+async fn native_writer_authenticated_replay_and_overlap() {
+    use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("claude");
+    fs::write(&path, "").unwrap();
+    let token = receiver_token(dir.path());
     let h = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let g = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let hp = h.local_addr().unwrap().port().to_string();
@@ -596,6 +606,17 @@ async fn native_writer_authenticated_replay_and_overlap() {
             .header("content-type", "application/x-protobuf")
     };
     assert_eq!(post().send().await.unwrap().status(), 401);
+    assert_eq!(
+        post()
+            .bearer_auth(&token)
+            .header("content-encoding", "gzip")
+            .body("PRIVATE")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        415
+    );
     assert_eq!(
         post()
             .bearer_auth(&token)
@@ -733,6 +754,103 @@ async fn native_writer_authenticated_replay_and_overlap() {
             r#"ai_tokens_total{agent="claude",model="demo",type="output"} 160"#,
             r#"ai_exporter_metrics_rejected_total{reason="invalid",source="otlp"} 3"#,
         ])
+        .await;
+    let (a, b) = tokio::join!(send(delta(6, 8)), send(delta(6, 8)));
+    assert!(a.partial_success.is_none() && b.partial_success.is_none());
+    assert!(send(delta(4, 6)).await.partial_success.is_some());
+    server
+        .expect(&[
+            r#"ai_tokens_total{agent="claude",model="demo",type="output"} 240"#,
+            r#"ai_otlp_interval_gaps_total{transport="http"} 1"#,
+        ])
+        .await;
+    for (offset, count, expected) in [(0, 513, 513), (0, 512, 0), (512, 512, 4)] {
+        let mut batch = delta(6, 8);
+        let Some(Data::Sum(sum)) = &mut batch.resource_metrics[0].scope_metrics[0].metrics[0].data
+        else {
+            panic!()
+        };
+        let point = sum.data_points.remove(0);
+        sum.data_points = (offset..offset + count)
+            .map(|i| {
+                let mut p = point.clone();
+                p.attributes[0].value.as_mut().unwrap().value =
+                    Some(StringValue(format!("PRIVATE-{i}")));
+                p
+            })
+            .collect();
+        let ack = send(batch).await;
+        assert_eq!(
+            ack.partial_success.map_or(0, |p| p.rejected_data_points),
+            expected
+        );
+    }
+    server
+        .expect(&[r#"ai_tokens_total{agent="claude",model="demo",type="output"} 81840"#])
+        .await;
+}
+
+#[tokio::test]
+async fn native_cumulative_baselines_preserve_small_increments() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let dir = tempdir().unwrap();
+    let token = receiver_token(dir.path());
+    let h = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = h.local_addr().unwrap().port().to_string();
+    drop(h);
+    let server = Server::start(
+        dir.path(),
+        &["--receive-http", &port, "--receiver-token-file", "auth"],
+    );
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let send = |a, b, value, temp| {
+        let mut batch = native(start + a, start + b, 0, temp);
+        let Some(Data::Sum(s)) = &mut batch.resource_metrics[0].scope_metrics[0].metrics[0].data
+        else {
+            panic!()
+        };
+        s.data_points[0].value = Some(value);
+        let request = client
+            .post(format!("http://127.0.0.1:{port}/v1/metrics"))
+            .header("content-type", "application/x-protobuf")
+            .bearer_auth(&token)
+            .body(batch.encode_to_vec());
+        async move {
+            let body = request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            Ack::decode(body).unwrap().partial_success.is_none()
+        }
+    };
+    use AggregationTemporality::{Cumulative, Delta};
+    use Value::{AsDouble, AsInt};
+    assert!(!send(0, 0, AsInt(100), Delta).await);
+    assert!(send(0, 0, AsInt(100), Cumulative).await);
+    assert!(send(0, 0, AsInt(100), Cumulative).await);
+    assert!(send(0, 1, AsInt(180), Cumulative).await);
+    server.expect(&[EIGHTY]).await;
+    let big = 1_i64 << 32;
+    assert!(send(1, 2, AsInt(big), Cumulative).await);
+    assert!(!send(1, 3, AsInt(2 * big), Cumulative).await);
+    assert!(send(1, 4, AsInt(big + 80), Cumulative).await);
+    assert!(send(4, 4, AsDouble(big as f64), Cumulative).await);
+    assert!(!send(4, 4, AsDouble(100.), Cumulative).await);
+    assert!(send(4, 6, AsDouble((big + 80) as f64), Cumulative).await);
+    assert!(!send(6, 7, AsInt(big), Delta).await);
+    assert!(!send(6, 7, AsDouble((1_u64 << 53) as f64), Cumulative).await);
+    assert!(!send(6, 7, AsInt(-1), Cumulative).await);
+    server
+        .expect(&[r#"ai_tokens_total{agent="claude",model="demo",type="output"} 240"#])
         .await;
 }
 
@@ -905,6 +1023,175 @@ async fn codex_rejects_impossible_deltas_and_preserves_zero() {
         .await;
 }
 
+#[tokio::test]
+async fn grpc_throttling_requires_recovery_signal_and_respects_delay() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tonic::Code;
+    use tonic_types::{ErrorDetails, StatusExt};
+    struct Throttle {
+        attempt: AtomicUsize,
+        tx: mpsc::Sender<(Instant, Batch)>,
+    }
+    #[tonic::async_trait]
+    impl MetricsService for Throttle {
+        async fn export(&self, request: Request<Batch>) -> Result<Response<Ack>, Status> {
+            self.tx
+                .send((Instant::now(), request.into_inner()))
+                .await
+                .unwrap();
+            let throttle = |code, ms| {
+                Status::with_error_details(
+                    code,
+                    "PRIVATE",
+                    ErrorDetails::with_retry_info(Some(Duration::from_millis(ms))),
+                )
+            };
+            match self.attempt.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(Status::resource_exhausted("PRIVATE")),
+                1 => Err(throttle(Code::ResourceExhausted, 300)),
+                2 => Err(throttle(Code::Unavailable, 300)),
+                4 => Err(throttle(Code::ResourceExhausted, 61_000)),
+                _ => Ok(Response::new(Ack::default())),
+            }
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let (tx, mut rx) = mpsc::channel(64);
+    let relay = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(MetricsServiceServer::new(Throttle {
+                attempt: AtomicUsize::new(0),
+                tx,
+            }))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("source"), "").unwrap();
+    let server = Server::start(
+        dir.path(),
+        &[
+            "--claude",
+            "source",
+            "--otlp-grpc",
+            &port,
+            "--export-ms",
+            "100",
+        ],
+    );
+    let mut calls = Vec::new();
+    for _ in 0..6 {
+        calls.push(
+            timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert_ne!(calls[0].1, calls[1].1);
+    // The exporter observes a snapshot after collection, so the next
+    // snapshot must report the point count we actually received.
+    let first_count: usize = calls[0]
+        .1
+        .resource_metrics
+        .iter()
+        .flat_map(|r| &r.scope_metrics)
+        .flat_map(|s| &s.metrics)
+        .map(|m| match &m.data {
+            Some(Data::Gauge(g)) => g.data_points.len(),
+            Some(Data::Sum(s)) => s.data_points.len(),
+            _ => panic!("unexpected idle instrument"),
+        })
+        .sum();
+    let size = calls[1]
+        .1
+        .resource_metrics
+        .iter()
+        .flat_map(|r| &r.scope_metrics)
+        .flat_map(|s| &s.metrics)
+        .find(|m| m.name == "ai_exporter_snapshot_points")
+        .unwrap();
+    let Some(Data::Gauge(g)) = &size.data else {
+        panic!()
+    };
+    assert_eq!(size.unit, "{point}");
+    assert_eq!(
+        g.data_points[0].value,
+        Some(Value::AsInt(first_count as i64))
+    );
+    for i in [1, 2] {
+        assert!(calls[i].1 == calls[i + 1].1);
+        assert!(calls[i + 1].0.duration_since(calls[i].0) >= Duration::from_millis(i as u64 * 300));
+    }
+    assert_ne!(calls[4].1, calls[5].1);
+    server
+        .expect(&[
+            r#"ai_exporter_export_retries_total{destination="grpc"} 2"#,
+            r#"ai_exporter_metrics_dropped_total{destination="grpc",reason="rejected"} >0"#,
+            r#"ai_exporter_metrics_dropped_total{destination="grpc",reason="retry_exhausted"} >0"#,
+        ])
+        .await;
+    relay.abort();
+}
+
+#[tokio::test]
+async fn oversized_snapshot_is_distinct_from_queue_pressure() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let dir = tempdir().unwrap();
+    let mut rows = String::new();
+    for model in [
+        "demo",
+        "claude-sonnet-4-6",
+        "claude-opus-4-6",
+        "gpt-5",
+        "gpt-5.4",
+        "claude-fable-5-2",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "gpt-6.2-astra",
+    ] {
+        let mut event: serde_json::Value = serde_json::from_str(&row(model, 80)).unwrap();
+        event["message"]["model"] = model.into();
+        event["message"]["usage"] = serde_json::json!({"input_tokens":5,"output_tokens":80,"cache_read_input_tokens":5,"cache_creation_input_tokens":10});
+        rows.push_str(&format!("{event}\n"));
+    }
+    fs::write(dir.path().join("source"), rows).unwrap();
+    let server = Server::start(
+        dir.path(),
+        &[
+            "--claude",
+            "source",
+            "--otlp-http",
+            &port,
+            "--export-ms",
+            "200",
+            "--queue-points",
+            "64",
+        ],
+    );
+    let body = server.expect(&[
+        r#"ai_exporter_metrics_dropped_total{destination="http",reason="snapshot_too_large"} >0"#,
+        r#"ai_exporter_metrics_dropped_total{destination="http",reason="queue_full"} 0"#,
+    ]).await;
+    let size = body
+        .lines()
+        .find_map(|line| line.strip_prefix(r#"ai_exporter_snapshot_points{destination="http"} "#))
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(size > 64);
+    let schema = Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
+        .arg("config-schema")
+        .output()
+        .unwrap();
+    let schema: serde_json::Value = serde_json::from_slice(&schema.stdout).unwrap();
+    assert_eq!(schema["properties"]["queue_points"]["minimum"], 64);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocked_destination_retries_identical_snapshot_and_bounds_queue() {
     use std::sync::{
@@ -994,4 +1281,727 @@ async fn blocked_destination_retries_identical_snapshot_and_bounds_queue() {
         ])
         .await;
     task.abort();
+}
+
+fn limits(timestamp: i64, pool: &str, primary: u32, secondary: u32, reset: i64) -> String {
+    let timestamp = time::OffsetDateTime::from_unix_timestamp(timestamp)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    format!(
+        "{}\n",
+        serde_json::json!({"type":"event_msg","timestamp":timestamp,
+        "payload":{"type":"token_count","rate_limits":{"limit_id":pool,"limit_name":"PRIVATE",
+          "primary":{"window_minutes":10080,"used_percent":primary,"resets_at":reset},
+          "secondary":{"window_minutes":300,"used_percent":secondary,"resets_at":reset}
+        }}})
+    )
+}
+
+#[tokio::test]
+async fn independent_quota_slots_expire_and_lifecycle_replay_is_suppressed() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    fs::write(&path, "").unwrap();
+    let server = Server::start(
+        dir.path(),
+        &["--codex", "session", "--codex-quota", "--quota-ttl", "15"],
+    );
+    server
+        .expect(&[r#"ai_collector_up{agent="codex"} 1"#])
+        .await;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let header = r#"{"type":"session_meta","payload":{"id":"PRIVATE","cli_version":"0.177.3","creator_user_id":"PRIVATE"}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"PRIVATE","last_agent_message":"PRIVATE"}}
+"#;
+    append(&path, &header.repeat(2));
+    append(&path, &limits(now - 3, "codex", 65, 110, now + 2));
+    append(&path, &limits(now - 3, "codex_spark", 50, 5, now + 80));
+    let first=server.expect(&[
+        r#"ai_agent_build_info{agent="codex",version="0.177.3"} 1"#,
+        r#"ai_sessions_started_total{agent="codex"} 1"#,
+        r#"ai_turns_total{agent="codex"} 1"#,
+        r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.35"#,
+        r#"ai_quota_remaining_ratio{agent="codex",bucket="secondary",scope="local",window="five_hour"} 0"#,
+        r#"ai_quota_exhausted{agent="codex",bucket="secondary",scope="local",window="five_hour"} 1"#,
+        r#"ai_quota_remaining_ratio{agent="codex",bucket="spark_primary",scope="local",window="weekly"} 0.5"#,
+        r#"ai_quota_remaining_ratio{agent="codex",bucket="spark_secondary",scope="local",window="five_hour"} 0.95"#,
+    ]).await;
+    assert_eq!(
+        first
+            .lines()
+            .filter(|s| s.starts_with("ai_quota_available{"))
+            .count(),
+        4
+    );
+    append(&path, &limits(now - 2, "codex", 55, 100, now + 2));
+    append(&path, &limits(now - 4, "codex", 90, 95, now + 2));
+    server.expect(&[
+        r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.45"#,
+        r#"ai_collector_feature_up{agent="codex",feature="quota"} 0"#]).await;
+    let expired=server.expect(&[
+        r#"ai_quota_available{agent="codex",bucket="primary",scope="local",window="weekly"} 0"#,
+        r#"ai_quota_available{agent="codex",bucket="spark_primary",scope="local",window="weekly"} 1"#]).await;
+    assert!(!expired.contains(r#"ai_quota_remaining_ratio{agent="codex",bucket="primary""#));
+    assert!(!expired.contains(r#"ai_quota_exhausted{agent="codex",bucket="secondary""#));
+    append(&path, &limits(now + 2, "codex", 0, 0, now + 5000));
+    server.expect(&[r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 1"#]).await;
+    drop(server);
+    let server = Server::start(dir.path(), &["--codex", "session"]);
+    server
+        .expect(&[r#"ai_collector_up{agent="codex"} 1"#])
+        .await;
+    append(
+        &path,
+        &format!("{header}{}", limits(now, "PRIVATE", 0, 0, now + 5000)),
+    );
+    let body = server
+        .expect(&[
+            r#"ai_sessions_started_total{agent="codex"} 0"#,
+            r#"ai_turns_total{agent="codex"} 0"#,
+            r#"ai_collector_duplicates_suppressed_total{agent="codex"} 1"#,
+        ])
+        .await;
+    assert!(!body.contains("ai_quota_"));
+}
+
+#[tokio::test]
+async fn malformed_quota_does_not_hide_valid_tokens() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    fs::write(
+        &path,
+        format!(
+            "{}{}",
+            r#"{"type":"session_meta","payload":{"id":"private","cli_version":"0.1.0-PRIVATE"}}
+"#,
+            codex(20, 0)
+        ),
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &["--codex", "session", "--codex-quota"]);
+    server
+        .expect(&[r#"ai_collector_up{agent="codex"} 1"#])
+        .await;
+    append(
+        &path,
+        &codex(100, 0).replace("\"info\"", r#""rate_limits":{"limit_id":"PRIVATE"},"info""#),
+    );
+    let body = server
+        .expect(&[
+            r#"ai_tokens_total{agent="codex",model="unknown",type="output"} 80"#,
+            r#"ai_collector_feature_enabled{agent="codex",feature="quota"} 1"#,
+            r#"ai_collector_feature_enabled{agent="codex",feature="account_attribution"} 0"#,
+            r#"ai_collector_quota_rejections_total{agent="codex",reason="unknown_bucket"} 1"#,
+            r#"ai_collector_feature_up{agent="codex",feature="tokens"} 1"#,
+            r#"ai_collector_feature_up{agent="codex",feature="quota"} 0"#,
+        ])
+        .await;
+    assert!(!body.contains("ai_agent_build_info") && !body.contains("ai_quota_"));
+}
+
+#[tokio::test]
+async fn explicit_native_mappings_require_matching_shape_and_unit() {
+    use opentelemetry_proto::tonic::metrics::v1::{Histogram, HistogramDataPoint};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    for mapping in ["codex", "genai-agy"] {
+        let dir = tempdir().unwrap();
+        let token = receiver_token(dir.path());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        drop(listener);
+        let out = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let output = out.local_addr().unwrap().port().to_string();
+        let (tx, mut rx) = mpsc::channel(32);
+        let relay = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(MetricsServiceServer::new(Grpc(tx)))
+                .serve_with_incoming(TcpListenerStream::new(out))
+                .await
+                .unwrap()
+        });
+        let server = Server::start(
+            dir.path(),
+            &[
+                "--otlp-grpc",
+                &output,
+                "--export-ms",
+                "100",
+                "--native-mapping",
+                mapping,
+                "--receive-http",
+                &port,
+                "--receiver-token-file",
+                "auth",
+            ],
+        );
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for signal in ["logs", "traces"] {
+            let response = client
+                .post(format!("http://127.0.0.1:{port}/v1/{signal}"))
+                .bearer_auth(&token)
+                .body("PRIVATE")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 404);
+            assert!(!response.text().await.unwrap().contains("PRIVATE"));
+        }
+        let send = |batch: &Batch| {
+            let r = client
+                .post(format!("http://127.0.0.1:{port}/v1/metrics"))
+                .header("content-type", "application/x-protobuf")
+                .bearer_auth(&token)
+                .body(batch.encode_to_vec());
+            async move {
+                let b = r
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                assert!(!b.windows(7).any(|s| s == b"PRIVATE"));
+                Ack::decode(b).unwrap().partial_success.is_none()
+            }
+        };
+        let start = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let mut batch = native(start, start + 1, 80, AggregationTemporality::Delta);
+        use opentelemetry_proto::tonic::{
+            common::v1::{AnyValue, ArrayValue, KeyValue, any_value::Value::ArrayValue as Array},
+            resource::v1::Resource,
+        };
+        batch.resource_metrics[0].resource = Some(Resource {
+            attributes: vec![KeyValue {
+                key: "service.name".into(),
+                value: Some(AnyValue {
+                    value: Some(Array(ArrayValue {
+                        values: vec![AnyValue {
+                            value: Some(StringValue("PRIVATE".into())),
+                        }],
+                    })),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(!send(&batch).await);
+        let metric = &mut batch.resource_metrics[0].scope_metrics[0].metrics[0];
+        let Some(Data::Sum(sum)) = &mut metric.data else {
+            panic!()
+        };
+        let point = &mut sum.data_points[0];
+        let expected = if mapping == "codex" {
+            metric.name = "codex.turn.token_usage".into();
+            point.attributes[2].key = "token_type".into();
+            metric.data = Some(Data::Histogram(Histogram {
+                data_points: vec![HistogramDataPoint {
+                    attributes: point.attributes.clone(),
+                    start_time_unix_nano: start,
+                    time_unix_nano: start + 1,
+                    count: 2,
+                    sum: Some(80.),
+                    bucket_counts: vec![1, 1],
+                    explicit_bounds: vec![35.],
+                    ..Default::default()
+                }],
+                aggregation_temporality: AggregationTemporality::Delta as i32,
+            }));
+            r#"ai_tokens_total{agent="codex",model="demo",type="output_inclusive"} 80"#
+        } else {
+            metric.name = "gen_ai.client.inference.usage.output_tokens".into();
+            point.attributes[1].key = "gen_ai.response.model".into();
+            point.attributes[2].key = "agent".into();
+            r#"ai_tokens_total{agent="agy",model="demo",type="output_inclusive"} 80"#
+        };
+        assert!(!send(&batch).await);
+        let agent = if mapping == "codex" { "codex" } else { "agy" };
+        let body = server
+            .expect(&[&format!(
+                r#"ai_collector_feature_up{{agent="{agent}",feature="tokens"}} 0"#
+            )])
+            .await;
+        assert!(!body.contains("ai_collector_capability{"));
+        batch.resource_metrics[0].scope_metrics[0].metrics[0].unit = if mapping == "codex" {
+            String::new()
+        } else {
+            "{token}".into()
+        };
+        if mapping == "codex" {
+            for malformed in 0..4 {
+                let mut bad = batch.clone();
+                let Some(Data::Histogram(h)) =
+                    &mut bad.resource_metrics[0].scope_metrics[0].metrics[0].data
+                else {
+                    panic!()
+                };
+                let p = &mut h.data_points[0];
+                match malformed {
+                    0 => p.sum = None,
+                    1 => p.count = 1,
+                    2 => p.sum = Some(80.5),
+                    _ => p.attributes.push(p.attributes[2].clone()),
+                }
+                assert!(!send(&bad).await);
+            }
+        }
+        assert!(send(&batch).await && send(&batch).await);
+        let body = server
+            .expect(&[
+                expected,
+                r#"ai_otlp_duplicate_points_total{transport="http"} 1"#,
+            ])
+            .await;
+        assert!(!body.contains("ai_turns_total{"));
+        tokens(
+            &mut rx,
+            &[("ai_tokens", agent, "demo", "output_inclusive", 80)],
+        )
+        .await;
+        if mapping == "codex" {
+            let healthy = [
+                r#"ai_collector_feature_up{agent="codex",feature="tokens"} 1"#,
+                r#"ai_collector_feature_up{agent="codex",feature="native_otlp"} 1"#,
+            ];
+            let degraded = [
+                r#"ai_collector_feature_up{agent="codex",feature="tokens"} 0"#,
+                r#"ai_collector_feature_up{agent="codex",feature="native_otlp"} 0"#,
+                r#"ai_collector_capability{agent="codex",feature="tokens"} 1"#,
+                r#"ai_collector_capability{agent="codex",feature="native_otlp"} 1"#,
+            ];
+            let mut unrelated = batch.clone();
+            unrelated.resource_metrics[0].scope_metrics[0].metrics[0].name =
+                "codex.turn.duration".into();
+            assert!(!send(&unrelated).await);
+            server.expect(&healthy).await;
+
+            let turns = |points: &[(u64, Option<f64>)]| {
+                let mut next = batch.clone();
+                let Some(Data::Histogram(h)) =
+                    &mut next.resource_metrics[0].scope_metrics[0].metrics[0].data
+                else {
+                    panic!()
+                };
+                h.data_points = points
+                    .iter()
+                    .map(|&(offset, sum)| HistogramDataPoint {
+                        start_time_unix_nano: start + offset,
+                        time_unix_nano: start + offset + 1,
+                        sum,
+                        ..h.data_points[0].clone()
+                    })
+                    .collect();
+                next
+            };
+            assert!(!send(&turns(&[(1, None)])).await);
+            server.expect(&degraded).await;
+            assert!(send(&batch).await);
+            server.expect(&degraded).await;
+            assert!(!send(&turns(&[(1, None), (1, Some(80.))])).await);
+            server.expect(&degraded).await;
+            assert!(send(&turns(&[(2, Some(80.))])).await);
+            server.expect(&healthy).await;
+            server
+                .expect(&[
+                    r#"ai_tokens_total{agent="codex",model="demo",type="output_inclusive"} 240"#,
+                ])
+                .await;
+        }
+        relay.abort();
+        drop(server);
+        assert!(
+            !fs::read(dir.path().join("state/live.sqlite"))
+                .unwrap()
+                .windows(7)
+                .any(|w| w == b"PRIVATE")
+        );
+    }
+}
+
+#[tokio::test]
+async fn late_rows_never_turn_back_freshness_and_unknown_time_stays_absent() {
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("source");
+    fs::write(&path, "").unwrap();
+    let server = Server::start(dir.path(), &["--claude", "source"]);
+    let body = server.expect(&[UP]).await;
+    assert!(!body.contains("ai_collector_last_event_timestamp_seconds"));
+    let t = OffsetDateTime::now_utc().unix_timestamp();
+    let mut rows = String::new();
+    for (id, seconds) in [("later", t + 2), ("earlier", t), ("old", t - 86400 * 90)] {
+        let stamp = OffsetDateTime::from_unix_timestamp(seconds)
+            .unwrap()
+            .format(&Rfc3339)
+            .unwrap();
+        rows.push_str(&row(id, 40).replacen('{', &format!(r#"{{"timestamp":"{stamp}","#), 1));
+    }
+    append(&path, &rows);
+    let body = server
+        .expect(&[
+            UP,
+            EIGHTY,
+            r#"ai_collector_records_processed_total{agent="claude"} 3"#,
+        ])
+        .await;
+    let expected = format!(
+        r#"ai_collector_last_event_timestamp_seconds{{agent="claude"}} {}"#,
+        t + 2
+    );
+    assert!(
+        body.lines().any(|s| s == expected),
+        "latest source timestamp regressed"
+    );
+}
+
+#[tokio::test]
+async fn headless_result_excludes_checkpoints_retries_and_ambiguous_resumes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("PRIVATE");
+    fs::write(&path, "").unwrap();
+    let server = Server::start(dir.path(), &["--agy-headless", "PRIVATE"]);
+    let up = r#"ai_collector_up{agent="agy"} 1"#;
+    server.expect(&[up]).await;
+    let row = serde_json::json!({"conversation_id":"PRIVATE","status":"SUCCESS","response":"PRIVATE",
+        "usage":{"input_tokens":1000,"output_tokens":80,"cache_read_tokens":600,"thinking_tokens":30,"total_tokens":1080}});
+    let step = serde_json::json!({"event":"step_update","step_update":{"usage":row["usage"]}});
+    let result = serde_json::json!({"event":"result","result":row});
+    let resume = row
+        .to_string()
+        .replace("1080", "1090")
+        .replace(":80", ":90");
+    append(&path, &format!("{step}\n{result}\n{row}\n{resume}\n"));
+    let body = server
+        .expect(&[
+            up,
+            r#"ai_tokens_total{agent="agy",model="unknown",type="input_inclusive"} 1000"#,
+            r#"ai_tokens_total{agent="agy",model="unknown",type="output_inclusive"} 80"#,
+            r#"ai_reported_tokens_total{agent="agy",model="unknown"} 1080"#,
+            r#"ai_collector_duplicates_suppressed_total{agent="agy"} 1"#,
+            r#"ai_collector_accounting_discrepancies_total{agent="agy"} 1"#,
+        ])
+        .await;
+    assert_eq!(
+        body.lines()
+            .filter(|s| s.starts_with("ai_tokens_total{"))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn watched_roots_find_new_sessions_without_replaying_the_baseline() {
+    use std::os::unix::fs::symlink;
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    for path in ["claude/old", "codex", "brain/one/.system_generated/logs"] {
+        fs::create_dir_all(root.join(path)).unwrap();
+    }
+    fs::write(root.join("claude/old/start.jsonl"), row("old", 999)).unwrap();
+    let args = [
+        "--claude-root",
+        "claude",
+        "--codex-root",
+        "codex",
+        "--agy-root",
+        "brain",
+    ];
+    let server = Server::start(root, &args);
+    server
+        .expect(&[
+            UP,
+            r#"ai_collector_up{agent="codex"} 1"#,
+            r#"ai_tokens_total{agent="claude",model="demo",type="output"} 0"#,
+        ])
+        .await;
+    let stamp = (OffsetDateTime::now_utc() + time::Duration::seconds(2))
+        .format(&Rfc3339)
+        .unwrap();
+    let timed = |r: String| r.replacen('{', &format!(r#"{{"timestamp":"{stamp}","#), 1);
+    fs::create_dir_all(root.join("claude/PRIVATE/child")).unwrap();
+    let live = timed(row("fresh", 80)).replace("demo", "claude-opus-5-5");
+    fs::write(
+        root.join("claude/PRIVATE/child/task.jsonl"),
+        format!(
+            "{live}{}{}",
+            row("undated", 300),
+            timed(row("past", 500)).replace(&stamp, "2020-01-01T00:00:00Z")
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("outside"), timed(row("outside", 50))).unwrap();
+    symlink(root.join("outside"), root.join("claude/link.jsonl")).unwrap();
+    fs::write(
+        root.join("codex/fresh.jsonl"),
+        format!(
+            "{}{}{}{}",
+            timed("{\"type\":\"session_meta\",\"payload\":{\"id\":\"PRIVATE\"}}\n".into()),
+            timed("{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n".into()),
+            timed(codex(100, 0)),
+            timed(codex(180, 0))
+        ),
+    )
+    .unwrap();
+    let transcript=timed(r#"{"type":"PLANNER_RESPONSE","step_index":1,"source":"MODEL","status":"DONE","output_tokens":31}
+"#.into());
+    for name in ["one", "two"] {
+        let logs = root.join(format!("brain/{name}/.system_generated/logs"));
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(logs.join("transcript.jsonl"), &transcript).unwrap();
+        fs::write(logs.join("unrelated.jsonl"), transcript.replace("31", "99")).unwrap();
+    }
+    let claude = r#"ai_tokens_total{agent="claude",model="claude-opus-5-5",type="output"} 80"#;
+    server
+        .expect(&[
+            claude,
+            r#"ai_tokens_total{agent="codex",model="gpt-6.3-astra",type="output"} 80"#,
+            r#"ai_tokens_total{agent="agy",model="unknown",type="output_inclusive"} 62"#,
+            r#"ai_collector_files_tracked{agent="claude"} 2"#,
+            r#"ai_collector_files_tracked{agent="agy"} 2"#,
+        ])
+        .await;
+    fs::write(root.join("claude/copy.jsonl"), &live).unwrap();
+    server
+        .expect(&[
+            claude,
+            r#"ai_collector_duplicates_suppressed_total{agent="claude"} 1"#,
+        ])
+        .await;
+    fs::rename(root.join("codex"), root.join("hidden")).unwrap();
+    server
+        .expect(&[r#"ai_collector_up{agent="codex"} 0"#, UP])
+        .await;
+    fs::rename(root.join("hidden"), root.join("codex")).unwrap();
+    drop(server);
+    let resumed = Server::start(root, &args);
+    let body = resumed
+        .expect(&[
+            UP,
+            r#"ai_collector_up{agent="codex"} 1"#,
+            r#"ai_collector_files_tracked{agent="agy"} 2"#,
+        ])
+        .await;
+    assert!(
+        !body
+            .lines()
+            .any(|l| l.starts_with("ai_tokens_total{") && !l.ends_with(" 0"))
+    );
+}
+
+#[tokio::test]
+async fn watched_quota_uses_observation_time_even_if_reset_moves_earlier() {
+    let dir = tempdir().unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let path = dir.path().join("a.jsonl");
+    fs::write(&path, limits(now - 400, "codex", 5, 6, now + 900)).unwrap();
+    fs::write(
+        dir.path().join("b.jsonl"),
+        limits(now - 3, "codex", 9, 10, now + 898),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("c.jsonl"),
+        limits(now - 600, "codex", 2, 3, now + 905),
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &["--codex-root", ".", "--codex-quota"]);
+    let body = server.expect(&[
+        r#"ai_collector_up{agent="codex"} 1"#,
+        r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.91"#,
+    ]).await;
+    assert!(!body.contains(r#"reason="out_of_order""#));
+    append(&path, &limits(now - 1, "codex", 15, 20, now + 897));
+    server.expect(&[r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.85"#]).await;
+}
+
+#[tokio::test]
+async fn quota_orders_snapshots_within_one_second() {
+    let dir = tempdir().unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp() - 1;
+    let snapshot = |fraction: &str, used| {
+        limits(now, "codex", used, 10, now + 500).replace("Z\"", &format!(".{fraction}Z\""))
+    };
+    fs::write(
+        dir.path().join("session"),
+        format!(
+            "{}{}{}{}",
+            snapshot("100", 20),
+            snapshot("900", 100),
+            snapshot("900", 100),
+            snapshot("400", 30)
+        ),
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &["--codex", "session", "--codex-quota"]);
+    server.expect(&[
+        r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0"#,
+        r#"ai_quota_exhausted{agent="codex",bucket="primary",scope="local",window="weekly"} 1"#,
+        &format!(r#"ai_quota_last_observation_timestamp_seconds{{agent="codex",bucket="primary",scope="local",window="weekly"}} {now}"#),
+    ]).await;
+}
+
+#[tokio::test]
+async fn oversized_codex_content_does_not_mask_usage_failures() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    let header = r#"{"type":"session_meta","payload":{"id":"PRIVATE"}}"#;
+    let large = |kind: &str, payload: &str| {
+        format!(
+            r#"{{"timestamp":"2026-01-01T00:00:00Z","ordinal":1,"type":"{kind}","payload":{{"type":"{payload}","content":"{}"}}}}
+"#,
+            "PRIVATE".repeat(310_000)
+        )
+    };
+    fs::write(&path, format!("{header}\n{}", codex(120, 0))).unwrap();
+    let server = Server::start(dir.path(), &["--codex", "session"]);
+    server
+        .expect(&[r#"ai_collector_records_processed_total{agent="codex"} 2"#])
+        .await;
+    append(&path, &large("response_item", "message"));
+    append(&path, &large("event_msg", "item_completed"));
+    let valid = r#"ai_collector_feature_up{agent="codex",feature="tokens"} 1"#;
+    server
+        .expect(&[
+            r#"ai_collector_records_processed_total{agent="codex"} 4"#,
+            r#"ai_collector_parse_errors_total{agent="codex",reason="oversize"} 0"#,
+            valid,
+        ])
+        .await;
+    append(&path, &large("event_msg", "token_count"));
+    append(&path, &large("event_msg", "new_event"));
+    server
+        .expect(&[
+            r#"ai_collector_parse_errors_total{agent="codex",reason="oversize"} 2"#,
+            r#"ai_collector_feature_up{agent="codex",feature="tokens"} 0"#,
+        ])
+        .await;
+    append(&path, &codex(200, 0));
+    server
+        .expect(&[
+            valid,
+            r#"ai_tokens_total{agent="codex",model="unknown",type="output"} 80"#,
+        ])
+        .await;
+}
+
+#[tokio::test]
+async fn idle_codex_features_recover_without_hiding_a_bad_quota() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    let away = dir.path().join("away");
+    fs::write(&path, "").unwrap();
+    let server = Server::start(dir.path(), &["--codex", "session", "--codex-quota"]);
+    let up = r#"ai_collector_up{agent="codex"} 1"#;
+    let sessions = r#"ai_collector_feature_up{agent="codex",feature="sessions"} 1"#;
+    let turns = r#"ai_collector_feature_up{agent="codex",feature="turns"} 1"#;
+    let valid = r#"ai_collector_feature_up{agent="codex",feature="quota"} 1"#;
+    let invalid = r#"ai_collector_feature_up{agent="codex",feature="quota"} 0"#;
+    server.expect(&[up]).await;
+    let t = time::OffsetDateTime::now_utc().unix_timestamp();
+    append(
+        &path,
+        r#"{"type":"session_meta","payload":{"id":"PRIVATE"}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"PRIVATE"}}
+"#,
+    );
+    append(&path, &limits(t, "codex", 20, 5, t + 120));
+    server.expect(&[up, sessions, turns, valid]).await;
+    for quota in [valid, invalid] {
+        if quota == invalid {
+            append(&path, &limits(t, "PRIVATE", 20, 5, t + 120));
+            server.expect(&[up, invalid]).await;
+        }
+        fs::rename(&path, &away).unwrap();
+        server
+            .expect(&[
+                r#"ai_collector_up{agent="codex"} 0"#,
+                r#"ai_collector_feature_up{agent="codex",feature="sessions"} 0"#,
+                r#"ai_collector_feature_up{agent="codex",feature="turns"} 0"#,
+                invalid,
+            ])
+            .await;
+        fs::rename(&away, &path).unwrap();
+        server
+            .expect(&[
+                up,
+                sessions,
+                turns,
+                quota,
+                r#"ai_sessions_started_total{agent="codex"} 1"#,
+                r#"ai_turns_total{agent="codex"} 1"#,
+            ])
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn future_codex_samples_never_advance_the_live_watermark() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    let args = ["--codex", "session"];
+    let future = |n| codex(n, 0).replacen('{', r#"{"timestamp":"2099-01-01T00:00:00Z","#, 1);
+    let current = |n| {
+        codex(n, 0).replacen(
+            '{',
+            &format!(
+                r#"{{"timestamp":"{}","#,
+                time::OffsetDateTime::now_utc()
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap()
+            ),
+            1,
+        )
+    };
+    let meta = r#"{"type":"session_meta","payload":{"id":"PRIVATE"}}
+"#;
+    fs::write(&path, format!("{meta}{}{}", future(800), current(100))).unwrap();
+    let up = r#"ai_collector_up{agent="codex"} 1"#;
+    let server = Server::start(dir.path(), &args);
+    server.expect(&[up]).await;
+    append(
+        &path,
+        &format!("{}{}{}", future(100), future(900), current(180)),
+    );
+    server
+        .expect(&[
+            r#"ai_tokens_total{agent="codex",model="unknown",type="output"} 80"#,
+            r#"ai_collector_accounting_discrepancies_total{agent="codex"} 3"#,
+        ])
+        .await;
+    drop(server);
+    let server = Server::start(dir.path(), &args);
+    server.expect(&[up]).await;
+    append(&path, &current(210));
+    server
+        .expect(&[r#"ai_tokens_total{agent="codex",model="unknown",type="output"} 30"#])
+        .await;
+}
+
+#[tokio::test]
+async fn verified_codex_child_counts_usage_without_a_new_session_start() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("child");
+    fs::write(&path, "").unwrap();
+    let server = Server::start(dir.path(), &["--codex", "child"]);
+    server
+        .expect(&[r#"ai_collector_up{agent="codex"} 1"#])
+        .await;
+    let header = serde_json::json!({"type":"session_meta","ordinal":41,"payload":{"id":"child","history_mode":"paginated","forked_from_id":"parent","forked_from_ordinal_exclusive":41,"history_base":{"thread_id":"parent","end_ordinal_exclusive":41}}});
+    let token = |ord, n| codex(n, 0).replacen('{', &format!(r#"{{"ordinal":{ord},"#), 1);
+    append(
+        &path,
+        &format!("{header}\n{}{}", token(42, 120), token(43, 200)),
+    );
+    server
+        .expect(&[
+            r#"ai_tokens_total{agent="codex",model="unknown",type="output"} 80"#,
+            r#"ai_sessions_started_total{agent="codex"} 0"#,
+        ])
+        .await;
 }

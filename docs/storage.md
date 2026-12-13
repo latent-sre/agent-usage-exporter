@@ -1,5 +1,7 @@
 # Storage and recovery
 
+The [private history preview](history.md) documents implemented commands, tests and limitations. The remaining sections describe the target contracts.
+
 All three modes share one reporting contract and one set of accounting tests. Run a single Rust binary. Provider adapters emit observations through a common interface. They have no access to database-specific SQL.
 
 ## First exporter and later deployment choices

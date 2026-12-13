@@ -1,0 +1,14 @@
+[Unit]
+Description=Local coding agent usage exporter
+
+[Service]
+ExecStart=%h/.local/bin/ai-exporter serve --config %h/.config/ai-exporter/exporter.toml
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+RestrictAddressFamilies=AF_UNIX AF_INET
+
+[Install]
+WantedBy=default.target

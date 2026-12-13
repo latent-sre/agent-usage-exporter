@@ -1,0 +1,23 @@
+groups:
+  - name: agent-usage
+    rules:
+      - alert: AgentReaderUnavailable
+        expr: ai_collector_up == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Check selected source permissions and checkpoint space
+      - alert: AgentQuotaStale
+        expr: ai_quota_available == 0
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: Capacity is unknown until another quota observation arrives
+      - alert: AgentExportDropped
+        expr: increase(ai_exporter_metrics_dropped_total[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: Check the affected OTLP destination and delivery queue

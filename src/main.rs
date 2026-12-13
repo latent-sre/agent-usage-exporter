@@ -4,16 +4,24 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod access;
+mod config;
+mod history;
+mod mapping;
 mod metrics;
 mod output;
+mod prices;
 mod provider;
+mod quota;
 mod reader;
 mod receiver;
 mod state;
 mod tokens;
+mod watch;
 
 use axum::{Router, routing::get};
-use clap::{Args, Parser, Subcommand};
+use clap::{Parser, Subcommand};
+use config::{Inputs, Serve};
 use metrics::Metrics;
 use opentelemetry::metrics::MeterProvider;
 use opentelemetry_sdk::{
@@ -27,7 +35,10 @@ use state::State;
 use std::{
     path::PathBuf,
     process::ExitCode,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::net::TcpListener;
@@ -47,75 +58,61 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Exercise a synthetic month with two offline replicas. Requires no provider login.
+    Demo {
+        /// Keep the fixture, report store and live configuration in an empty private directory.
+        #[arg(long)]
+        directory: Option<PathBuf>,
+    },
+    /// Read selected files without writing state. Counts candidates before cross-file reconciliation.
+    Scan(Box<history::Import>),
+    /// Import normalized historical facts without changing live metrics.
+    Import(Box<history::Import>),
+    /// Summarize reconciled usage across a half-open interval.
+    Report(Box<history::Report>),
+    /// Include private event references and revision evidence.
+    Explain(Box<history::Report>),
+    /// Preview or apply a revision to a private event.
+    Correct(Box<history::Correct>),
+    /// Drain a hybrid history outbox to its configured PostgreSQL account.
+    Sync(Box<history::Sync>),
+    /// Check revision fingerprints, projections and pending deliveries.
+    Verify(Box<history::Storage>),
+    /// Snapshot the whole local history directory and verify the selected scope.
+    Backup(Box<history::Backup>),
+    /// Restore a snapshot into a separate empty history directory.
+    Restore(Box<history::Backup>),
+    /// Preview or copy normalized revisions between SQLite and PostgreSQL.
+    Migrate(Box<history::Migrate>),
+    /// Preview or enforce a cutoff on the selected account and optional project.
+    Retention(Box<history::Retention>),
+    /// Serve one authenticated daily report for one fixed account and date range.
+    Api(Box<history::Api>),
+    /// Print the OpenAPI document for the private reporting endpoint.
+    Openapi,
+    /// Show the agreement for the bundled TLS trust data.
+    TrustDataLicense,
     /// Check explicitly selected JSONL files without reading their contents.
     Discover(Inputs),
+    /// Create a private TOML config without touching provider files.
+    Init {
+        #[arg(long, default_value = "exporter.toml")]
+        config: PathBuf,
+        #[command(flatten)]
+        inputs: Inputs,
+    },
+    /// Preview, apply or roll back a passive provider integration.
+    Configure(config::Configure),
+    /// Validate configuration, source permissions and local collector connections.
+    Doctor {
+        #[arg(long, default_value = "exporter.toml")]
+        config: PathBuf,
+    },
+    /// Print the JSON Schema for TOML configuration.
+    ConfigSchema,
     /// Collect new usage and serve loopback metrics.
-    Serve(Serve),
+    Serve(Box<Serve>),
 }
-#[derive(Args)]
-struct Inputs {
-    /// Claude Code session JSONL. Repeat for copied or concurrent sessions.
-    #[arg(long)]
-    claude: Vec<PathBuf>,
-    /// Codex JSONL with session metadata and running totals.
-    #[arg(long)]
-    codex: Option<PathBuf>,
-    /// Antigravity interactive transcript JSONL.
-    #[arg(long, requires = "conversation")]
-    agy: Option<PathBuf>,
-    /// Stable local conversation alias for agy step deduplication.
-    #[arg(long, requires = "agy")]
-    conversation: Option<String>,
-}
-impl Inputs {
-    fn paths(self) -> Vec<(Agent, PathBuf, String)> {
-        let mut paths = Vec::new();
-        for (agent, files) in [
-            (Agent::Claude, self.claude),
-            (Agent::Codex, self.codex.into_iter().collect()),
-        ] {
-            paths.extend(files.into_iter().map(|p| (agent, p, String::new())));
-        }
-        if let (Some(p), Some(id)) = (self.agy, self.conversation) {
-            paths.push((Agent::Agy, p, id))
-        }
-        paths
-    }
-}
-#[derive(Args)]
-struct Serve {
-    #[command(flatten)]
-    inputs: Inputs,
-    /// Dedicated private directory per local profile.
-    #[arg(long)]
-    state_dir: PathBuf,
-    /// Prometheus loopback port. Zero selects an ephemeral port.
-    #[arg(long, default_value_t = 9108)]
-    port: u16,
-    #[arg(long,default_value_t=1000,value_parser=clap::value_parser!(u64).range(50..=60000))]
-    poll_ms: u64,
-    /// Local HTTP/protobuf collector port.
-    #[arg(long)]
-    otlp_http: Option<u16>,
-    /// Local gRPC collector port.
-    #[arg(long)]
-    otlp_grpc: Option<u16>,
-    #[arg(long,default_value_t=5000,value_parser=clap::value_parser!(u64).range(100..=60000))]
-    export_ms: u64,
-    /// Maximum queued and in-flight OTLP points for each destination.
-    #[arg(long,default_value_t=1024,value_parser=clap::value_parser!(u32).range(32..=65536))]
-    queue_points: u32,
-    /// Select native Claude token sums over loopback OTLP HTTP/protobuf.
-    #[arg(long, requires = "receiver_token_file")]
-    receive_http: Option<u16>,
-    /// Select native Claude token sums over loopback OTLP gRPC.
-    #[arg(long, requires = "receiver_token_file")]
-    receive_grpc: Option<u16>,
-    /// Private file containing the receiver bearer token.
-    #[arg(long)]
-    receiver_token_file: Option<PathBuf>,
-}
-
 #[tokio::main(worker_threads = 2)]
 async fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
@@ -139,6 +136,75 @@ async fn main() -> ExitCode {
 }
 async fn run(command: Command) -> std::result::Result<(), &'static str> {
     let args = match command {
+        Command::Correct(args) => {
+            return args.run().await.map_err(|_| {
+                "Check event reference, current revision and correction."
+            });
+        }
+        Command::Sync(args) => {
+            return args.run().await.map_err(|_| {
+                "Sync incomplete. Check hybrid settings, schema, receipts and destination. Retry to drain pending work."
+            });
+        }
+        Command::Verify(args) => {
+            return args.verify().await.map_err(|_| {
+                "History verification failed. Check the selected scope, schema and revision evidence."
+            });
+        }
+        Command::Backup(args)|Command::Restore(args) => {
+            return args.run().await.map_err(|_| {
+                "Snapshot failed. Use a private empty destination and verify source history."
+            });
+        }
+        Command::Migrate(args) => {
+            return args.run().await.map_err(|_| {
+                "Migration incomplete. Keep the original writer and compare the selected scopes before retrying."
+            });
+        }
+        Command::Retention(args) => {
+            return args.run().await.map_err(|_| {
+                "Retention failed. Check scope, storage space and pending deliveries."
+            });
+        }
+        Command::Api(args) => {
+            return args.run().await.map_err(|_| {
+                "Check the private report token, scope, history and date range of 1 to 31 days."
+            });
+        }
+        Command::Openapi => {
+            print!("{}",include_str!("../docs/openapi.json"));
+            return Ok(());
+        }
+        Command::TrustDataLicense => {
+            print!("{}", include_str!("history/webpki-roots.LICENSE"));
+            return Ok(());
+        }
+        Command::Demo{directory} => {
+            return history::demo(directory).await.map_err(|_| {
+                "Demo failed. Use a new private directory with sufficient space."
+            });
+        }
+        Command::Import(args) => return args.run(false).await.map_err(
+            |_| "Import stopped. Check source access, protected history, queue capacity, credentials and schema.",
+        ),
+        Command::Scan(args) => {
+            return args
+                .run(true)
+                .await
+                .map_err(|_| "Check source selection and access.");
+        }
+        Command::Report(args) => {
+            return args
+                .run(false)
+                .await
+                .map_err(|_| "Check history access, schema, time zone and interval.");
+        }
+        Command::Explain(args) => {
+            return args
+                .run(true)
+                .await
+                .map_err(|_| "Check history access, schema, time zone and interval.");
+        }
         Command::Discover(inputs) => {
             let paths = inputs.paths();
             let mut ok = !paths.is_empty();
@@ -151,28 +217,24 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 .then_some(())
                 .ok_or("Select readable regular files without symlinks.");
         }
-        Command::Serve(args) => args,
+        Command::Init { config, inputs } => return config::init(&config, inputs),
+        Command::Configure(args) => {
+            return args.run().map_err(|_| {
+                "Check source, provider mode and private config. Preserve existing rollback and concurrent edits."
+            });
+        }
+        Command::ConfigSchema => return config::schema(),
+        Command::Doctor { config } => return config::load(&config)?.doctor().await,
+        Command::Serve(args) => match &args.config {
+            Some(path) => config::load(path)?,
+            None => *args,
+        },
     };
+    let access = args.validate()?;
     let paths = args.inputs.paths();
-    if paths
-        .iter()
-        .any(|(a, _, s)| *a == Agent::Agy && s.trim().is_empty())
-    {
-        return Err("A conversation alias is required.");
-    }
     let ports = [args.receive_http, args.receive_grpc];
-    let native = ports.iter().any(Option::is_some);
-    if native != args.receiver_token_file.is_some()
-        || ports
-            .iter()
-            .flatten()
-            .any(|p| *p == 0 || Some(*p) == args.otlp_http || Some(*p) == args.otlp_grpc)
-    {
-        return Err("Use distinct receiver and export ports and a private receiver token file.");
-    }
-    if (paths.is_empty() && !native) || paths.len() > 32 {
-        return Err("Select 1 to 32 files.");
-    }
+    let mapping = args.native_mapping.unwrap_or_default();
+    let native = access.receiver.map(|_| mapping.agent());
     let mut state = State::open(&args.state_dir).await.map_err(
         |_| "Cannot open private state. Check ownership, permissions, schema and writer lock.",
     )?;
@@ -216,12 +278,18 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     }
     let sdk = builder.build();
     let meter = sdk.meter("agent-usage-exporter");
-    let metrics = Arc::new(Metrics::new(&meter));
+    let metrics = Arc::new(Metrics::new(
+        &meter,
+        args.codex_quota.then_some(args.quota_ttl),
+        access.prices,
+    ));
     let mut servers = tokio::task::JoinSet::new();
-    if let Some(path) = args.receiver_token_file {
+    if let Some(auth) = access.receiver {
+        metrics.enable_source(mapping.agent(), true, false);
         receiver::start(
             ports,
-            &path,
+            mapping,
+            auth,
             state.secret,
             &meter,
             metrics.clone(),
@@ -237,40 +305,89 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     if args.otlp_grpc.is_some() {
         metrics.enable_destination("grpc", args.queue_points)
     }
+    let mut directories: Vec<_> = args.watch.selected().map(watch::Directory::new).collect();
+    for dir in &directories {
+        metrics.enable_source(dir.agent, native == Some(dir.agent), true);
+        metrics.scan(dir.agent, 0, 0, 0, 0, 0);
+    }
     for source in &sources {
+        metrics.enable_source(source.agent(), native == Some(source.agent()), true);
+        if let Some(version) = source.version() {
+            metrics.version(source.agent(), version)
+        }
         metrics.scan(source.agent(), 0, 0, 0, 0, 0)
     }
-    let app = Router::new().route(
-        "/metrics",
-        get(move || async move {
-            let mut bytes = Vec::new();
-            TextEncoder::new()
-                .encode(&registry.gather(), &mut bytes)
-                .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
-            Ok::<_, axum::http::StatusCode>((
-                [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
-                bytes,
-            ))
-        }),
-    );
+    let ready = Arc::new(AtomicBool::default());
+    let check_ready = ready.clone();
+    let app = Router::new()
+        .route("/healthz", get(|| async { "ok\n" }))
+        .route(
+            "/readyz",
+            get(move || async move {
+                if check_ready.load(Ordering::Relaxed) {
+                    axum::http::StatusCode::OK
+                } else {
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        )
+        .route(
+            "/metrics",
+            get(move |headers: axum::http::HeaderMap| async move {
+                if access.scrape.is_some_and(|auth| {
+                    !auth.accepts(headers.get("authorization").map(|v| v.as_bytes()))
+                }) {
+                    return Err(axum::http::StatusCode::UNAUTHORIZED);
+                }
+                let mut bytes = Vec::new();
+                TextEncoder::new()
+                    .encode(&registry.gather(), &mut bytes)
+                    .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+                Ok::<_, axum::http::StatusCode>((
+                    [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
+                    bytes,
+                ))
+            }),
+        );
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| "Cannot handle shutdown.")?;
     servers.spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
     println!("http://{addr}/metrics");
+    let mut next_discovery = std::time::Instant::now();
     loop {
+        if std::time::Instant::now() >= next_discovery {
+            for dir in &mut directories {
+                dir.healthy = dir.refresh(&mut state).await.is_ok();
+            }
+            next_discovery =
+                std::time::Instant::now() + Duration::from_millis(args.poll_ms.max(1000));
+        }
         let mut busy = false;
+        let mut usable = true;
         for agent in [Agent::Claude, Agent::Codex, Agent::Agy] {
-            let mut enabled = false;
-            let mut healthy = true;
-            for source in sources.iter_mut().filter(|s| s.agent() == agent) {
+            let directory = directories.iter_mut().find(|d| d.agent == agent);
+            let mut enabled = directory.is_some();
+            let mut healthy = directory.as_ref().is_none_or(|d| d.healthy);
+            let watched = directory.into_iter().flat_map(|d| d.sources.values_mut());
+            let mut valid = true;
+            let mut discovered = 0;
+            let mut tracked = 0;
+            for source in sources
+                .iter_mut()
+                .filter(|s| s.agent() == agent)
+                .chain(watched)
+            {
                 enabled = true;
+                // Discovery describes the selected set even if a poll fails.
+                discovered += 1;
                 match source
-                    .poll(&mut state, &metrics, !(native && agent == Agent::Claude))
+                    .poll(&mut state, &metrics, native != Some(agent))
                     .await
                 {
                     Ok(ready) => {
+                        valid &= source.valid();
                         busy |= !ready;
                         healthy &= ready
                     }
@@ -278,11 +395,21 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                         healthy = false;
                     }
                 }
+                tracked += u64::from(source.tracked());
             }
             if enabled {
-                metrics.health(agent, healthy)
+                usable &= healthy;
+                metrics.health(
+                    agent,
+                    healthy,
+                    valid,
+                    discovered,
+                    tracked,
+                    native == Some(agent),
+                )
             }
         }
+        ready.store(usable, Ordering::Relaxed);
         tokio::select! {
         _=tokio::signal::ctrl_c()=>break,
         _=term.recv()=>break,

@@ -1,0 +1,22 @@
+[Unit]
+Description=Loopback agent usage exporter
+
+[Service]
+User=ai-exporter
+Group=ai-exporter
+StateDirectory=ai-exporter
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/ai-exporter serve --config /etc/ai-exporter/exporter.toml
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX AF_INET
+
+[Install]
+WantedBy=multi-user.target

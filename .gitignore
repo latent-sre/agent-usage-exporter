@@ -1,3 +1,9 @@
 /target/
 /state/
 *.sqlite*
+
+/exporter.toml
+*.token
+/history/
+*.toml.rollback
+demo.key
