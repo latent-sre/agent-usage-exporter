@@ -279,24 +279,21 @@ impl Import {
                     source.read(&secret, reader::ReadMode::History)
                 })?;
                 let invalid = batch.invalid + batch.huge;
+                let mut ambiguous: u64 = batch.exclusions.values().sum();
                 let baselines = batch.baselines;
                 summary.rows += batch.rows;
-                summary.ambiguous += batch.ambiguous;
+                summary.ambiguous += ambiguous;
                 summary.invalid += invalid;
                 summary.baselines += baselines;
                 summary.repeats += batch.duplicates;
                 let ignored = batch.rows.saturating_sub(
-                    batch.usage.len() as u64
-                        + batch.ambiguous
-                        + invalid
-                        + baselines
-                        + batch.duplicates,
+                    batch.usage.len() as u64 + ambiguous + invalid + baselines + batch.duplicates,
                 );
                 summary.ignored += ignored;
                 counts.non_usage += ignored;
                 counts.invalid_schema += batch.invalid;
                 counts.oversize += batch.huge;
-                counts.ambiguous_identity_or_total += batch.ambiguous;
+                counts.ambiguous_identity_or_total += ambiguous;
                 counts.initial_snapshot += batch.baselines;
                 if bounded {
                     let before = batch.usage.len();
@@ -310,7 +307,7 @@ impl Import {
                     let held = (before - batch.usage.len()) as u64;
                     summary.outside_window += held;
                     counts.outside_attribution_window += held;
-                    batch.ambiguous += held;
+                    ambiguous += held;
                 }
                 if batch.rows == 0 && done {
                     // SQLx queues an implicit rollback on drop. A following
@@ -345,7 +342,7 @@ impl Import {
                                 intervals::Coverage::Conflict => {
                                     summary.conflicts += 1;
                                     counts.conflicting_evidence += 1;
-                                    batch.ambiguous += 1;
+                                    ambiguous += 1;
                                     continue;
                                 }
                             }
@@ -390,7 +387,7 @@ impl Import {
                         ambiguous=aue_sources.ambiguous+excluded.ambiguous,repeats=aue_sources.repeats+excluded.repeats,
                         baselines=aue_sources.baselines+excluded.baselines,updated=excluded.updated")
                         .bind(writer.scope).bind(&id).bind(encoded)
-                        .bind(batch.rows as i64).bind(invalid as i64).bind(batch.ambiguous as i64)
+                        .bind(batch.rows as i64).bind(invalid as i64).bind(ambiguous as i64)
                         .bind(repeats as i64).bind(baselines as i64).bind(crate::now() as i64).execute(&mut *writer.tx).await?;
                     writer.commit().await?;
                 } else {
