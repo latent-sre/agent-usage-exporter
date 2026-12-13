@@ -225,3 +225,45 @@ fn wider_copy_at_join_reports_conflicting_coverage_without_replacing_credit() {
     assert_eq!(r["coverage"], "partial");
     assert_eq!(r["total"]["tokens"], 30);
 }
+
+#[test]
+fn contiguous_copies_keep_coverage_in_every_file_order() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let totals = [100, 150, 180, 200, 215];
+    // Enumerate the 4! permutations directly. The first two files can prove
+    // one long interval before the shorter intermediate copies arrive.
+    fs::create_dir(root.join("logs")).unwrap();
+    let import = ["import", "--codex-root", "logs"];
+    for choice in 0..24 {
+        let mut remaining = vec![0, 1, 2, 3];
+        let mut rest = choice;
+        let profile = format!("p{choice}");
+        let store = ["--profile", &profile];
+        for i in 0..4 {
+            let width = remaining.len();
+            let j = remaining.remove(rest % width);
+            rest /= width;
+            segment(
+                root,
+                &format!("logs/{i}.jsonl"),
+                &[
+                    point(j as u8, totals[j]),
+                    point((j + 1) as u8, totals[j + 1]),
+                ],
+            );
+        }
+        run(root, &store, &import);
+        let report = run(root, &store, &["report"]);
+        assert_eq!(report["total"]["tokens"], 115);
+        assert_eq!(
+            report["coverage"], "selected_inputs",
+            "permutation {choice}"
+        );
+        assert_eq!(run(root, &store, &import)["rows"], 0);
+        segment(root, "combined", &[point(0, 100), point(4, 215)]);
+        let copy = run(root, &store, &["import", "--codex", "combined"]);
+        assert_eq!(copy["conflicts"], 0);
+        assert_eq!(copy["repeats"], 1);
+    }
+}

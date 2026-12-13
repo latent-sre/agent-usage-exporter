@@ -72,3 +72,40 @@ pub(super) async fn cross_basis_overlap(
     }
     Ok(false)
 }
+
+pub(super) enum Coverage {
+    New,
+    Reserved,
+    Partial,
+}
+
+// Follow consecutive reservations by their indexed right endpoints. A copy
+// can split one interval into many or combine several adjacent intervals.
+// Only a gap leaves the accounting date or token breakdown uncertain.
+pub(super) async fn coverage(db: &mut AnyConnection, scope: &str, span: &Span) -> Result<Coverage> {
+    let session = hex(span.session);
+    let mut cursor = span.start;
+    loop {
+        let next: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT begin_at,finish FROM aue_spans WHERE scope=$1 AND session_id=$2
+             AND basis=$3 AND finish>$4 ORDER BY finish LIMIT 1",
+        )
+        .bind(scope)
+        .bind(&session)
+        .bind(span.basis)
+        .bind(cursor)
+        .fetch_optional(&mut *db)
+        .await?;
+        match next {
+            Some((begin, end)) if begin <= cursor => {
+                if end >= span.end {
+                    return Ok(Coverage::Reserved);
+                }
+                cursor = end;
+            }
+            _ if cursor != span.start => return Ok(Coverage::Partial),
+            Some((begin, _)) if begin < span.end => return Ok(Coverage::Partial),
+            _ => return Ok(Coverage::New),
+        }
+    }
+}
