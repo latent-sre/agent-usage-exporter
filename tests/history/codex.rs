@@ -369,3 +369,92 @@ fn split_copy_cannot_assign_more_reasoning_than_the_entire_interval() {
     assert_eq!(summary["conflicts"], 1);
     assert_eq!(run(root, &[], &["report"])["coverage"], "partial");
 }
+
+#[path = "../common/codex.rs"]
+mod fixture;
+
+#[test]
+fn first_response_needs_a_proven_root_and_matching_complete_counts() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let stamp = "2026-01-01T00:00:01Z";
+    for case in [
+        "root",
+        "fork",
+        "later",
+        "child",
+        "base",
+        "partial",
+        "different",
+        "undated",
+        "stale",
+        "changed_header",
+        "cache_write",
+        "missing_last",
+        "attached",
+        "no_session_id",
+        "no_ordinal",
+    ] {
+        let [mut h, mut e] = fixture::first_turn(case, stamp);
+        let info = &mut e["payload"]["info"];
+        let mut prefix = String::new();
+        match case {
+            "root" => {}
+            "fork" => {
+                h["payload"]["forked_from_id"] = json!("parent");
+                h["payload"]["forked_from_ordinal_exclusive"] = json!(0);
+                h["payload"]["history_base"] =
+                    json!({"thread_id":"parent","end_ordinal_exclusive":0});
+            }
+            "later" => h["ordinal"] = json!(1),
+            "child" => h["payload"]["session_id"] = json!("other"),
+            "base" => {
+                h["payload"]["history_base"] =
+                    json!({"thread_id":"older","end_ordinal_exclusive":1})
+            }
+            "partial" => {
+                for field in ["total_token_usage", "last_token_usage"] {
+                    info[field]["cached_input_tokens"] = Value::Null;
+                }
+            }
+            "different" => info["last_token_usage"]["output_tokens"] = json!(5),
+            "undated" => h["timestamp"] = Value::Null,
+            "stale" => e["timestamp"] = json!("2026-01-01T00:00:00Z"),
+            "attached" => h["payload"]["attached_thread"] = json!(true),
+            "no_session_id" => h["payload"]["session_id"] = Value::Null,
+            "no_ordinal" => e["ordinal"] = Value::Null,
+            "missing_last" => info["last_token_usage"] = Value::Null,
+            "cache_write" => {
+                for field in ["total_token_usage", "last_token_usage"] {
+                    info[field]["cache_write_input_tokens"] = json!(10);
+                }
+            }
+            "changed_header" => {
+                prefix = format!("{h}\n");
+                h["payload"]["history_base"] =
+                    json!({"thread_id":"older","end_ordinal_exclusive":1});
+            }
+            _ => unreachable!(),
+        }
+        fs::write(root.join(case), format!("{prefix}{h}\n{e}\n")).unwrap();
+        let import = run(root, &[], &["import", "--codex", case]);
+        assert_eq!(import["accepted"], u64::from(case == "root"), "{case}");
+    }
+    assert_eq!(run(root, &[], &["verify"])["tokens"], 80);
+}
+
+#[test]
+fn first_response_respects_the_start_of_the_account_window() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let [h, mut e] = fixture::first_turn("boundary", "2025-12-31T23:59:59Z");
+    e["timestamp"] = json!("2026-01-01T00:00:01Z");
+    fs::write(root.join("crossing"), format!("{h}\n{e}\n")).unwrap();
+    let result = run(
+        root,
+        &[],
+        &["import", "--codex", "crossing", "--since", "2026-01-01"],
+    );
+    assert_eq!(result["outside_window"], 1);
+    assert_eq!(result["accepted"], 0);
+}

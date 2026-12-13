@@ -97,6 +97,9 @@ pub struct Context {
     model_at: Option<(i64, u32)>,
     pub session: Option<Key>,
     pub previous: Option<Baseline>,
+    // Header and first usage are read in separate transactions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_started: Option<(i64, u32)>,
     // A new history file may start before a different file's last sample.
     // Keep that session checkpoint intact while following the older file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -363,6 +366,9 @@ impl Context {
         }
         #[derive(Deserialize)]
         struct Payload {
+            session_id: Option<String>,
+            parent_thread_id: Option<serde::de::IgnoredAny>,
+            attached_thread: Option<bool>,
             history_mode: Option<String>,
             history_base: Option<HistoryBase>,
             forked_from_ordinal_exclusive: Option<u64>,
@@ -402,6 +408,14 @@ impl Context {
                 let id = identity(p.id.as_deref())
                     .ok_or(Failure::Excluded(Exclusion::MissingIdentity))?;
                 let session = key(secret, &[b"codex", id]);
+                let root = ordinal == Some(0)
+                    && p.history_mode.as_deref() == Some("paginated")
+                    && p.session_id.as_deref() == p.id.as_deref()
+                    && p.forked_from_id.is_none()
+                    && p.forked_from_ordinal_exclusive.is_none()
+                    && p.history_base.is_none()
+                    && p.parent_thread_id.is_none()
+                    && !p.attached_thread.unwrap_or(false);
                 if self.session.is_some() && self.session != Some(session) {
                     self.fork = true;
                     return Err(Failure::Excluded(Exclusion::SessionMismatch));
@@ -428,6 +442,9 @@ impl Context {
                 if self.session != Some(session) {
                     *self = Self {
                         session: Some(session),
+                        root_started: observed
+                            .filter(|_| root)
+                            .map(|t| (t.unix_timestamp(), t.nanosecond())),
                         child_after,
                         fork: unresolved,
                         ..Self::default()
@@ -442,6 +459,9 @@ impl Context {
                             .then(|| key(secret, &[b"session-start", &session])),
                     });
                 }
+                // A second header may change the inherited history before
+                // the first snapshot. Require an explicit baseline instead.
+                self.root_started = None;
                 self.fork |= unresolved || self.child_after != child_after;
                 return Ok(Record::Ignore);
             }
@@ -478,6 +498,7 @@ impl Context {
             _ => {}
         }
         let session = self.codex_session()?;
+        let root = self.root_started.take();
         let total = p.info.ok_or(Failure::Invalid)?.total_token_usage;
         total.validate()?;
         if let Some(limit) = live_cutoff {
@@ -499,6 +520,14 @@ impl Context {
         // Stage the join on a copy. No invalid sample may evict the file
         // checkpoint or replace the shared session checkpoint.
         let mut base = self.previous;
+        if base.is_none()
+            && let Some(start) = root
+            && ordinal.is_some_and(|n| n > 0)
+            && observed.is_some_and(|t| (t.unix_timestamp(), t.nanosecond()) >= start)
+            && matches_first_response(row, total)
+        {
+            base = total.root_baseline(start);
+        }
         let mut recovering = false;
         let mut joining = false;
         if let Some(latest) = self.frontier {
@@ -575,6 +604,24 @@ impl Context {
             time,
         }))
     }
+}
+
+// Only inspect last usage for a candidate root. A malformed or missing
+// optional comparison must not invalidate an otherwise usable running total.
+fn matches_first_response(row: &[u8], total: Totals) -> bool {
+    #[derive(Deserialize)]
+    struct Event {
+        payload: Payload,
+    }
+    #[derive(Deserialize)]
+    struct Payload {
+        info: Info,
+    }
+    #[derive(Deserialize)]
+    struct Info {
+        last_token_usage: Totals,
+    }
+    decode::<Event>(row).is_ok_and(|e| e.payload.info.last_token_usage == total)
 }
 
 pub fn valid_version(value: &str) -> bool {
