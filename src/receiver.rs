@@ -287,13 +287,17 @@ impl Receiver {
         self.0
             .received
             .add(received, &[KeyValue::new("source", "otlp")]);
-        self.0.rejected.add(
-            rejected,
-            &[
-                KeyValue::new("source", "otlp"),
-                KeyValue::new("reason", "invalid"),
-            ],
-        );
+        // Only fixed categories leave the receiver. The acknowledgement
+        // still counts every point the selected mapping could not ingest.
+        for (reason, count) in [("invalid", invalid), ("unmapped", unmapped)] {
+            self.0.rejected.add(
+                count,
+                &[
+                    KeyValue::new("source", "otlp"),
+                    KeyValue::new("reason", reason),
+                ],
+            );
+        }
         Ack {
             partial_success: (rejected > 0).then(|| ExportMetricsPartialSuccess {
                 rejected_data_points: rejected as i64,

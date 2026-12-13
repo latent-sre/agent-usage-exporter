@@ -687,17 +687,36 @@ async fn native_writer_authenticated_replay_and_overlap() {
         ])
         .await;
     assert!(!body.contains("PRIVATE"));
-    let mut req = Request::new(cumulative(2, 200));
+    let mut mixed = cumulative(2, 200);
+    let metrics = &mut mixed.resource_metrics[0].scope_metrics[0].metrics;
+    let mut other = metrics[0].clone();
+    other.name = "PRIVATE.other".into();
+    let Some(Data::Sum(sum)) = &mut other.data else {
+        panic!()
+    };
+    sum.data_points.resize(3, sum.data_points[0].clone());
+    metrics.push(other);
+    let mut req = Request::new(mixed);
     req.metadata_mut()
         .insert("authorization", format!("Bearer {token}").parse().unwrap());
-    assert!(
+    assert_eq!(
         rpc.export(req)
             .await
             .unwrap()
             .into_inner()
             .partial_success
-            .is_none()
+            .unwrap()
+            .rejected_data_points,
+        3
     );
+    server
+        .expect(&[
+            EIGHTY,
+            r#"ai_collector_feature_up{agent="claude",feature="tokens"} 1"#,
+            r#"ai_exporter_metrics_rejected_total{reason="unmapped",source="otlp"} 3"#,
+            r#"ai_exporter_metrics_rejected_total{reason="invalid",source="otlp"} 0"#,
+        ])
+        .await;
     assert!(send(cumulative(2, 200)).await.partial_success.is_none());
     assert_eq!(
         send(cumulative(1, 120))
@@ -758,7 +777,8 @@ async fn native_writer_authenticated_replay_and_overlap() {
     server
         .expect(&[
             r#"ai_tokens_total{agent="claude",model="demo",type="output"} 160"#,
-            r#"ai_exporter_metrics_rejected_total{reason="invalid",source="otlp"} 3"#,
+            r#"ai_exporter_metrics_rejected_total{reason="invalid",source="otlp"} 2"#,
+            r#"ai_exporter_metrics_rejected_total{reason="unmapped",source="otlp"} 4"#,
         ])
         .await;
     let (a, b) = tokio::join!(send(delta(6, 8)), send(delta(6, 8)));
