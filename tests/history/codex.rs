@@ -394,6 +394,7 @@ fn first_response_needs_a_proven_root_and_matching_complete_counts() {
         "cache_write",
         "missing_last",
         "attached",
+        "subagent",
         "no_session_id",
         "no_ordinal",
     ] {
@@ -423,6 +424,7 @@ fn first_response_needs_a_proven_root_and_matching_complete_counts() {
             "undated" => h["timestamp"] = Value::Null,
             "stale" => e["timestamp"] = json!("2026-01-01T00:00:00Z"),
             "attached" => h["payload"]["attached_thread"] = json!(true),
+            "subagent" => h["payload"]["subagent_history_start_ordinal"] = json!(16),
             "no_session_id" => h["payload"]["session_id"] = Value::Null,
             "no_ordinal" => e["ordinal"] = Value::Null,
             "missing_last" => info["last_token_usage"] = Value::Null,
@@ -468,4 +470,103 @@ fn first_response_respects_the_start_of_the_account_window() {
     );
     assert_eq!(result["outside_window"], 1);
     assert_eq!(result["accepted"], 0);
+}
+
+#[test]
+fn recovered_root_checks_the_breakdown_at_the_next_reservation() {
+    for (first, second) in [("tail", "root"), ("root", "tail")] {
+        for agreed in [false, true] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path();
+            let [header, usage] = fixture::first_turn("shared", "2026-01-01T00:00:01Z");
+            fs::write(root.join("root"), format!("{header}\n{usage}\n")).unwrap();
+            let mut start = usage.clone();
+            let mut end = usage;
+            end["timestamp"] = json!("2026-01-01T00:00:02Z");
+            let quantities = |row: &mut Value, input: u64, output: u64| {
+                let snapshot = &mut row["payload"]["info"]["total_token_usage"];
+                snapshot["input_tokens"] = json!(input);
+                snapshot["output_tokens"] = json!(output);
+                snapshot["total_tokens"] = json!(input + output);
+            };
+            if !agreed {
+                quantities(&mut start, 75, 5);
+            }
+            quantities(&mut end, 75, 25);
+            segment(root, "tail", &[start, end]);
+            run(root, &[], &["import", "--codex", first]);
+            let outcome = run(root, &[], &["import", "--codex", second]);
+            let report = run(root, &[], &["report"]);
+            let conflict = !agreed && first == "tail";
+            assert_eq!(
+                outcome["conflicts"],
+                u64::from(conflict),
+                "{first} {agreed}: {report}"
+            );
+            assert_eq!(
+                report["coverage"],
+                if agreed { "selected_inputs" } else { "partial" }
+            );
+            let amount = if conflict { 20 } else { 100 };
+            assert_eq!(report["total"]["tokens"], amount);
+            assert_eq!(
+                report["total"]["quantities"]["output"],
+                if conflict { 20 } else { 22 }
+            );
+            assert_eq!(run(root, &[], &["verify"])["tokens"], amount);
+        }
+    }
+}
+
+#[test]
+fn subagent_prefix_cannot_establish_or_advance_its_own_usage() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let [mut header, inherited] = fixture::first_turn("child", "2026-01-01T00:00:01Z");
+    header["payload"]["subagent_history_start_ordinal"] = json!(30);
+    let mut baseline = point(2, 120);
+    baseline["ordinal"] = json!(30);
+    let mut own = point(3, 133);
+    own["ordinal"] = json!(31);
+    fs::write(
+        root.join("child"),
+        format!("{header}\n{inherited}\n{baseline}\n{own}\n"),
+    )
+    .unwrap();
+    let summary = run(root, &[], &["import", "--codex", "child"]);
+    assert_eq!(summary["ambiguous"], 1, "{summary}");
+    assert_eq!(summary["baselines"], 1);
+    assert_eq!(run(root, &[], &["verify"])["tokens"], 13);
+}
+
+#[test]
+fn invalid_second_header_cancels_the_pending_root() {
+    for bad in [
+        json!({"type":"session_meta","payload":{"forked_from_id":"parent"}}),
+        json!({"type":"session_meta","timestamp":123,"payload":{"id":"shared"}}),
+    ] {
+        let tmp = tempdir().unwrap();
+        let [h, e] = fixture::first_turn("shared", "2026-01-01T00:00:01Z");
+        fs::write(tmp.path().join("source"), format!("{h}\n{bad}\n{e}\n")).unwrap();
+        let summary = run(tmp.path(), &[], &["import", "--codex", "source"]);
+        assert_eq!(summary["accepted"], 0, "{bad}: {summary}");
+        assert_eq!(summary["baselines"], 1);
+        assert_eq!(
+            summary["invalid"].as_u64().unwrap() + summary["ambiguous"].as_u64().unwrap(),
+            1
+        );
+    }
+}
+
+#[test]
+fn pending_root_rejects_older_model_context() {
+    let tmp = tempdir().unwrap();
+    let [h, e] = fixture::first_turn("shared", "2026-01-01T00:00:02.500Z");
+    let stale = json!({"type":"turn_context","timestamp":"2026-01-01T00:00:02.499Z","payload":{"model":"gpt-5"}});
+    fs::write(tmp.path().join("session"), format!("{h}\n{stale}\n{e}\n")).unwrap();
+    let summary = run(tmp.path(), &[], &["import", "--codex", "session"]);
+    let report = run(tmp.path(), &[], &["report"]);
+    assert_eq!(report["groups"][0]["model"], "unknown");
+    assert_eq!(summary["ambiguous"], 1);
+    assert_eq!(report["total"]["tokens"], 80);
 }

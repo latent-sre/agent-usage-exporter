@@ -85,7 +85,9 @@ A Codex `total_tokens` delta independently increments `ai_reported_tokens_total`
 
 Normally the first snapshot sets a baseline. A new paginated root can instead establish zero at the session header. [Codex accumulates each response](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/protocol.rs#L2677-L2699) and records the same response in `last_token_usage`. The [reader](../src/provider.rs) uses that equality only as evidence of the first interval.
 
-- Require a dated ordinal-zero header with matching thread and session IDs, no parent, fork, attachment or history base, and no repeated header before usage.
+- Require a dated ordinal-zero header with matching thread and session IDs and no parent, fork, attachment, history base or subagent boundary. A second header cancels the pending zero baseline even if its timestamp, payload or identity is invalid. An unreadable record envelope also cancels it.
+- Reject a dated model context older than the pending root header. Without a valid context the model stays `unknown` and the interval stays unpriced.
+- When [Codex supplies a subagent boundary](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/protocol.rs#L3668-L3673), only ordinals at or above `subagent_history_start_ordinal` qualify. A fork cutoff still applies independently. Earlier or unnumbered records cannot establish a usage baseline, attribute a model, complete a turn or refresh quota. The first eligible running total sets a baseline.
 - Require a positive snapshot ordinal, a timestamp at or after the header and identical counts in both observations for input, cached input, cache writes, output, reasoning and total. Require zero cache writes and a positive total equal to input plus output within the normal per-increment limit.
 - Apply the existing timestamp, session checkpoint, duplicate and interval checks. A bounded import needs both header and observation inside the account window. Existing files at startup still earn zero live tokens. A partial or unequal first snapshot still establishes a baseline when its running total is valid.
 
