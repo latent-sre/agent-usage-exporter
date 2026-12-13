@@ -100,6 +100,8 @@ Each attempt times out after two seconds. Transient failures get up to two more 
 
 ## Native Claude opt-in
 
+For total point rejections, query `sum without (reason) (ai_exporter_metrics_rejected_total{source="otlp"})` within a single scrape target. Older builds included unrelated instruments under `invalid`. The [two reasons](metrics.md#exporter-and-transport-health) now distinguish these cases. A nonzero `unmapped` count can accompany healthy token collection. Check the selected mapping before changing the sender. A rejected mapped point can degrade token health. Both reasons still contribute to OTLP partial success. No incoming metric names or attribute values are added to diagnostics.
+
 Select `--receive-http PORT`, `--receive-grpc PORT` or both, with `--receiver-token-file FILE`. Use distinct loopback ports for every listener and destination. The file must be owned by the process user with no group or other access. Supply a random 32–128 character printable ASCII token via protected runtime configuration. The sender must use Bearer authorization. A collector-only deployment can omit all file sources. Use [the synthetic example](../examples/README.md) to test without credentials or a provider login.
 
 This selects native telemetry as the **only live Claude writer** until shutdown. If also selected, Claude files continue to advance private checkpoints and reader health. A healthy file check cannot establish native availability. Watch received, rejected and duplicate point counters. There is no automatic fallback.
