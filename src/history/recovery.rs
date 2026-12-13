@@ -63,6 +63,90 @@ pub(super) async fn verify(store: &mut Store, shared: bool) -> Result<Manifest> 
     Ok(result)
 }
 
+// Scan in primary-key order, joining each guard to its already authenticated
+// projection. A credited span has exactly one possible guard key, so counting
+// validated matches also detects missing rows without a query per event.
+async fn verify_spans(
+    tx: &mut AnyConnection,
+    scope: &str,
+    checksum: &mut blake3::Hasher,
+    expected: u64,
+) -> Result<()> {
+    type Guard = (
+        String,
+        i64,
+        i64,
+        i64,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+    );
+    let mut cursor = (String::new(), 0i64, 0i64);
+    let mut active = 0;
+    loop {
+        let rows: Vec<Guard> = sqlx::query_as(
+            "SELECT s.session_id,s.basis,s.begin_at,s.finish,s.event_id,e.payload,e.conflicted,e.deleted
+             FROM aue_spans s LEFT JOIN aue_events e ON e.scope=s.scope AND e.event_id=s.event_id
+             WHERE s.scope=$1 AND (s.session_id,s.basis,s.finish)>($2,$3,$4)
+             ORDER BY s.session_id,s.basis,s.finish LIMIT 256",
+        )
+        .bind(scope)
+        .bind(&cursor.0)
+        .bind(cursor.1)
+        .bind(cursor.2)
+        .fetch_all(&mut *tx)
+        .await?;
+        if rows.is_empty() {
+            break;
+        }
+        for (session, basis, start, end, id, payload, conflict, deleted) in rows {
+            if session == cursor.0 && basis == cursor.1 && start < cursor.2 {
+                return Err("overlapping interval guards".into());
+            }
+            let credited = conflict == Some(0) && deleted == Some(0);
+            let matches = |payload: &str| -> Result<bool> {
+                let fact: Fact = serde_json::from_str(payload)?;
+                Ok(fact.span.is_some_and(|span| {
+                    session == hex(span.session)
+                        && (basis, start, end) == (span.basis, span.start, span.end)
+                }))
+            };
+            if matches(&payload.ok_or("orphan guard")?)? {
+                active += u64::from(credited);
+            } else {
+                // A correction can switch cumulative basis. Preserve the old
+                // reservation only with evidence from a verified revision.
+                // It never satisfies the required active guard count.
+                use tokio_stream::StreamExt;
+                let mut history = sqlx::query_scalar::<_, String>(
+                    "SELECT payload FROM aue_revisions WHERE scope=$1 AND event_id=$2",
+                )
+                .bind(scope)
+                .bind(&id)
+                .fetch(&mut *tx);
+                loop {
+                    let prior = history.next().await.ok_or("invalid retained guard")??;
+                    if matches(&prior)? {
+                        break;
+                    }
+                }
+            }
+            checksum.update(b"span");
+            checksum.update(session.as_bytes());
+            checksum.update(&basis.to_le_bytes());
+            checksum.update(&start.to_le_bytes());
+            checksum.update(&end.to_le_bytes());
+            checksum.update(id.as_bytes());
+            cursor = (session, basis, end);
+        }
+    }
+    if active != expected {
+        return Err("missing interval guard".into());
+    }
+    Ok(())
+}
+
 async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<Manifest> {
     let mut result = Manifest::default();
     let mut checksum = blake3::Hasher::new_keyed(secret);
@@ -102,6 +186,7 @@ async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<M
         Option<i64>,
     );
     let mut cursor = String::new();
+    let mut active_spans = 0;
     loop {
         let rows: Vec<Projection> = sqlx::query_as(
             "SELECT e.event_id,e.revision,e.digest,e.payload,e.conflicted,e.deleted,e.happened,r.revision
@@ -134,6 +219,7 @@ async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<M
                 continue;
             }
             result.events += 1;
+            active_spans += u64::from(fact.span.is_some());
             let n = fact.tokens.reported.unwrap_or_else(|| {
                 fact.tokens
                     .classified()
@@ -147,6 +233,7 @@ async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<M
     if distinct != result.events + result.conflicts + result.deletions {
         return Err("incomplete projection".into());
     }
+    verify_spans(tx, scope, &mut checksum, active_spans).await?;
     let missing:i64=sqlx::query_scalar("SELECT COUNT(*) FROM aue_outbox q WHERE q.scope=$1 AND NOT EXISTS
         (SELECT 1 FROM aue_revisions r WHERE q.scope=r.scope AND q.event_id=r.event_id AND q.revision=r.revision AND q.digest=r.digest)")
         .bind(scope).fetch_one(&mut *tx).await?;

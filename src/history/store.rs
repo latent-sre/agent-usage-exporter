@@ -268,8 +268,8 @@ impl Writer<'_> {
         Ok(())
     }
     pub(super) async fn apply(&mut self, id: &str, revision: i64, fact: &Fact) -> Result<Applied> {
-        let payload = serde_json::to_string(fact)?;
-        let digest = fingerprint(self.secret, id, revision, &payload);
+        let mut payload = serde_json::to_string(fact)?;
+        let mut digest = fingerprint(self.secret, id, revision, &payload);
         let now = crate::now() as i64;
         let db = &mut *self.tx;
         if !fact.deleted {
@@ -284,14 +284,19 @@ impl Writer<'_> {
                 if deleted != 0 {
                     return Ok(Applied::Older);
                 }
-                if rev == revision && prior_digest != digest {
-                    // Annotations belong to the first accepted copy. Compare
-                    // every other field and keep the full stored digest intact.
-                    let mut prior: Fact = serde_json::from_str(&prior_payload)?;
-                    prior.project.clone_from(&fact.project);
-                    prior.task.clone_from(&fact.task);
-                    if serde_json::to_string(&prior)? == payload {
-                        return Ok(Applied::Repeat);
+                if prior_digest != digest {
+                    // Receipts bind the incoming payload. The ledger binds the
+                    // first attribution, including on corrections from a replica.
+                    if fingerprint(self.secret, id, rev, &prior_payload) != prior_digest {
+                        return Err("invalid prior fingerprint".into());
+                    }
+                    let prior: Fact = serde_json::from_str(&prior_payload)?;
+                    if prior.project != fact.project || prior.task != fact.task {
+                        let mut canonical = fact.clone();
+                        canonical.project = prior.project;
+                        canonical.task = prior.task;
+                        payload = serde_json::to_string(&canonical)?;
+                        digest = fingerprint(self.secret, id, revision, &payload);
                     }
                 }
             }
@@ -348,8 +353,10 @@ impl Writer<'_> {
                     .await?;
                 result = Applied::Conflict;
             } else {
-                sqlx::query(
-                    "INSERT INTO aue_spans VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+                let guard = sqlx::query(
+                    "INSERT INTO aue_spans VALUES($1,$2,$3,$4,$5,$6)
+                     ON CONFLICT(scope,session_id,basis,finish) DO UPDATE SET begin_at=excluded.begin_at
+                     WHERE aue_spans.event_id=excluded.event_id",
                 )
                 .bind(self.scope)
                 .bind(&session)
@@ -359,6 +366,9 @@ impl Writer<'_> {
                 .bind(id)
                 .execute(&mut *db)
                 .await?;
+                if guard.rows_affected() != 1 {
+                    return Err("guard owner mismatch".into());
+                }
             }
         }
         if let Some(remaining) = &mut self.remaining {

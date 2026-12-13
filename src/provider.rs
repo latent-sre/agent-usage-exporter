@@ -95,6 +95,10 @@ pub struct Context {
     model: Model,
     pub session: Option<Key>,
     pub previous: Option<Baseline>,
+    // A new history file may start before a different file's last sample.
+    // Keep that session checkpoint intact while following the older file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frontier: Option<Baseline>,
     fork: bool,
     #[serde(default)]
     child_after: Option<u64>,
@@ -204,23 +208,37 @@ fn decode<'a, T: Deserialize<'a>>(row: &'a [u8]) -> Result<T, Failure> {
 }
 
 impl Context {
+    pub fn resume_history(&mut self, latest: Baseline) {
+        if self.previous.is_none() || self.frontier.is_some() {
+            self.frontier = Some(latest);
+        } else {
+            self.previous = Some(latest);
+        }
+    }
+
+    pub fn history_checkpoint(&self) -> Option<Baseline> {
+        self.frontier.or(self.previous)
+    }
+
     pub fn parse(
         &mut self,
         agent: Agent,
         secret: &Key,
         scope: Option<&Key>,
         row: &[u8],
+        live_cutoff: Option<i64>,
     ) -> Result<Record, Failure> {
         if agent == Agent::Agy && scope.is_none() {
             return headless(secret, row);
         }
         let header: Header = decode(row)?;
-        let time = header
+        let observed = header
             .timestamp
             .or(header.created_at)
-            .map(|s| OffsetDateTime::parse(&s, &Rfc3339).map(|t| t.unix_timestamp()))
+            .map(|s| OffsetDateTime::parse(&s, &Rfc3339))
             .transpose()
             .map_err(|_| Failure::Invalid)?;
+        let time = observed.map(|t| t.unix_timestamp());
         let usage = match (agent, header.kind.as_str()) {
             (Agent::Claude, "assistant") => {
                 let c: Claude = decode(row)?;
@@ -262,7 +280,7 @@ impl Context {
                 }
             }
             (Agent::Codex, "session_meta" | "turn_context" | "event_msg") => {
-                return self.codex(secret, row, &header.kind, time);
+                return self.codex(secret, row, &header.kind, observed, live_cutoff);
             }
             _ => return Ok(Record::Ignore),
         };
@@ -274,8 +292,10 @@ impl Context {
         secret: &Key,
         row: &[u8],
         kind: &str,
-        time: Option<i64>,
+        observed: Option<OffsetDateTime>,
+        live_cutoff: Option<i64>,
     ) -> Result<Record, Failure> {
+        let time = observed.map(|t| t.unix_timestamp());
         #[derive(Deserialize)]
         struct Event {
             ordinal: Option<u64>,
@@ -353,7 +373,10 @@ impl Context {
                     return Ok(Record::SessionStart {
                         time,
                         version: self.version.clone(),
-                        start: (!self.fork).then(|| key(secret, &[b"session-start", &session])),
+                        start: p
+                            .forked_from_id
+                            .is_none()
+                            .then(|| key(secret, &[b"session-start", &session])),
                     });
                 }
                 self.fork |= unresolved || self.child_after != child_after;
@@ -386,19 +409,60 @@ impl Context {
         }
         let total = p.info.ok_or(Failure::Invalid)?.total_token_usage;
         total.validate()?;
+        if let Some(limit) = live_cutoff {
+            // Apply the live time bound before even a baseline or repeat
+            // mutates the durable session watermark.
+            if time.is_some_and(|t| t > limit) {
+                return Err(Failure::Ambiguous);
+            }
+            // A prior build could persist a future watermark. Treat the
+            // first trustworthy snapshot as a fresh baseline in that case.
+            if self
+                .previous
+                .and_then(|b| b.observed)
+                .is_some_and(|t| t > limit)
+            {
+                self.previous = None;
+            }
+        }
+        if let Some(latest) = self.frontier {
+            let earlier = matches!((total.basis(),latest.last.basis()),
+                (Some((a,n)),Some((b,m))) if a == b && n < m)
+                && match (observed, latest.timestamp()) {
+                    (Some(t), Some(last)) => (t.unix_timestamp(), t.nanosecond()) <= last,
+                    (None, None) => true,
+                    _ => false,
+                };
+            if !earlier {
+                // A rotated copy can skip the exact join point. Only the
+                // suffix beyond the session checkpoint is new in that case.
+                self.previous = self.frontier.take();
+            }
+        }
         let Some(old) = &mut self.previous else {
-            self.previous = Some(Baseline::new(total, time));
+            self.previous = Some(Baseline::new(total, observed));
+            if self.frontier.is_some() {
+                // The leading stale snapshot alone proves no usage.
+                return Err(Failure::Ambiguous);
+            }
             return Ok(Record::Baseline);
         };
         if old.last == total {
             // An unchanged snapshot still narrows the next usage interval.
-            old.observed = old.observed.max(time);
+            old.repeat(observed);
             return Ok(Record::Repeat);
         }
         // Never advance a checkpoint for a regression or impossible subtotal.
-        let span = total.span(old.last, session).map(Box::new);
+        let mut span = total.span(old.last, session).map(Box::new);
+        if self.frontier.is_some() {
+            let guard = span.as_mut().ok_or(Failure::Ambiguous)?;
+            if total.basis().is_none_or(|(basis, _)| guard.basis != basis) {
+                return Err(Failure::Ambiguous);
+            }
+            guard.recovered = true;
+        }
         let interval_start = old.observed;
-        let tokens = old.advance(total, time)?;
+        let tokens = old.advance(total, observed)?;
         if tokens.classified().iter().all(|(_, n)| n.unwrap_or(0) == 0)
             && tokens.reported.unwrap_or(0) == 0
         {

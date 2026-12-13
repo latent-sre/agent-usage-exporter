@@ -90,7 +90,26 @@ fn stream<const N: usize>(secret: &Key, name: &str, fields: [Option<&str>; N]) -
     key(secret, &[name.as_bytes(), &tags])
 }
 
+fn genai_kind(name: &str) -> Option<Kind> {
+    match name.strip_prefix("gen_ai.client.inference.usage.")? {
+        "input_tokens" => Some(Kind::Input),
+        "output_tokens" => Some(Kind::Output),
+        "cache_read.input_tokens" => Some(Kind::Subtotal("cache_read")),
+        "cache_write.input_tokens" => Some(Kind::Subtotal("cache_write")),
+        "reasoning.output_tokens" => Some(Kind::Subtotal("reasoning")),
+        _ => None,
+    }
+}
+
 impl Mapping {
+    pub fn recognizes(self, name: &str) -> bool {
+        match self {
+            Self::Claude => name == "claude_code.token.usage",
+            Self::Codex => name == "codex.turn.token_usage",
+            Self::GenaiClaude | Self::GenaiCodex | Self::GenaiAgy => genai_kind(name).is_some(),
+        }
+    }
+
     pub fn agent(self) -> Agent {
         match self {
             Self::Claude | Self::GenaiClaude => Agent::Claude,
@@ -122,7 +141,7 @@ impl Mapping {
             distribution: None,
         };
         let (id, model, kind) = match self {
-            Self::Claude if name == "claude_code.token.usage" && unit == "tokens" => {
+            Self::Claude if self.recognizes(name) && unit == "tokens" => {
                 let tags = fields(
                     &p.attributes,
                     ["session.id", "model", "type", "query_source", "effort"],
@@ -143,14 +162,7 @@ impl Mapping {
                         "gen_ai.provider.name",
                     ],
                 )?;
-                let kind = match name.strip_prefix("gen_ai.client.inference.usage.")? {
-                    "input_tokens" => Kind::Input,
-                    "output_tokens" => Kind::Output,
-                    "cache_read.input_tokens" => Kind::Subtotal("cache_read"),
-                    "cache_write.input_tokens" => Kind::Subtotal("cache_write"),
-                    "reasoning.output_tokens" => Kind::Subtotal("reasoning"),
-                    _ => return None,
-                };
+                let kind = genai_kind(name)?;
                 (stream(secret, name, tags), tags[0].or(tags[1]), kind)
             }
             _ => return None,
@@ -172,7 +184,7 @@ impl Mapping {
         temporality: AggregationTemporality,
     ) -> Option<Observation> {
         if self != Self::Codex
-            || name != "codex.turn.token_usage"
+            || !self.recognizes(name)
             || !unit.is_empty()
             || p.flags != 0
             || p.count == 0

@@ -1287,6 +1287,13 @@ async fn explicit_native_mappings_require_matching_shape_and_unit() {
             r#"ai_tokens_total{agent="agy",model="demo",type="output_inclusive"} 80"#
         };
         assert!(!send(&batch).await);
+        let agent = if mapping == "codex" { "codex" } else { "agy" };
+        let body = server
+            .expect(&[&format!(
+                r#"ai_collector_feature_up{{agent="{agent}",feature="tokens"}} 0"#
+            )])
+            .await;
+        assert!(!body.contains("ai_collector_capability{"));
         batch.resource_metrics[0].scope_metrics[0].metrics[0].unit = if mapping == "codex" {
             String::new()
         } else {
@@ -1318,12 +1325,60 @@ async fn explicit_native_mappings_require_matching_shape_and_unit() {
             ])
             .await;
         assert!(!body.contains("ai_turns_total{"));
-        let agent = if mapping == "codex" { "codex" } else { "agy" };
         tokens(
             &mut rx,
             &[("ai_tokens", agent, "demo", "output_inclusive", 80)],
         )
         .await;
+        if mapping == "codex" {
+            let healthy = [
+                r#"ai_collector_feature_up{agent="codex",feature="tokens"} 1"#,
+                r#"ai_collector_feature_up{agent="codex",feature="native_otlp"} 1"#,
+            ];
+            let degraded = [
+                r#"ai_collector_feature_up{agent="codex",feature="tokens"} 0"#,
+                r#"ai_collector_feature_up{agent="codex",feature="native_otlp"} 0"#,
+                r#"ai_collector_capability{agent="codex",feature="tokens"} 1"#,
+                r#"ai_collector_capability{agent="codex",feature="native_otlp"} 1"#,
+            ];
+            let mut unrelated = batch.clone();
+            unrelated.resource_metrics[0].scope_metrics[0].metrics[0].name =
+                "codex.turn.duration".into();
+            assert!(!send(&unrelated).await);
+            server.expect(&healthy).await;
+
+            let turns = |points: &[(u64, Option<f64>)]| {
+                let mut next = batch.clone();
+                let Some(Data::Histogram(h)) =
+                    &mut next.resource_metrics[0].scope_metrics[0].metrics[0].data
+                else {
+                    panic!()
+                };
+                h.data_points = points
+                    .iter()
+                    .map(|&(offset, sum)| HistogramDataPoint {
+                        start_time_unix_nano: start + offset,
+                        time_unix_nano: start + offset + 1,
+                        sum,
+                        ..h.data_points[0].clone()
+                    })
+                    .collect();
+                next
+            };
+            assert!(!send(&turns(&[(1, None)])).await);
+            server.expect(&degraded).await;
+            assert!(send(&batch).await);
+            server.expect(&degraded).await;
+            assert!(!send(&turns(&[(1, None), (1, Some(80.))])).await);
+            server.expect(&degraded).await;
+            assert!(send(&turns(&[(2, Some(80.))])).await);
+            server.expect(&healthy).await;
+            server
+                .expect(&[
+                    r#"ai_tokens_total{agent="codex",model="demo",type="output_inclusive"} 240"#,
+                ])
+                .await;
+        }
         relay.abort();
         drop(server);
         assert!(
@@ -1650,4 +1705,70 @@ async fn idle_codex_features_recover_without_hiding_a_bad_quota() {
             ])
             .await;
     }
+}
+
+#[tokio::test]
+async fn future_codex_samples_never_advance_the_live_watermark() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    let args = ["--codex", "session"];
+    let future = |n| codex(n, 0).replacen('{', r#"{"timestamp":"2099-01-01T00:00:00Z","#, 1);
+    let current = |n| {
+        codex(n, 0).replacen(
+            '{',
+            &format!(
+                r#"{{"timestamp":"{}","#,
+                time::OffsetDateTime::now_utc()
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap()
+            ),
+            1,
+        )
+    };
+    let meta = r#"{"type":"session_meta","payload":{"id":"PRIVATE"}}
+"#;
+    fs::write(&path, format!("{meta}{}{}", future(800), current(100))).unwrap();
+    let up = r#"ai_collector_up{agent="codex"} 1"#;
+    let server = Server::start(dir.path(), &args);
+    server.expect(&[up]).await;
+    append(
+        &path,
+        &format!("{}{}{}", future(100), future(900), current(180)),
+    );
+    server
+        .expect(&[
+            r#"ai_tokens_total{agent="codex",model="unknown",type="output"} 80"#,
+            r#"ai_collector_accounting_discrepancies_total{agent="codex"} 3"#,
+        ])
+        .await;
+    drop(server);
+    let server = Server::start(dir.path(), &args);
+    server.expect(&[up]).await;
+    append(&path, &current(210));
+    server
+        .expect(&[r#"ai_tokens_total{agent="codex",model="unknown",type="output"} 30"#])
+        .await;
+}
+
+#[tokio::test]
+async fn verified_codex_child_counts_usage_without_a_new_session_start() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("child");
+    fs::write(&path, "").unwrap();
+    let server = Server::start(dir.path(), &["--codex", "child"]);
+    server
+        .expect(&[r#"ai_collector_up{agent="codex"} 1"#])
+        .await;
+    let header = serde_json::json!({"type":"session_meta","ordinal":41,"payload":{"id":"child","history_mode":"paginated","forked_from_id":"parent","forked_from_ordinal_exclusive":41,"history_base":{"thread_id":"parent","end_ordinal_exclusive":41}}});
+    let token = |ord, n| codex(n, 0).replacen('{', &format!(r#"{{"ordinal":{ord},"#), 1);
+    append(
+        &path,
+        &format!("{header}\n{}{}", token(42, 120), token(43, 200)),
+    );
+    server
+        .expect(&[
+            r#"ai_tokens_total{agent="codex",model="unknown",type="output"} 80"#,
+            r#"ai_sessions_started_total{agent="codex"} 0"#,
+        ])
+        .await;
 }
