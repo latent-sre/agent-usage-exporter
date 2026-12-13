@@ -174,7 +174,8 @@ A point is one numeric or histogram data point. Keep request, point and retry co
 | `ai_exporter_build_info{version="0.1.0"} 1` | G | Running exporter version |
 | `ai_exporter_start_time_seconds 1799900000` | G | Process start time |
 | `ai_exporter_metrics_received_total{source="otlp"} 90` | C | Incoming points before validation |
-| `ai_exporter_metrics_rejected_total{source="otlp",reason="invalid"} 1` | C | Refused at ingestion |
+| `ai_exporter_metrics_rejected_total{source="otlp",reason="invalid"} 1` | C | Points from a recognized instrument refused for shape, limits or interval validation |
+| `ai_exporter_metrics_rejected_total{source="otlp",reason="unmapped"} 1` | C | Points outside the selected mapping, including reflected exporter instruments |
 | `ai_exporter_metrics_sent_total{destination="lab"} 80` | C | Points acknowledged by a push destination, excluding partial rejections |
 | `ai_exporter_metrics_dropped_total{destination="lab",reason="queue_full"} 2` | C | Discarded permanently after local acceptance |
 | `ai_exporter_export_duration_seconds{destination="lab"} 0.13` | H | One push attempt |

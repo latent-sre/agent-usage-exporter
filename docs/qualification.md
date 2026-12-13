@@ -83,7 +83,7 @@ On 2026-12-13, one authorized turn per CLI used a synthetic prompt in an empty p
 | Codex 0.177.4 exec | One snapshot with 17,019 input, 5 output, 0 cached and 0 reasoning. CLI completion agreed. Total 17,024 | Watch detected one session and one turn but treated the only snapshot as a baseline. Native OTLP confirmed the counts |
 | Antigravity CLI 1.5.30 interactive | One completed model planner step with 78 inclusive output | All five destinations matched. The row also contained input and cache fields. Their relationship remains unverified, so the transcript adapter exports only output |
 
-Separate authenticated HTTP/protobuf receivers tested the native [Claude sums](https://code.claude.com/docs/en/monitoring-usage) and [Codex histograms](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/otel/README.md). The native scrapes matched the token counts independently. Receiver counters showed 3 of 7 Claude points and 160 of 166 Codex points rejected. The receiver groups unmapped and invalid points together. Both token features remained healthy. Do not add native and file totals. Provider-native gRPC and Antigravity native OTLP remain unverified.
+Separate authenticated HTTP/protobuf receivers tested the native [Claude sums](https://code.claude.com/docs/en/monitoring-usage) and [Codex histograms](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/otel/README.md). The native scrapes matched the token counts independently. Receiver counters showed 3 of 7 Claude points and 160 of 166 Codex points rejected. That build grouped unmapped and invalid points together. Both token features remained healthy. Do not add native and file totals. Provider-native gRPC and Antigravity native OTLP remain unverified.
 
 **Corrected replay at `fef2362`.** The [first Codex response rule](metrics.md#first-codex-response) credited the unmodified file once in an empty history store. Verification returned 17,024 tokens and a second import read zero rows. For live checks, local copies of all three inputs had only their observation timestamps advanced past startup. All five destinations matched all supported classes. Copying both session files and repeating the agy transcript within the same conversation added zero. A separate [synthetic example](../tests/common/codex.rs) added exactly 80 once at each destination.
 
@@ -101,6 +101,12 @@ An exact copy left one session, one turn, zero recovered tokens and unchanged li
 Fresh turn timings start at the source timestamp, which had only whole seconds for agy. Replay timing starts immediately before the file write. These single observations include polling and sequential readback. The Grafana check used the provisioned classified-token panel query and, for the fresh Codex check, the reported-total panel query as well. Each Collector pipeline decoded cumulative monotonic token sums separately. Browser refresh, multi-turn sessions and other versions remain untested in this run.
 
 Keep the native readers. The [reader trials](../trials/parser-comparison/README.md) found a smaller append read for native Claude, inherited totals in the per-file Codex probe and coverage of an agy SQLite format outside the transcript reader. Reconsider Tokscale for that database if needed. This run used no third-party parser on private records.
+
+## Native rejection diagnostics
+
+On Linux amd64 with Rust 1.100.1, separate synthetic OTLP/HTTP batches reproduced the observed rejection counts. Four Claude token points plus three unrelated points gave 1,105 classified tokens, three unmapped and zero invalid points. Six Codex histogram points plus 159 unrelated points gave 1,080 inclusive tokens, 159 unmapped and zero invalid points. Both token health checks stayed up. The raw scrape, Prometheus via Alloy, Grafana datasource queries and independently decoded OTLP/HTTP and gRPC outputs agreed on the reason counts. The [protocol test](../tests/live.rs) exercises a mixed gRPC request, HTTP replay and older and overlapping intervals.
+
+These observations show how unrelated instruments can produce the earlier rejection counts. The original private requests were not retained, so their precise split cannot be inferred retrospectively.
 
 ## Antigravity CLI provider check
 
