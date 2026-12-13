@@ -35,6 +35,11 @@ pub enum Model {
     Astra63,
     Sol62,
     Terra61,
+    Gemini4HydrogenHigh,
+    Gemini4NeonHigh,
+    Gemini4NeonMedium,
+    Gemini4NeonXhigh,
+    Gemini4CarbonMedium,
     Flash,
     #[default]
     Unknown,
@@ -55,6 +60,11 @@ impl Model {
             Some("gpt-6.3-astra") => Self::Astra63,
             Some("gpt-6.2-sol") => Self::Sol62,
             Some("gpt-6.1-terra") => Self::Terra61,
+            Some("gemini-4-hydrogen-high") => Self::Gemini4HydrogenHigh,
+            Some("gemini-4-neon-high") => Self::Gemini4NeonHigh,
+            Some("gemini-4-neon-medium") => Self::Gemini4NeonMedium,
+            Some("gemini-4-neon-xhigh") => Self::Gemini4NeonXhigh,
+            Some("gemini-4-carbon-medium") => Self::Gemini4CarbonMedium,
             Some("gemini-3-flash") => Self::Flash,
             _ => Self::Unknown,
         }
@@ -74,6 +84,11 @@ impl Model {
             Self::Astra63 => "gpt-6.3-astra",
             Self::Sol62 => "gpt-6.2-sol",
             Self::Terra61 => "gpt-6.1-terra",
+            Self::Gemini4HydrogenHigh => "gemini-4-hydrogen-high",
+            Self::Gemini4NeonHigh => "gemini-4-neon-high",
+            Self::Gemini4NeonMedium => "gemini-4-neon-medium",
+            Self::Gemini4NeonXhigh => "gemini-4-neon-xhigh",
+            Self::Gemini4CarbonMedium => "gemini-4-carbon-medium",
             Self::Flash => "gemini-3-flash",
             Self::Unknown => "unknown",
         }
@@ -202,6 +217,8 @@ struct Agy {
     source: String,
     status: String,
     model: Option<String>,
+    input_tokens: Option<u32>,
+    cache_read_tokens: Option<u32>,
     output_tokens: u32,
 }
 #[derive(Deserialize)]
@@ -339,6 +356,8 @@ impl Context {
                     ),
                     model: Model::parse(a.model.as_deref()),
                     tokens: Tokens {
+                        input: a.input_tokens.map(u64::from),
+                        cache_read: a.cache_read_tokens.map(u64::from),
                         output_inclusive: Some(a.output_tokens.into()),
                         ..Tokens::default()
                     },
@@ -665,6 +684,8 @@ fn headless(secret: &Key, row: &[u8]) -> Result<Record, Failure> {
         input_tokens: u32,
         output_tokens: u32,
         total_tokens: u32,
+        cache_read_tokens: Option<u32>,
+        thinking_tokens: Option<u32>,
     }
     let envelope: Envelope = decode(row)?;
     let result = match envelope.event.as_deref() {
@@ -679,7 +700,11 @@ fn headless(secret: &Key, row: &[u8]) -> Result<Record, Failure> {
     let conversation = identity(Some(&result.conversation_id))
         .ok_or(Failure::Excluded(Exclusion::MissingIdentity))?;
     let u = result.usage;
-    if u.input_tokens.checked_add(u.output_tokens) != Some(u.total_tokens) {
+    // The CLI excludes cache reads from both input and total. Thinking
+    // is already part of output, even when the breakdown is absent.
+    if u.input_tokens.checked_add(u.output_tokens) != Some(u.total_tokens)
+        || u.thinking_tokens.is_some_and(|n| n > u.output_tokens)
+    {
         return Err(Failure::Excluded(Exclusion::InvalidTotal));
     }
     Ok(Record::Usage(Usage {
@@ -690,8 +715,14 @@ fn headless(secret: &Key, row: &[u8]) -> Result<Record, Failure> {
         model: Model::Unknown,
         time: None,
         tokens: Tokens {
-            input_inclusive: Some(u.input_tokens.into()),
-            output_inclusive: Some(u.output_tokens.into()),
+            input: Some(u.input_tokens.into()),
+            cache_read: u.cache_read_tokens.map(u64::from),
+            output: u.thinking_tokens.map(|n| u64::from(u.output_tokens - n)),
+            reasoning: u.thinking_tokens.map(u64::from),
+            output_inclusive: u
+                .thinking_tokens
+                .is_none()
+                .then_some(u.output_tokens.into()),
             reported: Some(u.total_tokens.into()),
             unclassified: Some(0),
             ..Tokens::default()

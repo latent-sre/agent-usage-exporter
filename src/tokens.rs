@@ -30,6 +30,16 @@ impl Tokens {
         ]
     }
 
+    // Count each class once, including any verified residual. A provider's
+    // reported total may cover only a subset of the classes.
+    pub fn accounted(&self) -> u64 {
+        self.classified()
+            .into_iter()
+            .filter_map(|(_, n)| n)
+            .chain(self.unclassified)
+            .sum()
+    }
+
     pub fn evidence(&self, secret: &Key, model: &str) -> Key {
         // Preserve existing fingerprints for output-only observations. A new
         // breakdown of an old request is a conflict, never additional credit.

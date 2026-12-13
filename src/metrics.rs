@@ -339,11 +339,7 @@ impl Metrics {
             Credit::Undated => "undated",
             Credit::OutsideWindow => "outside_window",
             Credit::Recovered => {
-                // One counting basis. The provider total covers all classes
-                // including any unclassified remainder.
-                let n = tokens
-                    .reported
-                    .unwrap_or_else(|| tokens.classified().iter().filter_map(|(_, n)| *n).sum());
+                let n = tokens.accounted();
                 self.recovered
                     .add(n, &[KeyValue::new("agent", agent.name())]);
                 "recovered"

@@ -287,7 +287,7 @@ otelcol.exporter.otlp "input_grpc" {{
                  usage=dict(input_tokens=1000, output_tokens=31, total_tokens=1031,
                             cache_read_tokens=600, thinking_tokens=10))) if args.headless else
             dict(type="PLANNER_RESPONSE", step_index=idx, status="DONE", source="MODEL",
-                 output_tokens=31),
+                 model="gemini-4-neon-high", input_tokens=100, cache_read_tokens=400, output_tokens=31),
         ]
 
     append(fixture(0, 120))
@@ -382,16 +382,19 @@ codex = "codex"
             wait(fn, family + " at " + name)
             print(family, name, "matched", round(time.monotonic() - start_time, 2), "s", flush=True)
 
+    agy_model = "unknown" if args.headless else "gemini-4-neon-high"
+    agy_total = 1631 if args.headless else 531
+    agy_counts = ({"input": 1000, "cache_read": 600, "output": 21, "reasoning": 10}
+                  if args.headless else {"input": 100, "cache_read": 400, "output_inclusive": 31})
     keys = [("claude", "demo", "input"), ("claude", "demo", "cache_read"),
             ("claude", "demo", "cache_write"), ("claude", "demo", "output"),
             ("codex", "gpt-5", "input"), ("codex", "gpt-5", "cache_read"),
-            ("codex", "gpt-5", "output"), ("codex", "gpt-5", "reasoning"),
-            ("agy", "unknown", "output_inclusive")]
+            ("codex", "gpt-5", "output"), ("codex", "gpt-5", "reasoning")]
     codex_key = ("codex", "gpt-5", None)
-    def usage(values, live=False):
-        expected = dict(zip(keys, values, strict=True))
-        if args.headless:
-            expected[("agy", "unknown", "input_inclusive")] = 1000 if live else 0
+    def usage(values, live=False, recovery=False):
+        active = [key for key in keys if not recovery or key[0] != "codex"]
+        expected = dict(zip(active, values, strict=True))
+        expected.update({("agy", agy_model, kind): n if live else 0 for kind, n in agy_counts.items()})
         check(1, "ai_tokens", expected)
 
     def totals(reported, unclassified, live=False):
@@ -409,7 +412,7 @@ codex = "codex"
         usage([0]*len(keys))
         totals(0, None)
     else:
-        usage([0, 0, 0, 0, 0, 0, 1, 0, 0])
+        usage([0, 0, 0, 0, 0, 0, 1, 0])
         totals(1, 0)
     assert cache_ratio() == [], "zero classified input must hide the ratio"
 
@@ -447,12 +450,12 @@ codex = "codex"
     if args.native:
         native(True)
     if codex_native:
-        usage([400, 600, 25, 80, 1000, 80, 31], live=True)
+        usage([400, 600, 25, 80, 1000, 80], live=True)
         totals(1080, None, live=True)
         check(11, "ai_included_tokens", {("codex", "gpt-5", kind): n for kind, n in
                                          [("cache_read", 600), ("cache_write", 0), ("reasoning", 30)]})
     else:
-        usage([400, 600, 25, 80, 400, 600, 51, 30, 31], live=True)
+        usage([400, 600, 25, 80, 400, 600, 51, 30], live=True)
         totals(1118, 37, live=True)
     check(8, "ai_quota_remaining_ratio", {
         ("codex", "primary", "local", "weekly"): 0.35,
@@ -486,7 +489,7 @@ codex = "codex"
                                         [("input", 0.001), ("output", 0.001),
                                          ("cache_read", 0.00015), ("cache_write", 0.0001)]})
     check(13, "ai_unpriced_tokens", {codex_key: 1080 if codex_native else 1118,
-                                      ("agy", "unknown", None): 1031 if args.headless else 31})
+                                      ("agy", agy_model, None): agy_total})
     check(9, "ai_sessions_started", {("codex",): 1}, ("agent",))
     check(10, "ai_turns", {("codex",): 1}, ("agent",))
     def coverage(value):
@@ -522,7 +525,7 @@ codex = "codex"
              for name in ("http", "grpc")}
     check(None, "ai_exporter_snapshot_points", sizes, ("destination",), gauge=True)
     amount = "1080" if codex_native else "1117 (37 unclassified)"
-    print(f"Verified Claude +1105, Codex +{amount}, agy +{1031 if args.headless else 31}", ui + "/d/agent-live", flush=True)
+    print(f"Verified Claude +1105, Codex +{amount}, agy +{agy_total}", ui + "/d/agent-live", flush=True)
     if args.recovery:
         # Exercise the actual restart path. Reuse the collectors, dashboard,
         # checkpoint directory and scrape port, without changing the inputs.
@@ -542,15 +545,15 @@ codex = "codex"
                 print(json.dumps(row), file=out)
         start("resumed.log", str(args.binary.resolve()), "serve", "--config", "exporter.toml")
         start_time = time.monotonic()
-        check(31, "ai_recovered_tokens", {("claude",): 1105, ("codex",): 37, ("agy",): 31},
+        check(31, "ai_recovered_tokens", {("claude",): 1105, ("codex",): 37, ("agy",): 531},
               ("agent",))
         records = {(agent, result): int(result == "recovered" or agent == "claude")
                    for agent in ("claude", "codex", "agy")
                    for result in ("recovered", "undated", "outside_window")}
         check(32, "ai_collector_recovery_records", records, ("agent", "result"))
-        check(1, "ai_tokens", {key: 0 for key in keys if key[0] != "codex"})
+        usage([0]*4, recovery=True)
         totals(0, 0)
-        print("Verified recovery of 1105, 37 and 31 with zero live usage.", flush=True)
+        print("Verified recovery of 1105, 37 and 531 with zero live usage.", flush=True)
     if args.hold:
         input("Press Enter to stop the temporary stack. ")
 

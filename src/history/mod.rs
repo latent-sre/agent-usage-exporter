@@ -46,6 +46,29 @@ struct Fact {
 }
 
 impl Fact {
+    fn accounted(&self) -> Result<u64> {
+        let t = &self.tokens;
+        if t.classified()
+            .into_iter()
+            .filter_map(|(_, n)| n)
+            .chain(t.unclassified)
+            .chain(t.reported)
+            .any(|n| n > u32::MAX.into())
+        {
+            return Err("invalid quantity".into());
+        }
+        let counted = t.accounted();
+        let outside_total = if self.agent == Agent::Agy {
+            t.cache_read.unwrap_or(0)
+        } else {
+            0
+        };
+        if t.reported.is_some_and(|n| n + outside_total != counted) {
+            return Err("unbalanced event".into());
+        }
+        Ok(counted)
+    }
+
     fn suppress(&mut self) {
         self.deleted = true;
         self.tokens = Tokens::default();

@@ -81,7 +81,7 @@ On 2026-12-13, one authorized turn per CLI used a synthetic prompt in an empty p
 |---|---|---|
 | Claude Code 2.1.346 print mode | Assistant row and final JSON agreed on 2 input, 1,072 cache writes, 0 cache reads and 4 output | All four classes matched at all five destinations |
 | Codex 0.177.4 exec | One snapshot with 17,019 input, 5 output, 0 cached and 0 reasoning. CLI completion agreed. Total 17,024 | Watch detected one session and one turn but treated the only snapshot as a baseline. Native OTLP confirmed the counts |
-| Antigravity CLI 1.5.30 interactive | One completed model planner step with 78 inclusive output | All five destinations matched. The row also contained input and cache fields. Their relationship remains unverified, so the transcript adapter exports only output |
+| Antigravity CLI 1.5.30 interactive | One completed model planner step with 78 inclusive output | All five destinations matched. The row also contained input and cache fields. That build exported only output. The [current mapping](metrics.md#implemented-coverage-with-synthetic-fixtures) has separate synthetic evidence |
 
 Separate authenticated HTTP/protobuf receivers tested the native [Claude sums](https://code.claude.com/docs/en/monitoring-usage) and [Codex histograms](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/otel/README.md). The native scrapes matched the token counts independently. Receiver counters showed 3 of 7 Claude points and 160 of 166 Codex points rejected. That build grouped unmapped and invalid points together. Both token features remained healthy. Do not add native and file totals. Provider-native gRPC and Antigravity native OTLP remain unverified.
 
@@ -107,6 +107,12 @@ Keep the native readers. The [reader trials](../trials/parser-comparison/README.
 On Linux amd64 with Rust 1.100.1, separate synthetic OTLP/HTTP batches reproduced the observed rejection counts. Four Claude token points plus three unrelated points gave 1,105 classified tokens, three unmapped and zero invalid points. Six Codex histogram points plus 159 unrelated points gave 1,080 inclusive tokens, 159 unmapped and zero invalid points. Both token health checks stayed up. The raw scrape, Prometheus via Alloy, Grafana datasource queries and independently decoded OTLP/HTTP and gRPC outputs agreed on the reason counts. The [protocol test](../tests/live.rs) exercises a mixed gRPC request, HTTP replay and older and overlapping intervals.
 
 These observations show how unrelated instruments can produce the earlier rejection counts. The original private requests were not retained, so their precise split cannot be inferred retrospectively.
+
+## Antigravity accounting replay
+
+Synthetic JSONL on Linux x86-64 with Rust 1.100.1 produced 531 classified tokens for an interactive step. On restart the same increment during downtime produced 531 recovered and zero live. A separate headless replay produced 1,631 classified and 1,031 reported. The [stack check](../examples/README.md) matched each at the raw scrape, Prometheus, provisioned Grafana query and independent HTTP and gRPC Collector outputs. This extends the [earlier checks](#antigravity-cli-provider-check) without a new signed-in turn.
+
+Keep existing checkpoints. Prior facts retain their original breakdown. Reading a copy with a richer breakdown can flag conflicting evidence and exclude the historical fact. For full retrospective coverage, rebuild in a separate empty history profile from the original inputs. Keep it separate from older replicas. Older binaries may not recognize the new model variants in history, so back up history before upgrading.
 
 ## Antigravity CLI provider check
 
