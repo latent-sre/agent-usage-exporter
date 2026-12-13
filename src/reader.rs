@@ -239,10 +239,10 @@ impl Source {
             if self.tracked() && self.watched.is_some() {
                 self.watched = Some(Watch::Reopened);
             }
-            let lost_resume = self.baseline.is_none() && self.cursor.recover_after.is_some();
+            // Check the old boundary before replacing it. A copy can appear
+            // between any two batches while another source is still resuming.
+            let lost_resume = self.resuming();
             self.baseline = Some(m.len());
-            // The previous generation may have been replaced by a copy of
-            // another resumed file. Queue this generation as a cold source.
             if lost_resume {
                 return Ok((c, Batch::default(), false));
             }
