@@ -42,6 +42,17 @@ Use bounded agent, model, tool, reason, state and destination values. The [exact
 
 ## First preview
 
+### Restart recovery
+
+| Example | Kind | Source and meaning |
+| --- | --- | --- |
+| `ai_recovered_tokens_total{agent="codex"} 37` | C | Tokens recovered since this launch. Use the provider total when known, otherwise sum the available disjoint quantities once |
+| `ai_collector_recovery_records_total{agent="claude",result="recovered"} 1` | C | Unique usage records on a resumed file. Results are `recovered`, `undated` or `outside_window` |
+
+File writers expose these separately from live usage. Read the absolute value after readiness. Do not use recovery counters to estimate live rates or add them to overlapping history reports. Recovery does not increase live tokens, prices, turns, sessions or last-event time. An undated or out-of-window observation contributes no recovered tokens. Zero means nothing was recovered. It does not establish a gap-free observation window.
+
+The [restart procedure](preview.md#restart-recovery) covers the eligibility rules. The [stack test](../examples/README.md#restart-recovery) compares both instruments at the scrape, backend, dashboard and OTLP receivers.
+
 ### Token consumption
 
 | Example | Kind | Source and meaning |

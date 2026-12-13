@@ -84,7 +84,7 @@ agy_root = "/private/antigravity-cli/brain"
 
 Claude and Codex scan nested `.jsonl` files. Antigravity reads only `<conversation>/.system_generated/logs/transcript.jsonl` and keys step IDs by conversation. Symlinks are skipped. Each root allows 4,096 files, 100,000 entries and 24 directory levels. Discovery runs at the polling interval with a one-second minimum. An empty readable root is healthy. A failed discovery marks that provider down and retries with its previous file set. Check the tracked file count as well as readiness.
 
-The first scan of existing files establishes a baseline and can read substantial history. Later scans use checkpoints. A newly discovered file may already contain a complete turn. A missing root on the first scan establishes an empty baseline. An incomplete or inaccessible initial scan waits for a successful baseline. Watched inputs require a source timestamp strictly after the scan began and no more than 60 seconds ahead. Fractional timestamps can establish activity within the startup second. Undated rows and whole-second ties remain excluded. Replacement files and restarts establish a new baseline. Counters show activity since launch. They do not backfill downtime.
+The first scan of existing files establishes a baseline and can read substantial history. Later scans use checkpoints. A newly discovered file may already contain a complete turn. A missing root on the first scan establishes an empty baseline. An incomplete or inaccessible initial scan waits for a successful baseline. Watched inputs require a source timestamp strictly after the scan began and no more than 60 seconds ahead. Fractional timestamps can establish activity within the startup second. Undated rows and whole-second ties remain excluded. Replacement files and restarts establish a new baseline. Counters show activity since launch. Use the [restart counters](#restart-recovery) to inspect eligible downtime increments.
 
 ## Activity and quota
 
@@ -139,6 +139,14 @@ docker build --network=none -t ai-exporter:dev target/image
 ```
 
 The [image](../Dockerfile) uses a numeric unprivileged user and a static binary. Use a dedicated read-only source mount and a separate private writable state directory owned by the selected UID. A neighboring collector must share the same isolated network namespace for loopback access. Publishing a port alone will not reach it. The container has no CLI tools, shell or provider credentials. See [packaging constraints](decisions.md) before testing. Docker runtime and arm64 qualification are still pending.
+
+## Restart recovery
+
+On restart, the file reader checks the same path, device, inode, offset and keyed cursor guard. A complete, previously unseen usage record between the committed offset and the file size at reopening can contribute to the [recovery counters](metrics.md#restart-recovery) after the cursor and identity commit. The row's source time must be at or after the saved read time and before this source started. The interval covers unread appends including the last polling gap. Clock skew, delayed writes and imprecise timestamps can leave rows outside it.
+
+The first scan, a replacement file and a legacy cursor without a saved read time each need a completed baseline before recovery is possible. A partial line completed after reopening stays outside recovery. Duplicate suppression applies across files and restarts. New files and detected replacements wait for available resumed inputs to catch up, even when a file changes between batches. This prevents a replacement copy from claiming the original request before recovery. An unreadable original, an unrecognized rotation or data lost before collection can still leave gaps. Keep a separate state directory for each writer configuration. Native OTLP writers do not recover from file copies.
+
+Recovery metrics reset with the process. A crash after the cursor commits but before metric delivery can still lose the observation. For historical reconciliation keep the original files and use a [separate ledger](history.md).
 
 ## Service and upgrade checks
 
