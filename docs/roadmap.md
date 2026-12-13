@@ -30,6 +30,8 @@ The checklist distinguishes the private candidate from provider-account and publ
 
 ## 2. Make export reliable and diagnosable
 
+- [x] Distinguish unmapped input from invalid mapped points and preserve OTLP partial-success counts. See [synthetic native rejection checks](qualification.md#native-rejection-diagnostics).
+
 **Tested preview.** On 2026-12-12, `d0d9802` passed six Linux process tests. The Codex 120 → 200, rotate to 120, then 280 regression previously credited 240. Session checkpoints reduced it to the expected 160. Unauthorized input, overlap, out-of-order points, reset, replay and partial rejection were also exercised. The [checkpoint abort test](../tests/live.rs) against this binary then verified rollback before publication and a single +80 after recovery. The original CI workflow was tested locally. Remote execution of that version was unconfirmed.
 
 The [stack check](../examples/README.md) completed the second set of sequential comparisons within 0.81 seconds in one local file run and one native-input run. This includes polling and backend query time. Browser refresh is separate. Chromium on `536d87e` showed all three readers up, numeric freshness and zero errors for each healthy destination. No end-to-end latency percentile or real provider coverage follows from these runs.
