@@ -3,7 +3,7 @@ mod recovery;
 use crate::{
     Result,
     metrics::{Activity, Metrics},
-    provider::{Agent, Context, Failure, Key, Record, Usage, key},
+    provider::{Agent, Context, Exclusion, Failure, Key, Record, Usage, key},
     quota,
     state::State,
 };
@@ -105,7 +105,7 @@ pub(crate) struct Batch {
     pub(crate) rows: u64,
     pub(crate) invalid: u64,
     pub(crate) huge: u64,
-    pub(crate) ambiguous: u64,
+    pub(crate) exclusions: std::collections::BTreeMap<Exclusion, u64>,
     pub(crate) duplicates: u64,
     pub(crate) usage: Vec<(Usage, Credit)>,
     pub(crate) new_session: bool,
@@ -339,7 +339,7 @@ impl Source {
                 }
                 Err(Failure::Invalid) => batch.invalid += 1,
                 Ok(Record::Repeat) => batch.duplicates += 1,
-                Err(Failure::Ambiguous) => batch.ambiguous += 1,
+                Err(Failure::Excluded(reason)) => *batch.exclusions.entry(reason).or_default() += 1,
                 Ok(Record::Usage(u)) => {
                     batch.token_seen = true;
                     let credit = self.credit(
@@ -477,7 +477,10 @@ impl Source {
                 if old == evidence {
                     batch.duplicates += 1
                 } else {
-                    batch.ambiguous += 1
+                    *batch
+                        .exclusions
+                        .entry(Exclusion::ConflictingEvidence)
+                        .or_default() += 1
                 }
             } else if writer {
                 accepted.push((usage, live))
@@ -531,7 +534,6 @@ impl Source {
                     check = Some(false);
                 }
             }
-            batch.ambiguous += batch.quota_invalid.len() as u64;
             if let Some(valid) = check {
                 metrics.quota_check(valid);
             }
@@ -545,7 +547,7 @@ impl Source {
             batch.invalid,
             batch.huge,
             batch.duplicates,
-            batch.ambiguous,
+            &batch.exclusions,
         );
         for (u, credit) in accepted {
             metrics.usage(self.agent, &u, credit == Credit::Live);

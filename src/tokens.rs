@@ -1,6 +1,6 @@
 //! Token contributions for one observation. None is unknown, including on
 //! either side of a running-total delta. Zero is a real measurement.
-use crate::provider::{Failure, Key, key};
+use crate::provider::{Exclusion, Failure, Key, key};
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
@@ -167,11 +167,11 @@ impl Baseline {
             .zip(self.timestamp())
             .is_some_and(|(new, old)| (new.unix_timestamp(), new.nanosecond()) < old)
         {
-            return Err(Failure::Ambiguous);
+            return Err(Failure::Excluded(Exclusion::OutOfOrder));
         }
         let watermark = |previous: Option<u64>, current: Option<u64>| {
             if current.zip(previous).is_some_and(|(n, old)| n < old) {
-                Err(Failure::Ambiguous)
+                Err(Failure::Excluded(Exclusion::CounterRegression))
             } else {
                 Ok(current.or(previous))
             }
@@ -212,9 +212,12 @@ impl Baseline {
 fn delta(old: Option<u64>, new: Option<u64>) -> Result<Option<u64>, Failure> {
     old.zip(new)
         .map(|(a, b)| {
-            b.checked_sub(a)
-                .filter(|n| *n <= u32::MAX.into())
-                .ok_or(Failure::Ambiguous)
+            let n = b
+                .checked_sub(a)
+                .ok_or(Failure::Excluded(Exclusion::CounterRegression))?;
+            u32::try_from(n)
+                .map(u64::from)
+                .map_err(|_| Failure::Excluded(Exclusion::InvalidTotal))
         })
         .transpose()
 }
@@ -229,7 +232,10 @@ struct Split {
 fn split(whole: Option<u64>, part: Option<u64>) -> Result<Split, Failure> {
     match (whole, part) {
         (Some(n), Some(p)) => Ok(Split {
-            remainder: Some(n.checked_sub(p).ok_or(Failure::Ambiguous)?),
+            remainder: Some(
+                n.checked_sub(p)
+                    .ok_or(Failure::Excluded(Exclusion::InvalidTotal))?,
+            ),
             part: Some(p),
             inclusive: None,
         }),
@@ -293,7 +299,7 @@ impl Totals {
             .flatten()
             .any(|n| n > i64::MAX as u64)
         {
-            return Err(Failure::Ambiguous);
+            return Err(Failure::Excluded(Exclusion::InvalidTotal));
         }
         if self.input_tokens.is_none()
             && self.output_tokens.is_none()
@@ -315,7 +321,7 @@ impl Totals {
                 .checked_add(self.output_tokens.unwrap_or(0))
                 .is_none_or(|sum| self.total_tokens.is_some_and(|n| sum > n))
         {
-            return Err(Failure::Ambiguous);
+            return Err(Failure::Excluded(Exclusion::InvalidTotal));
         }
         Ok(())
     }
@@ -351,7 +357,11 @@ impl Totals {
         // A total-only snapshot breaks the class baselines on both sides.
         let classified: u64 = tokens.classified().iter().filter_map(|(_, n)| *n).sum();
         if let Some(total) = reported {
-            tokens.unclassified = Some(total.checked_sub(classified).ok_or(Failure::Ambiguous)?);
+            tokens.unclassified = Some(
+                total
+                    .checked_sub(classified)
+                    .ok_or(Failure::Excluded(Exclusion::InvalidTotal))?,
+            );
         }
         Ok(tokens)
     }

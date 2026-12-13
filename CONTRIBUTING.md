@@ -6,22 +6,7 @@ Start with a workflow from the [v0.1 release plan](docs/roadmap.md) or the [v0.2
 
 ## Branches and pull requests
 
-### v0.1 release work
-
-Use the existing branch `release/v0.1` and [PR #5](https://github.com/latent-sre/agent-usage-exporter/pull/5) for **all remaining v0.1 milestones**. Keep this PR open through the release. Commit verified milestones locally, update the [roadmap](docs/roadmap.md) with its evidence and address review findings on this branch. Merge new work from `origin/main` when needed. Preserve other contributors’ commits and avoid force pushes. Push the accumulated commits once the private v0.1 candidate is complete.
-
-```sh
-git fetch origin
-git switch release/v0.1
-git merge --ff-only origin/release/v0.1
-# Commit the intended changes and verify the milestone.
-./ci/verify
-# Keep local commits here until the private candidate is complete.
-```
-
-### Other changes
-
-Keep `main` releasable. For work outside v0.1, start a short-lived branch from the latest remote main. Use a descriptive name such as `feat/claude-cache`, `fix/codex-replay`, `ci/static-build` or `docs/quickstart`.
+[PR #5](https://github.com/latent-sre/agent-usage-exporter/pull/5) merged the initial private candidate. For each follow-up section, start a separate short-lived branch from the latest remote `main`. Keep `main` releasable, preserve other contributors’ commits and avoid force pushes. Use a descriptive name such as `feat/claude-cache`, `fix/codex-replay`, `ci/static-build` or `docs/quickstart`.
 
 ```sh
 git fetch origin
@@ -68,7 +53,7 @@ Draft PRs report `Draft checks`. Marking a PR ready for review starts `Verify an
 
 Run `./ci/check-content` offline to check the dashboard structure, Python syntax and inline local Markdown links, including simple heading anchors. It never runs example programs or follows external links. Use the [stack check](examples/README.md) for live panel behavior.
 
-For a full build while the PR stays in draft, select **Actions → Exporter → Run workflow**, choose the topic branch and run it. For v0.1, the CLI equivalent is `gh workflow run verify.yml --ref release/v0.1`. The manual job leaves the merge check to the ready PR and uploads no artifacts.
+For a full build while the PR stays in draft, select **Actions → Exporter → Run workflow**, choose the topic branch and run it. The CLI equivalent from the topic branch is `gh workflow run verify.yml --ref "$(git branch --show-current)"`. The manual job leaves the merge check to the ready PR and uploads no artifacts.
 
 CI caches Cargo downloads and compiled dependencies. Draft and full builds use separate compiled caches keyed by runner platform, toolchain, manifests, lockfile, Cargo configuration and CI inputs. CI removes the application from newly compiled caches before saving. Weekly verification skips the compiled cache.
 

@@ -16,6 +16,8 @@ The script warms up Codex with one output token, then appends the same synthetic
 | Codex | 400 uncached input, 600 reads, 50 output, 30 reasoning, followed by 37 total-only tokens | 51 output including warm-up, 1,118 reported including warm-up, 37 unclassified |
 | agy | 31 inclusive output | 31 with an unknown model |
 
+The three diagnostic panels separate accounting exclusions, quota rejections and suppressed duplicates. The test sends one regressing Codex total and one unsupported quota pool. It expects one exclusion, one rejected quota observation and one aggregate discrepancy. A subsequent valid increment still uses the original baseline. See the [reason catalog](../docs/metrics.md#reader-health-and-accounting-quality).
+
 The [counting rules](../docs/metrics.md#token-consumption) explain why the Codex reported total already includes the 37. The chart uses a five-minute rate estimate. Stat panels show the exact values. Times printed are cumulative elapsed times for sequential checks and include polling delays.
 
 Add `--native` to send four synthetic Claude cumulative streams from a second OpenTelemetry Collector to both input transports. The sender uses a disposable private token and uncompressed protobuf. The exporter keeps observing the matching Claude file for diagnostics. Only native observations contribute to live Claude usage. The script waits for two deliveries per point, then checks the same deltas at every output. Neither mode reads personal sessions or changes any CLI configuration.
@@ -23,6 +25,12 @@ Add `--native` to send four synthetic Claude cumulative streams from a second Op
 The exporter runs from a private TOML file. The direct check and Alloy use a temporary scrape credential. The test also checks a new Codex session and a repeated completion, plus 35% remaining on a weekly primary and 75% on a five-hour secondary quota. Run with `--native --alloy` to relay both OTLP input transports and both output transports through Alloy. The output collectors still write independent files. Keep test traffic separate from production collectors.
 
 Run with `--native codex` or `--native codex --alloy` for the alternative histogram fixture. Six synthetic Codex histograms advance from one to three observations. Their sums add 1,000 inclusive input and 80 inclusive output. The reported total rises independently by 1,080. The native subtotal panel should show 600 cache reads, zero cache writes and 30 reasoning tokens. This variant skips the warm-up token and the total-only interval. The matching Codex file still supplies turns, sessions and quota.
+
+### Health and freshness
+
+Compare source availability, token collection health, the last successful scan and the age of dated usage. A working reader can be quiet or lack any timestamped events. A source can also be readable while the token format fails validation. Check scrape health separately if the entire exporter disappears.
+
+In automated mode the stack check temporarily removes the synthetic agy input and verifies availability and token health falling to zero and recovering to one. It checks the successful scan ages and confirms that undated agy activity produces no event-age series. The [system service exercise](systemd/README.md) extends the outage and measures resource use without restarting a host.
 
 ### Offline failure exercise
 

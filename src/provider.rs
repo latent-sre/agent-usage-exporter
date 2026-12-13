@@ -127,7 +127,38 @@ pub struct Usage {
 }
 pub enum Failure {
     Invalid,
-    Ambiguous,
+    Excluded(Exclusion),
+}
+
+/// Only these fixed, non-identifying values cross the adapter boundary.
+/// Quota failures, schema errors and exact repeats have their own counters.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Exclusion {
+    ConflictingEvidence,
+    CounterRegression,
+    InvalidTotal,
+    OutOfOrder,
+    FutureTimestamp,
+    AmbiguousInheritance,
+    SessionMismatch,
+    MissingIdentity,
+    UnsuccessfulResult,
+}
+
+impl Exclusion {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ConflictingEvidence => "conflicting_evidence",
+            Self::CounterRegression => "counter_regression",
+            Self::InvalidTotal => "invalid_total",
+            Self::OutOfOrder => "out_of_order",
+            Self::FutureTimestamp => "future_timestamp",
+            Self::AmbiguousInheritance => "ambiguous_inheritance",
+            Self::SessionMismatch => "session_mismatch",
+            Self::MissingIdentity => "missing_identity",
+            Self::UnsuccessfulResult => "unsuccessful_result",
+        }
+    }
 }
 
 pub enum Record {
@@ -256,8 +287,10 @@ impl Context {
         let usage = match (agent, header.kind.as_str()) {
             (Agent::Claude, "assistant") => {
                 let c: Claude = decode(row)?;
-                let request = identity(c.request.as_deref()).ok_or(Failure::Ambiguous)?;
-                let message = identity(c.message.id.as_deref()).ok_or(Failure::Ambiguous)?;
+                let request = identity(c.request.as_deref())
+                    .ok_or(Failure::Excluded(Exclusion::MissingIdentity))?;
+                let message = identity(c.message.id.as_deref())
+                    .ok_or(Failure::Excluded(Exclusion::MissingIdentity))?;
                 Usage {
                     span: None,
                     interval_start: None,
@@ -299,6 +332,14 @@ impl Context {
             _ => return Ok(Record::Ignore),
         };
         Ok(Record::Usage(usage))
+    }
+
+    fn codex_session(&self) -> Result<Key, Failure> {
+        if self.fork {
+            return Err(Failure::Excluded(Exclusion::AmbiguousInheritance));
+        }
+        self.session
+            .ok_or(Failure::Excluded(Exclusion::MissingIdentity))
     }
 
     fn codex(
@@ -354,15 +395,16 @@ impl Context {
                 .child_after
                 .is_some_and(|cutoff| ordinal.is_none_or(|n| n <= cutoff))
         {
-            return Err(Failure::Ambiguous);
+            return Err(Failure::Excluded(Exclusion::AmbiguousInheritance));
         }
         match kind {
             "session_meta" => {
-                let id = identity(p.id.as_deref()).ok_or(Failure::Ambiguous)?;
+                let id = identity(p.id.as_deref())
+                    .ok_or(Failure::Excluded(Exclusion::MissingIdentity))?;
                 let session = key(secret, &[b"codex", id]);
                 if self.session.is_some() && self.session != Some(session) {
                     self.fork = true;
-                    return Err(Failure::Ambiguous);
+                    return Err(Failure::Excluded(Exclusion::SessionMismatch));
                 }
                 // A paginated child starts at the exact exclusive ordinal of
                 // its referenced prefix. Reverts can point to a different base.
@@ -410,11 +452,13 @@ impl Context {
                     // repairs an out-of-bounds checkpoint from an older build.
                     let future = |(s, _): (i64, u32)| live_cutoff.is_some_and(|limit| s > limit);
                     let stale = |last| !future(last) && at < last;
-                    if future(at)
-                        || self.model_at.is_some_and(stale)
+                    if future(at) {
+                        return Err(Failure::Excluded(Exclusion::FutureTimestamp));
+                    }
+                    if self.model_at.is_some_and(stale)
                         || self.previous.and_then(|b| b.timestamp()).is_some_and(stale)
                     {
-                        return Err(Failure::Ambiguous);
+                        return Err(Failure::Excluded(Exclusion::OutOfOrder));
                     }
                     self.model_at = Some(at);
                 }
@@ -422,11 +466,9 @@ impl Context {
                 return Ok(Record::Ignore);
             }
             _ if matches!(p.r#type.as_deref(), Some("task_complete" | "turn_complete")) => {
-                let session = self
-                    .session
-                    .filter(|_| !self.fork)
-                    .ok_or(Failure::Ambiguous)?;
-                let turn = identity(p.turn_id.as_deref()).ok_or(Failure::Ambiguous)?;
+                let session = self.codex_session()?;
+                let turn = identity(p.turn_id.as_deref())
+                    .ok_or(Failure::Excluded(Exclusion::MissingIdentity))?;
                 return Ok(Record::Turn {
                     time,
                     id: key(secret, &[b"turn", &session, turn]),
@@ -435,17 +477,14 @@ impl Context {
             _ if p.r#type.as_deref() != Some("token_count") => return Ok(Record::Ignore),
             _ => {}
         }
-        let session = self.session.ok_or(Failure::Ambiguous)?;
-        if self.fork {
-            return Err(Failure::Ambiguous);
-        }
+        let session = self.codex_session()?;
         let total = p.info.ok_or(Failure::Invalid)?.total_token_usage;
         total.validate()?;
         if let Some(limit) = live_cutoff {
             // Apply the live time bound before even a baseline or repeat
             // mutates the durable session watermark.
             if time.is_some_and(|t| t > limit) {
-                return Err(Failure::Ambiguous);
+                return Err(Failure::Excluded(Exclusion::FutureTimestamp));
             }
             // A prior build could persist a future watermark. Treat the
             // first trustworthy snapshot as a fresh baseline in that case.
@@ -502,9 +541,11 @@ impl Context {
             None
         };
         if recovering {
-            let guard = span.as_mut().ok_or(Failure::Ambiguous)?;
+            let guard = span
+                .as_mut()
+                .ok_or(Failure::Excluded(Exclusion::InvalidTotal))?;
             if total.basis().is_none_or(|(basis, _)| guard.basis != basis) {
-                return Err(Failure::Ambiguous);
+                return Err(Failure::Excluded(Exclusion::InvalidTotal));
             }
             guard.recovered = true;
         }
@@ -571,12 +612,13 @@ fn headless(secret: &Key, row: &[u8]) -> Result<Record, Failure> {
         _ => return Err(Failure::Invalid),
     };
     if result.status != "SUCCESS" {
-        return Err(Failure::Ambiguous);
+        return Err(Failure::Excluded(Exclusion::UnsuccessfulResult));
     }
-    let conversation = identity(Some(&result.conversation_id)).ok_or(Failure::Ambiguous)?;
+    let conversation = identity(Some(&result.conversation_id))
+        .ok_or(Failure::Excluded(Exclusion::MissingIdentity))?;
     let u = result.usage;
     if u.input_tokens.checked_add(u.output_tokens) != Some(u.total_tokens) {
-        return Err(Failure::Ambiguous);
+        return Err(Failure::Excluded(Exclusion::InvalidTotal));
     }
     Ok(Record::Usage(Usage {
         span: None,
