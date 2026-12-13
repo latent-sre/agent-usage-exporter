@@ -18,11 +18,11 @@ Only emit zero for a known zero. Once enabled, initialize bounded operational co
 
 ## Input coverage
 
-The table below records implementation evidence separately from installed CLI qualification. All provider inputs are synthetic. A version string in a fixture tests parsing only.
+Repository fixtures are synthetic. See the [installed CLI checks](qualification.md#installed-cli-checks) for tested versions, collection modes and the distinction between original activity and replay.
 
 | Reference | Exercised | Coverage limit |
 | --- | --- | --- |
-| Claude Code JSONL and [monitoring documentation](https://code.claude.com/docs/en/monitoring-usage), CLI version unverified | Request and message identity, optional sidechain flag, four token classes, native token sums | No identity from a transcript path or automatic provider configuration |
+| Claude Code JSONL and [monitoring documentation](https://code.claude.com/docs/en/monitoring-usage), [installed CLI check](qualification.md#installed-cli-checks) | Request and message identity, optional sidechain flag, four token classes, native token sums | No identity from a transcript path or automatic provider configuration |
 | Codex fixture version 0.177.3 and [source snapshot 640a5d9](https://github.com/openai/codex/blob/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/rollout/src/recorder_tests.rs#L806-L876) | Active and archived running totals, paginated forks, lifecycle, quota, turn histogram sums | A paginated child must match the parent, history-base cutoff, logical cutoff and header ordinal. Only rows above the boundary qualify. The first child total establishes a new baseline. Legacy forks and ambiguous reverts remain excluded |
 | agy [headless documentation](https://antigravity.google/docs/cli/headless/) and [interactive trial](../trials/parser-comparison/README.md), [1.5.29 print-mode check](qualification.md#antigravity-cli-provider-check) | Selected transcript steps or one final result per fresh conversation | No provider-native OTLP proof or database reader. Repeated changed results remain ambiguous |
 | GenAI revision 203e363 | Explicit inference counters with inclusive parents | No automatic fallback to legacy histograms |
@@ -73,13 +73,25 @@ For example, 1,000 input including 600 cache reads and 80 output including 30 re
 | --- | --- |
 | Claude assistant usage | The [uncached input and cache fields](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) are disjoint. Use `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens` and `output_tokens`. Never add nested cache lifetime subtotals again. Output and both request identifiers are required |
 | Claude native | Map [token counter](https://code.claude.com/docs/en/monitoring-usage) types `input`, `cacheRead`, `cacheCreation` and `output` to `input`, `cache_read`, `cache_write` and `output`. Each stream has its own baseline |
-| Codex session | Subtract adjacent compatible [running totals](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs) before splitting cached input and reasoning from their parents. When a subtotal is missing, emit the corresponding inclusive side. Use inclusive input for ambiguous cache writes. Do not add `last_token_usage` |
+| Codex session | Subtract adjacent compatible [running totals](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs) before splitting cached input and reasoning from their parents. When a subtotal is missing, emit the corresponding inclusive side. Use inclusive input for ambiguous cache writes. Use the [root rule](#first-codex-response) before ordinary deltas. Never add `last_token_usage` separately |
 | Codex native | [Per-model turn histograms](https://github.com/openai/codex/blob/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/core/src/state/turn_token_usage.rs) use `codex.turn.token_usage`, [empty unit](https://github.com/openai/codex/blob/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/otel/src/metrics/client.rs) and `token_type`. Sum input and output separately as inclusive quantities. Report total independently. Track cached input, cache writes and reasoning as subtotals. Histogram count cannot establish a turn count. Independent intervals cannot prove a residual |
 | Generic OTLP | [GenAI conventions at 203e363](https://github.com/open-telemetry/semantic-conventions-genai/blob/203e363943bd35b0f1d32cc9ba8bc17bb64b181d/docs/gen-ai/gen-ai-token-metrics.md) define monotonic `gen_ai.client.inference.usage.*` counters in `{token}`. Accept inclusive input and output and the three separate subtotals. Reject per-operation histograms and legacy names to prevent overlap |
 | agy headless | Count one successful final result per fresh conversation. Require input plus output to equal total. Emit both sides as inclusive and report total separately. Do not infer separate cache or thinking contributions or invent a timestamp |
 | agy transcript | Only `output_inclusive` is verified. The transcript cache and input relationship remains unresolved |
 
 A Codex `total_tokens` delta independently increments `ai_reported_tokens_total`. Any positive remainder after subtracting the disjoint classified deltas increments `ai_unclassified_tokens_total` and counts one live unclassified record. A total-only interval contributes entirely to that remainder. A field that reappears needs another reading before it can contribute a delta. This avoids reclassifying usage already counted during the gap. Missing reported totals can reduce coverage, so compare counters only for matching intervals. Regressions, impossible splits and negative remainders count as discrepancies and leave the previous accepted baseline intact.
+
+#### First Codex response
+
+Normally the first snapshot sets a baseline. A new paginated root can instead establish zero at the session header. [Codex accumulates each response](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/protocol.rs#L2677-L2699) and records the same response in `last_token_usage`. The [reader](../src/provider.rs) uses that equality only as evidence of the first interval.
+
+- Require a dated ordinal-zero header with matching thread and session IDs and no parent, fork, attachment, history base or subagent boundary. A second header cancels the pending zero baseline even if its timestamp, payload or identity is invalid. An unreadable record envelope also cancels it.
+- Reject a dated model context older than the pending root header. Without a valid context the model stays `unknown` and the interval stays unpriced.
+- When [Codex supplies a subagent boundary](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/protocol.rs#L3668-L3673), only ordinals at or above `subagent_history_start_ordinal` qualify. A fork cutoff still applies independently. Earlier or unnumbered records cannot establish a usage baseline, attribute a model, complete a turn or refresh quota. The first eligible running total sets a baseline.
+- Require a positive snapshot ordinal, a timestamp at or after the header and identical counts in both observations for input, cached input, cache writes, output, reasoning and total. Require zero cache writes and a positive total equal to input plus output within the normal per-increment limit.
+- Apply the existing timestamp, session checkpoint, duplicate and interval checks. A bounded import needs both header and observation inside the account window. Existing files at startup still earn zero live tokens. A partial or unequal first snapshot still establishes a baseline when its running total is valid.
+
+For example, the [fixture](../tests/common/codex.rs) reports 70 input including 20 cached and 10 output including 3 reasoning. The four disjoint series increase by 50, 20, 7 and 3. The independent total increases by 80. The [watch test](../tests/live/watch.rs) checks a copied file and a subsequent increment after restart. The [history tests](../tests/history/codex.rs) cover ambiguous roots and the account boundary.
 
 ### Quotas
 
