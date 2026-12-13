@@ -1,0 +1,227 @@
+//! Synthetic cumulative snapshots, including files delivered out of order.
+use super::*;
+
+fn point(second: u8, n: u64) -> Value {
+    json!({"type":"event_msg","timestamp":format!("2026-01-01T00:00:{second:02}Z"),
+        "payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":n,"output_tokens":n}}}})
+}
+
+fn segment(root: &Path, file: &str, rows: &[Value]) {
+    let mut lines = String::from("{\"type\":\"session_meta\",\"payload\":{\"id\":\"shared\"}}\n");
+    for row in rows {
+        lines.push_str(&row.to_string());
+        lines.push('\n');
+    }
+    fs::write(root.join(file), lines).unwrap();
+}
+
+#[test]
+fn exact_join_does_not_lose_the_prefix_or_mark_coverage_partial() {
+    for tail in [vec![point(2, 150)], vec![point(2, 150), point(3, 180)]] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        segment(root, "tail", &tail);
+        segment(root, "earlier", &[point(1, 100), point(2, 150)]);
+        for name in ["tail", "earlier"] {
+            run(root, &[], &["import", "--codex", name]);
+        }
+        let r = run(root, &[], &["report"]);
+        assert_eq!(r["total"]["tokens"], if tail.len() == 1 { 50 } else { 80 });
+        assert_eq!(r["coverage"], "selected_inputs");
+        segment(root, "copy", &[point(1, 100), point(2, 150)]);
+        assert_eq!(
+            run(root, &[], &["import", "--codex", "copy"])["accepted"],
+            0
+        );
+        assert_eq!(run(root, &[], &["report"])["coverage"], "selected_inputs");
+    }
+}
+
+#[test]
+fn failed_join_preserves_both_history_checkpoints() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    segment(root, "tail", &[point(2, 150), point(3, 180)]);
+    segment(root, "head", &[point(0, 100), point(1, 200)]);
+    run(root, &[], &["import", "--codex", "tail"]);
+    run(root, &[], &["import", "--codex", "head"]);
+    segment(
+        root,
+        "head",
+        &[point(0, 100), point(1, 200), point(2, 150), point(4, 220)],
+    );
+    run(root, &[], &["import", "--codex", "head"]);
+    assert_eq!(run(root, &[], &["verify"])["tokens"], 120);
+}
+
+#[test]
+fn undated_snapshot_preserves_order_but_never_supplies_a_dated_start() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut undated = point(1, 110);
+    undated["timestamp"] = Value::Null;
+    let mut snapshots = vec![point(1, 100), undated];
+    segment(root, "session", &snapshots);
+    let args = ["import", "--codex", "session", "--since", "2026-01-01"];
+    run(root, &[], &args);
+    snapshots.extend([point(0, 120), point(2, 200), point(3, 230)]);
+    segment(root, "session", &snapshots);
+    let result = run(root, &[], &args);
+    assert_eq!(result["outside_window"], 1);
+    assert_eq!(run(root, &[], &["verify"])["tokens"], 30);
+}
+
+#[test]
+fn stale_turn_context_cannot_change_the_model_or_the_price_key() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let model = |n, name| json!({"type":"turn_context","timestamp":point(n,0)["timestamp"],"payload":{"model":name}});
+    segment(
+        root,
+        "session",
+        &[
+            model(2, "gpt-5"),
+            point(2, 100),
+            model(1, "gpt-5.4"),
+            point(1, 100),
+            point(3, 180),
+        ],
+    );
+    run(root, &[], &["import", "--codex", "session"]);
+    let report = run(root, &[], &["report"]);
+    assert_eq!(report["groups"][0]["model"], "gpt-5");
+    assert_eq!(report["total"]["tokens"], 80);
+}
+
+#[test]
+fn unrepresentable_interval_is_excluded_instead_of_losing_its_guard() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let n = i64::MAX as u64;
+    segment(
+        root,
+        "session",
+        &[point(1, n - 50), point(2, n + 1), point(3, n - 10)],
+    );
+    let result = run(root, &[], &["import", "--codex", "session"]);
+    assert_eq!(result["ambiguous"], 1);
+    assert_eq!(run(root, &[], &["verify"])["tokens"], 40);
+}
+
+#[test]
+#[ignore = "requires AUE_TEST_POSTGRES_FILE pointing to a disposable PostgreSQL database"]
+fn mixed_cumulative_fields_do_not_create_a_second_credit() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    for order in [["full", "sparse"], ["sparse", "full"]] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fixture(root);
+        let mut store = [
+            "--postgres-file",
+            &uri,
+            "--account",
+            order[0],
+            "--key-file",
+            "key",
+            "--installation",
+            "a",
+            "--history-dir",
+            "a",
+            "--hybrid",
+        ];
+        for machine in order {
+            store[7] = machine;
+            store[9] = machine;
+            let mut rows = [point(1, 100), point(2, 200)];
+            if machine == "sparse" {
+                for r in &mut rows {
+                    r["payload"]["info"]["total_token_usage"]["total_tokens"] = Value::Null;
+                }
+            }
+            segment(root, "session", &rows);
+            run(root, &store, &["import", "--codex", "session"]);
+            run(root, &store, &["sync"]);
+        }
+        let report = run(root, &store, &["report", "--fleet"]);
+        assert_eq!(report["total"]["tokens"], 100);
+        assert_eq!(report["conflicts"], 1);
+        assert_eq!(run(root, &store[..8], &["verify"])["tokens"], 100);
+        // A later interval with a shared non-overlapping output range must
+        // still contribute even when its primary field was quarantined above.
+        let mut next = point(3, 230);
+        if order[1] == "sparse" {
+            next["payload"]["info"]["total_token_usage"]["total_tokens"] = Value::Null;
+        }
+        use std::io::Write;
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .open(root.join("session"))
+                .unwrap(),
+            "{next}"
+        )
+        .unwrap();
+        run(root, &store, &["import", "--codex", "session"]);
+        run(root, &store, &["sync"]);
+        assert_eq!(run(root, &store[..8], &["verify"])["tokens"], 130);
+    }
+}
+
+#[test]
+fn dated_selection_excludes_undated_conflicts_and_deletions() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let undated = |id, n| row(id, START, n).replace(&format!(r#""timestamp":"{START}","#), "");
+    fs::write(
+        root.join("mixed"),
+        undated("x", 80) + &undated("x", 90) + &undated("y", 10),
+    )
+    .unwrap();
+    run(root, &[], &["import", "--claude", "mixed"]);
+    let all = run(root, &[], &["explain"]);
+    let id = all["sample"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["conflict"] == false)
+        .unwrap()["event"]
+        .as_str()
+        .unwrap();
+    run(
+        root,
+        &[],
+        &[
+            "correct",
+            "--event",
+            id,
+            "--revision",
+            "1",
+            "--delete",
+            "--apply",
+        ],
+    );
+    let limited = run(root, &[], &["explain", "--since", "2026-03-01"]);
+    assert_eq!(limited["conflicts"], 0);
+    assert_eq!(limited["deleted"], 0);
+    assert_eq!(limited["sample"], json!([]));
+    let full = run(root, &[], &["report"]);
+    assert_eq!(full["conflicts"], 1);
+    assert_eq!(full["deleted"], 1);
+    assert!(full.get("sample").is_none());
+}
+
+#[test]
+fn wider_copy_at_join_reports_conflicting_coverage_without_replacing_credit() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    segment(root, "tail", &[point(2, 150), point(3, 180)]);
+    segment(root, "copy", &[point(1, 100), point(3, 180)]);
+    run(root, &[], &["import", "--codex", "tail"]);
+    assert_eq!(
+        run(root, &[], &["import", "--codex", "copy"])["conflicts"],
+        1
+    );
+    let r = run(root, &[], &["report"]);
+    assert_eq!(r["coverage"], "partial");
+    assert_eq!(r["total"]["tokens"], 30);
+}

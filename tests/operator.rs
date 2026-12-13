@@ -140,7 +140,7 @@ fn invalid_configuration_fails_closed_without_writing_state() {
         "otlp_http = 4999\nreceive_grpc = 4999",
         "poll_ms = 0",
         "receive_http = 4318",
-        "queue_points = 0",
+        "queue_points = 32",
         "scrape_token_file = 'missing'",
     ] {
         fs::write(
@@ -301,7 +301,7 @@ async fn fixed_scope_report_api_rejects_overrides_and_writes() {
     assert!(!raw.contains("PRIVATE") && !raw.contains(&token));
     let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(report["total"]["tokens"], 80);
-    assert_eq!(report["sample"], serde_json::json!([]));
+    assert!(report.get("sample").is_none());
     assert_eq!(fs::read(db).unwrap(), before);
 }
 

@@ -93,6 +93,8 @@ pub fn key(secret: &Key, parts: &[&[u8]]) -> Key {
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Context {
     model: Model,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_at: Option<(i64, u32)>,
     pub session: Option<Key>,
     pub previous: Option<Baseline>,
     // A new history file may start before a different file's last sample.
@@ -207,7 +209,19 @@ fn decode<'a, T: Deserialize<'a>>(row: &'a [u8]) -> Result<T, Failure> {
     serde_json::from_slice(row).map_err(|_| Failure::Invalid)
 }
 
+pub fn observed(row: &[u8]) -> Option<OffsetDateTime> {
+    let header: Header = decode(row).ok()?;
+    OffsetDateTime::parse(&header.timestamp.or(header.created_at)?, &Rfc3339).ok()
+}
+
 impl Context {
+    pub fn allows_quota(&self, ordinal: Option<u64>) -> bool {
+        !self.fork
+            && self
+                .child_after
+                .is_none_or(|end| ordinal.is_some_and(|n| n > end))
+    }
+
     pub fn resume_history(&mut self, latest: Baseline) {
         if self.previous.is_none() || self.frontier.is_some() {
             self.frontier = Some(latest);
@@ -328,6 +342,13 @@ impl Context {
             payload: p,
             ordinal,
         } = decode::<Event>(row)?;
+        if kind == "event_msg"
+            && p.r#type.as_deref() == Some("token_count")
+            && p.info.is_none()
+            && p.rate_limits.is_some()
+        {
+            return Ok(Record::Ignore);
+        }
         if kind != "session_meta"
             && self
                 .child_after
@@ -383,6 +404,19 @@ impl Context {
                 return Ok(Record::Ignore);
             }
             "turn_context" => {
+                if let Some(t) = observed {
+                    let at = (t.unix_timestamp(), t.nanosecond());
+                    if live_cutoff.is_some_and(|limit| at.0 > limit)
+                        || self.model_at.is_some_and(|last| at < last)
+                        || self
+                            .previous
+                            .and_then(|b| b.timestamp())
+                            .is_some_and(|last| at < last)
+                    {
+                        return Err(Failure::Ambiguous);
+                    }
+                    self.model_at = Some(at);
+                }
                 self.model = Model::parse(p.model.as_deref());
                 return Ok(Record::Ignore);
             }
@@ -404,9 +438,6 @@ impl Context {
         if self.fork {
             return Err(Failure::Ambiguous);
         }
-        if p.info.is_none() && p.rate_limits.is_some() {
-            return Ok(Record::Ignore);
-        }
         let total = p.info.ok_or(Failure::Invalid)?.total_token_usage;
         total.validate()?;
         if let Some(limit) = live_cutoff {
@@ -419,42 +450,53 @@ impl Context {
             // first trustworthy snapshot as a fresh baseline in that case.
             if self
                 .previous
-                .and_then(|b| b.observed)
-                .is_some_and(|t| t > limit)
+                .and_then(|b| b.timestamp())
+                .is_some_and(|t| t.0 > limit)
             {
                 self.previous = None;
             }
         }
+        // Stage the join on a copy. No invalid sample may evict the file
+        // checkpoint or replace the shared session checkpoint.
+        let mut base = self.previous;
+        let mut recovering = false;
         if let Some(latest) = self.frontier {
-            let earlier = matches!((total.basis(),latest.last.basis()),
-                (Some((a,n)),Some((b,m))) if a == b && n < m)
+            let comparable = total
+                .basis()
+                .zip(latest.last.basis())
+                .filter(|((a, _), (b, _))| a == b);
+            let before = comparable.is_some_and(|((_, n), (_, m))| n < m)
                 && match (observed, latest.timestamp()) {
                     (Some(t), Some(last)) => (t.unix_timestamp(), t.nanosecond()) <= last,
                     (None, None) => true,
                     _ => false,
                 };
-            if !earlier {
-                // A rotated copy can skip the exact join point. Only the
-                // suffix beyond the session checkpoint is new in that case.
-                self.previous = self.frontier.take();
+            // An exact join may be the only proof of usage up to a
+            // baseline-only tail. Let the ledger check for prior credit.
+            recovering = before || (base.is_some() && total == latest.last);
+            if !recovering {
+                base = Some(latest);
             }
         }
-        let Some(old) = &mut self.previous else {
+        let Some(mut old) = base else {
             self.previous = Some(Baseline::new(total, observed));
-            if self.frontier.is_some() {
-                // The leading stale snapshot alone proves no usage.
-                return Err(Failure::Ambiguous);
-            }
             return Ok(Record::Baseline);
         };
         if old.last == total {
-            // An unchanged snapshot still narrows the next usage interval.
             old.repeat(observed);
+            if !recovering {
+                self.frontier = None;
+            }
+            self.previous = Some(old);
             return Ok(Record::Repeat);
         }
-        // Never advance a checkpoint for a regression or impossible subtotal.
-        let mut span = total.span(old.last, session).map(Box::new);
-        if self.frontier.is_some() {
+        // Live collection never stores historical interval coordinates.
+        let mut span = if live_cutoff.is_none() {
+            total.span(old.last, session).map(Box::new)
+        } else {
+            None
+        };
+        if recovering {
             let guard = span.as_mut().ok_or(Failure::Ambiguous)?;
             if total.basis().is_none_or(|(basis, _)| guard.basis != basis) {
                 return Err(Failure::Ambiguous);
@@ -463,6 +505,18 @@ impl Context {
         }
         let interval_start = old.observed;
         let tokens = old.advance(total, observed)?;
+        if recovering {
+            if let Some(mut latest) = self.frontier
+                && total == latest.last
+            {
+                latest.repeat(observed);
+                old = latest;
+                self.frontier = None;
+            }
+        } else {
+            self.frontier = None;
+        }
+        self.previous = Some(old);
         if tokens.classified().iter().all(|(_, n)| n.unwrap_or(0) == 0)
             && tokens.reported.unwrap_or(0) == 0
         {

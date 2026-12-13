@@ -47,8 +47,10 @@ enum Outcome {
 }
 
 fn advance(streams: &mut HashMap<Key, Interval>, id: Key, next: Interval, started: u64) -> Outcome {
+    // A zero-duration cumulative point supplies a baseline after an unknown start.
+    let reset = next.temporality == Temp::Cumulative && next.start == next.end;
     if next.start == 0
-        || next.start >= next.end
+        || (next.start >= next.end && !reset)
         || next.end < started
         || next.end > nanos() + 2_000_000_000
     {
@@ -62,7 +64,7 @@ fn advance(streams: &mut HashMap<Key, Interval>, id: Key, next: Interval, starte
         if *old == next {
             return Outcome::Duplicate;
         }
-        if next.end <= old.end {
+        if next.end < old.end || (next.end == old.end && (!reset || old.start == old.end)) {
             return Outcome::Older;
         }
     }
@@ -89,6 +91,11 @@ fn advance(streams: &mut HashMap<Key, Interval>, id: Key, next: Interval, starte
         (Temp::Cumulative, old) if old.is_none_or(|p| next.start >= p.end) => 0,
         _ => return Outcome::Invalid,
     };
+    // Bound individual credits, not long-lived cumulative totals. A rejected
+    // jump must not replace the baseline for the next valid observation.
+    if delta > u64::from(u32::MAX) {
+        return Outcome::Invalid;
+    }
     let gap = previous.is_some_and(|p| next.start > p.end);
     streams.insert(id, next);
     Outcome::Credit(delta, gap)

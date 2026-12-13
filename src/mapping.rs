@@ -62,7 +62,8 @@ impl Kind {
     }
 }
 fn integer(v: f64) -> Option<u64> {
-    (v >= 0. && v <= u32::MAX.into() && v.fract() == 0.).then_some(v as u64)
+    // Beyond this range a double cannot distinguish adjacent token totals.
+    (v >= 0. && v < (1_u64 << 53) as f64 && v.fract() == 0.).then_some(v as u64)
 }
 fn fields<'a, const N: usize>(
     attrs: &'a [KeyValue],
@@ -130,7 +131,7 @@ impl Mapping {
             return None;
         }
         let value = match p.value? {
-            Value::AsInt(v) => u32::try_from(v).ok()?.into(),
+            Value::AsInt(v) => u64::try_from(v).ok()?,
             Value::AsDouble(v) => integer(v)?,
         };
         let interval = Interval {
