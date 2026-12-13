@@ -261,6 +261,33 @@ pub struct Span {
     pub recovered: bool,
 }
 impl Totals {
+    // Only infer zero for the complete, additive root shape seen in Codex.
+    // A partial snapshot still needs an explicit baseline for later deltas.
+    pub fn root_baseline(self, (seconds, nanos): (i64, u32)) -> Option<Baseline> {
+        let total = self.total_tokens?;
+        if self.input_tokens?.checked_add(self.output_tokens?)? != total
+            || !(1..=u32::MAX as u64).contains(&total)
+            || self.cache_write_input_tokens != Some(0)
+            || self.cached_input_tokens.is_none()
+            || self.reasoning_output_tokens.is_none()
+        {
+            return None;
+        }
+        let zero = Self {
+            input_tokens: Some(0),
+            cached_input_tokens: Some(0),
+            cache_write_input_tokens: Some(0),
+            output_tokens: Some(0),
+            reasoning_output_tokens: Some(0),
+            total_tokens: Some(0),
+        };
+        Some(Baseline {
+            observed: Some(seconds),
+            nanos,
+            ..Baseline::new(zero, None)
+        })
+    }
+
     // Only recover earlier segments on the same cumulative basis. A
     // missing breakdown must not turn an equal total into an earlier one.
     pub fn basis(self) -> Option<(i64, u64)> {

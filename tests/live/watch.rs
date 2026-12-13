@@ -228,3 +228,57 @@ async fn watched_quota_prefix_can_refresh_values_without_overwriting_live_health
     append(&live, &reading(0, 35));
     server.expect(&[good, &ratio(0.65)]).await;
 }
+
+#[path = "../common/codex.rs"]
+mod codex;
+
+#[tokio::test]
+async fn fresh_codex_root_credits_the_first_response_once() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("sessions");
+    fs::create_dir(&root).unwrap();
+    let args = ["--codex-root", "sessions"];
+    let server = Server::start(dir.path(), &args);
+    let up = r#"ai_collector_up{agent="codex"} 1"#;
+    server.expect(&[up]).await;
+    let stamp = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+    let [header, first] = codex::first_turn("PRIVATE-root", &stamp);
+    let file = root.join("a.jsonl");
+    fs::write(&file, format!("{header}\n{first}\n")).unwrap();
+    let total = r#"ai_reported_tokens_total{agent="codex",model="unknown"} 80"#;
+    server
+        .expect(&[
+            total,
+            r#"ai_tokens_total{agent="codex",model="unknown",type="input"} 50"#,
+            r#"ai_tokens_total{agent="codex",model="unknown",type="cache_read"} 20"#,
+            r#"ai_tokens_total{agent="codex",model="unknown",type="output"} 7"#,
+            r#"ai_tokens_total{agent="codex",model="unknown",type="reasoning"} 3"#,
+        ])
+        .await;
+    fs::copy(&file, root.join("copy.jsonl")).unwrap();
+    server
+        .expect(&[
+            total,
+            r#"ai_collector_records_processed_total{agent="codex"} 4"#,
+        ])
+        .await;
+    drop(server);
+    let restarted = Server::start(dir.path(), &args);
+    let body = restarted
+        .expect(&[up, r#"ai_recovered_tokens_total{agent="codex"} 0"#])
+        .await;
+    assert!(!body.contains(total));
+    let mut next = first;
+    next["timestamp"] = serde_json::json!(OffsetDateTime::now_utc().format(&Rfc3339).unwrap());
+    next["ordinal"] = serde_json::json!(22);
+    let counts = &mut next["payload"]["info"]["total_token_usage"];
+    counts["output_tokens"] = serde_json::json!(23);
+    counts["total_tokens"] = serde_json::json!(93);
+    append(&file, &format!("{next}\n"));
+    restarted
+        .expect(&[
+            r#"ai_reported_tokens_total{agent="codex",model="unknown"} 13"#,
+            r#"ai_tokens_total{agent="codex",model="unknown",type="output"} 13"#,
+        ])
+        .await;
+}
