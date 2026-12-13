@@ -87,13 +87,18 @@ Separate authenticated HTTP/protobuf receivers tested the native [Claude sums](h
 
 **Corrected replay at `fef2362`.** The [first Codex response rule](metrics.md#first-codex-response) credited the unmodified file once in an empty history store. Verification returned 17,024 tokens and a second import read zero rows. For live checks, local copies of all three inputs had only their observation timestamps advanced past startup. All five destinations matched all supported classes. Copying both session files and repeating the agy transcript within the same conversation added zero. A separate [synthetic example](../tests/common/codex.rs) added exactly 80 once at each destination.
 
+**Fresh Codex check at `496bdf1`.** A second authorized Codex 0.177.4 exec turn wrote a single snapshot into an empty watched root. The CLI completion and running counts agreed on 15,606 input and 5 output with zero cached and reasoning tokens. The raw scrape, Prometheus, both Grafana stat queries and both decoded Collector streams showed the same breakdown and a separate reported total of 15,611. The independent native receiver matched the inclusive counts and total, with 159 of 165 points rejected across the full metrics batch. Token health stayed up.
+
+An exact copy left one session, one turn, zero recovered tokens and unchanged live counts. It triggered one [`out_of_order` exclusion](metrics.md#reader-health-and-accounting-quality). The copied model context was 1.631 seconds older than the saved token observation. Omitting that context removed the exclusion. Replaying only the header and context reproduced it. The original fresh write had no exclusions. Importing both files into a new history store accepted one event and one repeat, verified 15,611 tokens and read zero rows on the next import.
+
 | First matching observation in seconds | Raw scrape | Prometheus via Alloy | Grafana panel query | OTLP/HTTP | OTLP/gRPC |
 |---|---:|---:|---:|---:|---:|
 | Claude original | 0.51 | 1.73 | 1.73 | 0.53 | 0.53 |
 | Antigravity original | 2.85 | 3.77 | 3.77 | 3.09 | 3.09 |
 | Codex corrected replay | 0.68 | 1.63 | 1.63 | 1.11 | 1.11 |
+| Codex fresh after fix | 0.30 | 0.83 | 0.83 | 0.83 | 0.83 |
 
-Original timings start at the source timestamp, which had only whole seconds for agy. Replay timing starts immediately before the file write. These single observations include polling and sequential readback. The Grafana check used the provisioned classified-token panel query. Each Collector pipeline decoded cumulative monotonic token sums separately. Browser refresh, a fresh post-fix Codex turn, multi-turn sessions and other versions remain untested in this run.
+Fresh turn timings start at the source timestamp, which had only whole seconds for agy. Replay timing starts immediately before the file write. These single observations include polling and sequential readback. The Grafana check used the provisioned classified-token panel query and, for the fresh Codex check, the reported-total panel query as well. Each Collector pipeline decoded cumulative monotonic token sums separately. Browser refresh, multi-turn sessions and other versions remain untested in this run.
 
 Keep the native readers. The [reader trials](../trials/parser-comparison/README.md) found a smaller append read for native Claude, inherited totals in the per-file Codex probe and coverage of an agy SQLite format outside the transcript reader. Reconsider Tokscale for that database if needed. This run used no third-party parser on private records.
 
