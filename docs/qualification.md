@@ -1,6 +1,6 @@
 # Private candidate measurements
 
-The synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The separate provider check is identified explicitly. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
+The synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The [installed CLI checks](#installed-cli-checks) and [earlier Antigravity check](#antigravity-cli-provider-check) used real clients. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
 
 ## Retention lookup
 
@@ -72,6 +72,30 @@ The importer now awaits rollback on an empty pass and waits for the SQLite worke
 On Linux amd64 with Rust 1.100.1, the [path check](../SECURITY.md#build-path-privacy) rejected the previous local release executables. At `306d13b` it accepted the default release build and the amd64 and arm64 musl packages. The native and Docker bytes matched on both architectures. The cross-built arm64 demo ran under QEMU. Compiled C dependencies can retain paths in debug symbols. Keep debug builds out of distribution.
 
 The [live regression](../tests/live.rs) used synthetic rows larger than two input buffers. Before the change, two content rows marked token collection unhealthy. The revised reader counted the rows without decoding their bodies. An oversized usage event and an unknown event still triggered two errors. A subsequent valid snapshot recovered the reader and contributed exactly 80 tokens.
+
+## Installed CLI checks
+
+On 2026-12-13, one authorized turn per CLI used a synthetic prompt in an empty project on Linux amd64. Each CLI wrote to a fresh private session directory. The exporter watched the empty roots before each turn. The measurement stack ran in a separate network namespace with Alloy 1.22.0, Prometheus 3.17.0, Grafana 13.4.0 and OpenTelemetry Collector 0.167.0. Only aggregate results are recorded here.
+
+| CLI and mode | Source counts | Original run at `fd7573a` |
+|---|---|---|
+| Claude Code 2.1.346 print mode | Assistant row and final JSON agreed on 2 input, 1,072 cache writes, 0 cache reads and 4 output | All four classes matched at all five destinations |
+| Codex 0.177.4 exec | One snapshot with 17,019 input, 5 output, 0 cached and 0 reasoning. CLI completion agreed. Total 17,024 | Watch detected one session and one turn but treated the only snapshot as a baseline. Native OTLP confirmed the counts |
+| Antigravity CLI 1.5.30 interactive | One completed model planner step with 78 inclusive output | All five destinations matched. The row also contained input and cache fields. Their relationship remains unverified, so the transcript adapter exports only output |
+
+Separate authenticated HTTP/protobuf receivers tested the native [Claude sums](https://code.claude.com/docs/en/monitoring-usage) and [Codex histograms](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/otel/README.md). The native scrapes matched the token counts independently. Receiver counters showed 3 of 7 Claude points and 160 of 166 Codex points rejected. The receiver groups unmapped and invalid points together. Both token features remained healthy. Do not add native and file totals. Provider-native gRPC and Antigravity native OTLP remain unverified.
+
+**Corrected replay at `fef2362`.** The [first Codex response rule](metrics.md#first-codex-response) credited the unmodified file once in an empty history store. Verification returned 17,024 tokens and a second import read zero rows. For live checks, local copies of all three inputs had only their observation timestamps advanced past startup. All five destinations matched all supported classes. Copying both session files and repeating the agy transcript within the same conversation added zero. A separate [synthetic example](../tests/common/codex.rs) added exactly 80 once at each destination.
+
+| First matching observation in seconds | Raw scrape | Prometheus via Alloy | Grafana panel query | OTLP/HTTP | OTLP/gRPC |
+|---|---:|---:|---:|---:|---:|
+| Claude original | 0.51 | 1.73 | 1.73 | 0.53 | 0.53 |
+| Antigravity original | 2.85 | 3.77 | 3.77 | 3.09 | 3.09 |
+| Codex corrected replay | 0.68 | 1.63 | 1.63 | 1.11 | 1.11 |
+
+Original timings start at the source timestamp, which had only whole seconds for agy. Replay timing starts immediately before the file write. These single observations include polling and sequential readback. The Grafana check used the provisioned classified-token panel query. Each Collector pipeline decoded cumulative monotonic token sums separately. Browser refresh, a fresh post-fix Codex turn, multi-turn sessions and other versions remain untested in this run.
+
+Keep the native readers. The [reader trials](../trials/parser-comparison/README.md) found a smaller append read for native Claude, inherited totals in the per-file Codex probe and coverage of an agy SQLite format outside the transcript reader. Reconsider Tokscale for that database if needed. This run used no third-party parser on private records.
 
 ## Antigravity CLI provider check
 
