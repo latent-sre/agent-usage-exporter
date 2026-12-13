@@ -4,7 +4,7 @@
 
 The checklist distinguishes the private candidate from provider-account and publication gates. [Qualification evidence](qualification.md) records the tested builds, environment and observed results. Start with the [synthetic month](../examples/README.md#try-the-synthetic-month), [live workflow](preview.md) or [historical reports](history.md).
 
-**Current scope.** The initial private candidate merged in [PR #5](https://github.com/latent-sre/agent-usage-exporter/pull/5). Use a [separate PR for each follow-up section](../CONTRIBUTING.md#branches-and-pull-requests) and synthetic fixtures in the repository and CI. The [installed CLI checks](qualification.md#installed-cli-checks) used one approved turn per provider. Further quota-consuming trials and publication remain deferred. The license, public identity and security contact are open.
+**Current scope.** The initial private candidate merged in [PR #5](https://github.com/latent-sre/agent-usage-exporter/pull/5). Use a [separate PR for each follow-up section](../CONTRIBUTING.md#branches-and-pull-requests) and synthetic fixtures in the repository and CI. The [installed CLI checks](qualification.md#installed-cli-checks) included a second approved Codex turn after the fix. Further quota-consuming trials and publication remain deferred. The license, public identity and security contact are open.
 
 **PR #5 review checks.** The [history suite](../tests/history.rs) covers unchanged Codex snapshots at an attribution boundary and [migration](history.md#recovery-commands) of overlapping replica intervals, including retries, rollback and the first hybrid delivery after restoring the same installation. It also checks for missing revisions, changed report timestamps, copies with different aliases and stale snapshots with different fields. The [live suite](../tests/live.rs) checks quota updates within one second and feature recovery while idle. The [dashboard test](../examples/README.md) checks that a partial Claude request hides the cache share after a complete one.
 
@@ -25,7 +25,7 @@ The checklist distinguishes the private candidate from provider-account and publ
 - [x] Verify one fresh Antigravity CLI turn from the transcript through Grafana. Separately verify the headless result through both exporter OTLP transports and suppress a duplicate. See the [provider check](qualification.md#antigravity-cli-provider-check).
 - [x] Check a fresh Codex turn and interactive Antigravity with the [installed clients](qualification.md#installed-cli-checks). Compare native and file signals independently. The Codex check exposed a missed first response. Corrected history and timestamp-adjusted watch replay matched the original counts.
 - [x] Evaluate Tokscale per provider against the [reader selection criteria](decisions.md). Retain native readers for the tested file formats. Keep [experimental results](../trials/parser-comparison/README.md) separate.
-- [ ] Confirm the corrected Codex watch path during a newly authorized turn. The replay establishes delivery from a file without exercising the timing of a new CLI write.
+- [x] Confirm the corrected watch path during a [fresh Codex turn](qualification.md#installed-cli-checks). The first response matched across the CLI, file, native receiver, scrape, Prometheus, Grafana and both OTLP outputs. A copied session added no usage.
 
 ## 2. Make export reliable and diagnosable
 
