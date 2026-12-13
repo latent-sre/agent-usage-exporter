@@ -356,6 +356,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     });
     println!("http://{addr}/metrics");
     let mut next_discovery = std::time::Instant::now();
+    let mut recovering = true;
     loop {
         if std::time::Instant::now() >= next_discovery {
             for dir in &mut directories {
@@ -365,11 +366,19 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 std::time::Instant::now() + Duration::from_millis(args.poll_ms.max(1000));
         }
         let mut busy = false;
+        let mut more_recovery = false;
         let mut usable = true;
         for agent in [Agent::Claude, Agent::Codex, Agent::Agy] {
             let directory = directories.iter_mut().find(|d| d.agent == agent);
             let mut enabled = directory.is_some();
             let mut healthy = directory.as_ref().is_none_or(|d| d.healthy);
+            // Hold newly copied sources while earlier checkpoints advance.
+            // An unreadable source cannot indefinitely stall other readers.
+            let resume_first = recovering
+                && (sources.iter().any(|s| s.agent() == agent && s.resuming())
+                    || directory
+                        .as_ref()
+                        .is_some_and(|d| d.sources.values().any(Source::resuming)));
             let watched = directory.into_iter().flat_map(|d| d.sources.values_mut());
             let mut valid = true;
             let mut discovered = 0;
@@ -382,6 +391,12 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 enabled = true;
                 // Discovery describes the selected set even if a poll fails.
                 discovered += 1;
+                if resume_first && !source.resuming() {
+                    tracked += u64::from(source.tracked());
+                    busy = true;
+                    healthy = false;
+                    continue;
+                }
                 match source
                     .poll(&mut state, &metrics, native != Some(agent))
                     .await
@@ -389,6 +404,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                     Ok(ready) => {
                         valid &= source.valid();
                         busy |= !ready;
+                        more_recovery |= !ready && source.resuming();
                         healthy &= ready
                     }
                     Err(_) => {
@@ -409,6 +425,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 )
             }
         }
+        recovering &= more_recovery;
         ready.store(usable, Ordering::Relaxed);
         tokio::select! {
         _=tokio::signal::ctrl_c()=>break,

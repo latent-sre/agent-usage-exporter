@@ -136,6 +136,28 @@
       "targets": [{"refId": "A", "expr": "ai_quota_available", "instant": true, "range": false, "legendFormat": "{{agent}} · {{bucket}}"}],
       "options": {"graphMode": "none", "textMode": "value_and_name"},
       "fieldConfig": {"defaults": {"unit": "short", "noValue": "Unknown", "decimals": 0}}
+    },
+    {
+      "id": 31,
+      "type": "stat",
+      "title": "Recovered tokens at restart",
+      "description": "New usage recovered from files after a saved checkpoint. Excluded from live usage and rates. A zero does not prove full coverage.",
+      "gridPos": {"x": 0, "y": 40, "w": 12, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_recovered_tokens_total", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "short", "noValue": "Unknown", "decimals": 0}}
+    },
+    {
+      "id": 32,
+      "type": "stat",
+      "title": "Restart recovery by result",
+      "description": "Unique usage records since the previous file checkpoint. Undated and out-of-window records contribute no recovered tokens.",
+      "gridPos": {"x": 12, "y": 40, "w": 12, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_collector_recovery_records_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{result}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "short", "noValue": "Unknown", "decimals": 0}}
     }
   ]
 }
