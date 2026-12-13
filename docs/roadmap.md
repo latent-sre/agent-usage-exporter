@@ -84,6 +84,8 @@ The [private build workflow](../CONTRIBUTING.md#verification-and-private-deliver
 - [x] Build Linux amd64 and arm64 private binaries and container archives from the same executable per architecture. The `7c3a77f` [root filesystem checks](qualification.md#privacy-and-upgrade-checks) verified clean startup, offline demo and live stack parity. [Service and upgrade examples](preview.md#service-and-upgrade-checks) are provided. Native arm64, Docker runtime and installed services require separate qualification.
 - [ ] Publish checksums, signed artifacts, a software bill of materials and dependency and license review. Record the public name, license, security contact and supported platforms before publication.
 - [x] Record [resource and scale measurements](qualification.md). At `59ceeb0` all modes agreed on 1,132,462,080 tokens across 1,048,576 events and 10 GiB. A fresh process reached reader up in 689 ms on the smaller live fixture. The 400 concurrent-load scrapes had a p95 of 2.14 ms. A separate paired trial at `2396169` cut the time to append 5,100 rows with a million pending revisions. No cold OS cache or WAN claim is made.
+- [x] Exercise the [watch service template](../examples/systemd/README.md) with isolated systemd verification, offline enable and disable and a [three-minute synthetic outage](../examples/systemd/README.md#measured-behavior). The [stack check](../examples/README.md#health-and-freshness) observed source and token health falling and recovering in Grafana.
+- [ ] After an authorized installation, verify the watch instance through a real logout and an approved reboot, including the first pre-login scrape. The isolated exercise cannot establish host startup or mount behavior.
 
 ### Initial packaging and resource observations
 
