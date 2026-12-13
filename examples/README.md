@@ -24,6 +24,12 @@ The exporter runs from a private TOML file. The direct check and Alloy use a tem
 
 Run with `--native codex` or `--native codex --alloy` for the alternative histogram fixture. Six synthetic Codex histograms advance from one to three observations. Their sums add 1,000 inclusive input and 80 inclusive output. The reported total rises independently by 1,080. The native subtotal panel should show 600 cache reads, zero cache writes and 30 reasoning tokens. This variant skips the warm-up token and the total-only interval. The matching Codex file still supplies turns, sessions and quota.
 
+### Health and freshness
+
+Compare source availability, token collection health, the last successful scan and the age of dated usage. A working reader can be quiet or lack any timestamped events. A source can also be readable while the token format fails validation. Check scrape health separately if the entire exporter disappears.
+
+In automated mode the stack check temporarily removes the synthetic agy input and verifies availability and token health falling to zero and recovering to one. It checks the successful scan ages and confirms that undated agy activity produces no event-age series. The [system service exercise](systemd/README.md) extends the outage and measures resource use without restarting a host.
+
 ### Offline failure exercise
 
 On Linux with Bubblewrap, Python 3 and unprivileged network namespaces available, run `python3 examples/offline.py` after a release build. The harness exposes the binary, test script and system tools with no home directory, credentials or outside network. It fills a separate 1 MiB tmpfs, checks failure before credit, frees space and expects one +80. After killing the process it checks the scrape, diagnostics and remaining database files for the synthetic marker.
