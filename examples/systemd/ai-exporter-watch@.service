@@ -1,0 +1,25 @@
+[Unit]
+Description=Local coding agent usage exporter for %i
+RequiresMountsFor=/home/%i/.config/ai-exporter /home/%i/.local/state/ai-exporter
+
+[Service]
+User=%i
+ExecCondition=/bin/sh -c 'test "$$(/usr/bin/id -u)" -gt 0'
+ExecStart=/usr/local/bin/ai-exporter serve --config /home/%i/.config/ai-exporter/exporter.toml
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+# Add only the selected session roots with BindReadOnlyPaths in an instance drop-in.
+BindReadOnlyPaths=/home/%i/.config/ai-exporter
+BindPaths=/home/%i/.local/state/ai-exporter
+ReadWritePaths=/home/%i/.local/state/ai-exporter
+RestrictAddressFamilies=AF_UNIX AF_INET
+
+[Install]
+WantedBy=multi-user.target

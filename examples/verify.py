@@ -458,6 +458,30 @@ codex = "codex"
         ("codex", "primary", "local", "weekly"): 0.35,
         ("codex", "secondary", "local", "five_hour"): 0.75,
     }, ("agent", "bucket", "scope", "window"), gauge=True)
+    def by_agent(panel):
+        return {f["schema"]["fields"][-1]["labels"]["agent"]: f["data"]["values"][-1][-1]
+                for f in frames(queries[panel]) if f["data"]["values"] and f["data"]["values"][-1]}
+
+    def health(agy):
+        expected = {"claude": 1, "codex": 1, "agy": agy}
+        check(2, "ai_collector_up", {(agent,): v for agent, v in expected.items()},
+              ("agent",), gauge=True)
+        wait(lambda: by_agent(41) == expected, "token health panel")
+
+    health(1)
+    # Quiet scans stay current. Undated agy usage must not invent an event age.
+    scans = by_agent(4)
+    assert set(scans) == {"agy", "codex", "claude"} and all(0 <= v < 60 for v in scans.values())
+    events = by_agent(42)
+    assert "agy" not in events and 0 <= events["claude"] < 120
+    if not args.hold:
+        unavailable = sources[2].rename(work / "unavailable")
+        try:
+            health(0)
+        finally:
+            unavailable.rename(sources[2])
+        health(1)
+
     check(12, "ai_estimated_cost_usd", {("claude", "demo", kind): n for kind, n in
                                         [("input", 0.001), ("output", 0.001),
                                          ("cache_read", 0.00015), ("cache_write", 0.0001)]})
