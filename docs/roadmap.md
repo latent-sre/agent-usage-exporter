@@ -26,6 +26,7 @@ The checklist distinguishes the private candidate from provider-account and publ
 - [x] Check a fresh Codex turn and interactive Antigravity with the [installed clients](qualification.md#installed-cli-checks). Compare native and file signals independently. The Codex check exposed a missed first response. Corrected history and timestamp-adjusted watch replay matched the original counts.
 - [x] Evaluate Tokscale per provider against the [reader selection criteria](decisions.md). Retain native readers for the tested file formats. Keep [experimental results](../trials/parser-comparison/README.md) separate.
 - [x] Confirm the corrected watch path during a [fresh Codex turn](qualification.md#installed-cli-checks). The first response matched across the CLI, file, native receiver, scrape, Prometheus, Grafana and both OTLP outputs. A copied session added no usage.
+- [x] Check [Codex first-response safeguards](metrics.md#first-codex-response) against malformed repeated headers, inherited subagent records and stale model context. The [history regressions](../tests/history/codex.rs) also cover contradictory adjacent intervals in both file orders. The [live quota test](../tests/live/watch.rs) exercises the fork and subagent boundaries together.
 
 ## 2. Make export reliable and diagnosable
 

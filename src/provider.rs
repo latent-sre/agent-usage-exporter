@@ -107,6 +107,8 @@ pub struct Context {
     fork: bool,
     #[serde(default)]
     child_after: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subagent_start: Option<u64>,
     #[serde(default)]
     pub version: Option<String>,
 }
@@ -249,11 +251,18 @@ pub fn observed(row: &[u8]) -> Option<OffsetDateTime> {
 }
 
 impl Context {
-    pub fn allows_quota(&self, ordinal: Option<u64>) -> bool {
-        !self.fork
+    // A fork header occupies the cutoff ordinal. A subagent's first own
+    // record is at its boundary, so that boundary is inclusive.
+    fn owns_ordinal(&self, ordinal: Option<u64>) -> bool {
+        self.child_after
+            .is_none_or(|end| ordinal.is_some_and(|n| n > end))
             && self
-                .child_after
-                .is_none_or(|end| ordinal.is_some_and(|n| n > end))
+                .subagent_start
+                .is_none_or(|start| ordinal.is_some_and(|n| n >= start))
+    }
+
+    pub fn allows_quota(&self, ordinal: Option<u64>) -> bool {
+        !self.fork && self.owns_ordinal(ordinal)
     }
 
     pub fn resume_history(&mut self, latest: Baseline) {
@@ -279,7 +288,9 @@ impl Context {
         if agent == Agent::Agy && scope.is_none() {
             return headless(secret, row);
         }
-        let header: Header = decode(row)?;
+        // A malformed envelope (e.g. a numeric timestamp) can hide a
+        // repeated session header before we can even inspect its kind.
+        let header: Header = decode(row).inspect_err(|_| self.root_started = None)?;
         if agent == Agent::Codex && header.kind == "session_meta" {
             // A second header may change the inherited history before the
             // first snapshot, even if its timestamp or payload fails validation.
@@ -373,6 +384,7 @@ impl Context {
         struct Payload {
             session_id: Option<String>,
             parent_thread_id: Option<serde::de::IgnoredAny>,
+            subagent_history_start_ordinal: Option<u64>,
             attached_thread: Option<bool>,
             history_mode: Option<String>,
             history_base: Option<HistoryBase>,
@@ -401,11 +413,7 @@ impl Context {
         {
             return Ok(Record::Ignore);
         }
-        if kind != "session_meta"
-            && self
-                .child_after
-                .is_some_and(|cutoff| ordinal.is_none_or(|n| n <= cutoff))
-        {
+        if kind != "session_meta" && !self.owns_ordinal(ordinal) {
             return Err(Failure::Excluded(Exclusion::AmbiguousInheritance));
         }
         match kind {
@@ -419,6 +427,7 @@ impl Context {
                     && p.forked_from_id.is_none()
                     && p.forked_from_ordinal_exclusive.is_none()
                     && p.history_base.is_none()
+                    && p.subagent_history_start_ordinal.is_none()
                     && p.parent_thread_id.is_none()
                     && !p.attached_thread.unwrap_or(false);
                 if self.session.is_some() && self.session != Some(session) {
@@ -451,6 +460,7 @@ impl Context {
                             .filter(|_| root)
                             .map(|t| (t.unix_timestamp(), t.nanosecond())),
                         child_after,
+                        subagent_start: p.subagent_history_start_ordinal,
                         fork: unresolved,
                         ..Self::default()
                     };
@@ -464,7 +474,9 @@ impl Context {
                             .then(|| key(secret, &[b"session-start", &session])),
                     });
                 }
-                self.fork |= unresolved || self.child_after != child_after;
+                self.fork |= unresolved
+                    || self.child_after != child_after
+                    || self.subagent_start != p.subagent_history_start_ordinal;
                 return Ok(Record::Ignore);
             }
             "turn_context" => {
@@ -478,6 +490,7 @@ impl Context {
                         return Err(Failure::Excluded(Exclusion::FutureTimestamp));
                     }
                     if self.model_at.is_some_and(stale)
+                        || self.root_started.is_some_and(stale)
                         || self.previous.and_then(|b| b.timestamp()).is_some_and(stale)
                     {
                         return Err(Failure::Excluded(Exclusion::OutOfOrder));

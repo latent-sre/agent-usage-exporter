@@ -77,7 +77,7 @@ async fn copied_quota_prefix_neither_breaks_nor_repairs_live_health() {
 }
 
 #[tokio::test]
-async fn quota_respects_codex_fork_boundaries() {
+async fn quota_respects_codex_fork_and_subagent_boundaries() {
     let dir = tempdir().unwrap();
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let unknown = r#"{"type":"session_meta","payload":{"id":"child","forked_from_id":"parent"}}"#;
@@ -97,10 +97,15 @@ async fn quota_respects_codex_fork_boundaries() {
     .unwrap();
     let path = dir.path().join("qualified.jsonl");
     fs::write(&path, format!("{paginated}\n{}", point(40, 60))).unwrap();
+    let mut child: serde_json::Value = serde_json::from_str(paginated).unwrap();
+    child["payload"]["id"] = serde_json::json!("subagent");
+    child["payload"]["subagent_history_start_ordinal"] = serde_json::json!(44);
+    let subagent = dir.path().join("subagent.jsonl");
+    fs::write(&subagent, format!("{child}\n{}", point(43, 50))).unwrap();
     let server = Server::start(dir.path(), &["--codex-root", ".", "--codex-quota"]);
     let body = server
         .expect(&[
-            r#"ai_collector_records_processed_total{agent="codex"} 4"#,
+            r#"ai_collector_records_processed_total{agent="codex"} 6"#,
             r#"ai_collector_accounting_discrepancies_total{agent="codex"} 0"#,
         ])
         .await;
