@@ -56,19 +56,21 @@ fn failed_join_preserves_both_history_checkpoints() {
 
 #[test]
 fn undated_snapshot_preserves_order_but_never_supplies_a_dated_start() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    let mut undated = point(1, 110);
-    undated["timestamp"] = Value::Null;
-    let mut snapshots = vec![point(1, 100), undated];
-    segment(root, "session", &snapshots);
-    let args = ["import", "--codex", "session", "--since", "2026-01-01"];
-    run(root, &[], &args);
-    snapshots.extend([point(0, 120), point(2, 200), point(3, 230)]);
-    segment(root, "session", &snapshots);
-    let result = run(root, &[], &args);
-    assert_eq!(result["outside_window"], 1);
-    assert_eq!(run(root, &[], &["verify"])["tokens"], 30);
+    for intermediate in [100, 110] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let mut undated = point(1, intermediate);
+        undated["timestamp"] = Value::Null;
+        let mut snapshots = vec![point(1, 100), undated];
+        segment(root, "session", &snapshots);
+        let args = ["import", "--codex", "session", "--since", "2026-01-01"];
+        run(root, &[], &args);
+        snapshots.extend([point(0, 120), point(2, 200), point(3, 230)]);
+        segment(root, "session", &snapshots);
+        let result = run(root, &[], &args);
+        assert_eq!(result["outside_window"], 1);
+        assert_eq!(run(root, &[], &["verify"])["tokens"], 30);
+    }
 }
 
 #[test]
@@ -266,4 +268,104 @@ fn contiguous_copies_keep_coverage_in_every_file_order() {
         assert_eq!(copy["conflicts"], 0);
         assert_eq!(copy["repeats"], 1);
     }
+}
+
+fn breakdown(second: u8, total: u64, output: u64) -> Value {
+    let mut row = point(second, total);
+    row["payload"]["info"]["total_token_usage"]["output_tokens"] = json!(output);
+    row
+}
+
+#[test]
+fn same_total_different_breakdown_is_a_conflict_in_both_orders() {
+    for (a, b) in [(20, 30), (30, 20)] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        for (file, n) in [("original", a), ("same", a), ("changed", b)] {
+            segment(root, file, &[breakdown(1, 100, n), breakdown(2, 180, 80)]);
+            let result = run(root, &[], &["import", "--codex", file]);
+            if file == "same" {
+                assert_eq!(result["repeats"], 1);
+            }
+            if file == "changed" {
+                assert_eq!(result["conflicts"], 1);
+            }
+        }
+        let r = run(root, &[], &["report"]);
+        assert_eq!(r["total"]["tokens"], 0);
+        assert_eq!(r["conflicts"], 1);
+        assert_eq!(r["coverage"], "partial");
+        assert_eq!(run(root, &[], &["verify"])["conflicts"], 1);
+    }
+}
+
+#[test]
+fn combined_and_split_copies_flag_inconsistent_known_subtotals() {
+    for split_first in [true, false] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let split = [
+            breakdown(1, 100, 20),
+            breakdown(2, 150, 60),
+            breakdown(3, 180, 80),
+        ];
+        let combined = [breakdown(1, 100, 30), breakdown(3, 180, 80)];
+        let (first, second) = if split_first {
+            (&split[..], &combined[..])
+        } else {
+            (&combined[..], &split[..])
+        };
+        segment(root, "source", first);
+        segment(root, "copy", second);
+        run(root, &[], &["import", "--codex", "source"]);
+        let copy = run(root, &[], &["import", "--codex", "copy"]);
+        assert_eq!(copy["conflicts"], 1);
+        let r = run(root, &[], &["report"]);
+        assert_eq!(r["coverage"], "partial");
+        assert_eq!(r["total"]["tokens"], 80);
+    }
+}
+
+#[test]
+fn changed_breakdown_at_the_shared_endpoint_preserves_the_next_baseline() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    segment(
+        root,
+        "first",
+        &[breakdown(1, 100, 20), breakdown(2, 180, 80)],
+    );
+    run(root, &[], &["import", "--codex", "first"]);
+    segment(
+        root,
+        "second",
+        &[
+            breakdown(1, 100, 20),
+            breakdown(2, 180, 70),
+            breakdown(3, 200, 90),
+        ],
+    );
+    let summary = run(root, &[], &["import", "--codex", "second"]);
+    assert_eq!(summary["conflicts"], 1);
+    let report = run(root, &[], &["report"]);
+    assert_eq!(report["total"]["tokens"], 20);
+    assert_eq!(report["total"]["quantities"]["output_inclusive"], 10);
+}
+
+#[test]
+fn split_copy_cannot_assign_more_reasoning_than_the_entire_interval() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let point = |second, total, output, reasoning| {
+        let mut row = breakdown(second, total, output);
+        row["payload"]["info"]["total_token_usage"]["reasoning_output_tokens"] = json!(reasoning);
+        row
+    };
+    let start = point(1, 100, 20, 0);
+    segment(root, "first", &[start.clone(), point(3, 180, 80, 10)]);
+    run(root, &[], &["import", "--codex", "first"]);
+    segment(root, "copy", &[start, point(2, 150, 60, 20)]);
+    let summary = run(root, &[], &["import", "--codex", "copy"]);
+    assert_eq!(summary["conflicts"], 1);
+    assert_eq!(run(root, &[], &["report"])["coverage"], "partial");
 }

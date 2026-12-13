@@ -74,21 +74,49 @@ pub(super) async fn cross_basis_overlap(
 }
 
 pub(super) enum Coverage {
-    New,
+    // Send new intervals and exact matches through the same revision checks.
+    Compare,
     Reserved,
-    Partial,
+    Conflict,
 }
 
-// Follow consecutive reservations by their indexed right endpoints. A copy
-// can split one interval into many or combine several adjacent intervals.
-// Only a gap leaves the accounting date or token breakdown uncertain.
-pub(super) async fn coverage(db: &mut AnyConnection, scope: &str, span: &Span) -> Result<Coverage> {
+// Adjacent copies may split or combine observations. At every shared
+// boundary, the corresponding cumulative coordinates must agree. Between
+// boundaries they must remain monotonic.
+fn inconsistent(a: &Span, b: &Span) -> bool {
+    fn disagrees(x: i64, y: i64, u: i64, v: i64) -> bool {
+        match x.cmp(&y) {
+            std::cmp::Ordering::Less => u > v,
+            std::cmp::Ordering::Equal => u != v,
+            std::cmp::Ordering::Greater => u < v,
+        }
+    }
+    ranges(a).any(|(basis, lo, hi)| {
+        ranges(b).any(|(other, start, end)| {
+            basis == other
+                && (disagrees(a.start, b.start, lo, start) || disagrees(a.end, b.end, hi, end))
+        })
+    })
+}
+
+// Follow consecutive reservations by their indexed right endpoints. A
+// reservation prevents another credit, but cannot establish equality by itself.
+pub(super) async fn coverage(
+    db: &mut AnyConnection,
+    scope: &str,
+    span: &Span,
+    tokens: &super::Tokens,
+) -> Result<Coverage> {
     let session = hex(span.session);
     let mut cursor = span.start;
+    let mut aligned = true;
+    let mut subtotals = [Some(0u64); 7];
     loop {
-        let next: Option<(i64, i64)> = sqlx::query_as(
-            "SELECT begin_at,finish FROM aue_spans WHERE scope=$1 AND session_id=$2
-             AND basis=$3 AND finish>$4 ORDER BY finish LIMIT 1",
+        let next: Option<(i64, i64, i64, String)> = sqlx::query_as(
+            "SELECT s.begin_at,s.finish,e.revision,e.payload FROM aue_spans s
+             JOIN aue_events e ON e.scope=s.scope AND e.event_id=s.event_id
+             WHERE s.scope=$1 AND s.session_id=$2 AND s.basis=$3 AND s.finish>$4
+             ORDER BY s.finish LIMIT 1",
         )
         .bind(scope)
         .bind(&session)
@@ -96,16 +124,51 @@ pub(super) async fn coverage(db: &mut AnyConnection, scope: &str, span: &Span) -
         .bind(cursor)
         .fetch_optional(&mut *db)
         .await?;
-        match next {
-            Some((begin, end)) if begin <= cursor => {
-                if end >= span.end {
-                    return Ok(Coverage::Reserved);
-                }
-                cursor = end;
-            }
-            _ if cursor != span.start => return Ok(Coverage::Partial),
-            Some((begin, _)) if begin < span.end => return Ok(Coverage::Partial),
-            _ => return Ok(Coverage::New),
+        let Some((begin, end, rev, payload)) = next.filter(|(begin, ..)| *begin < span.end) else {
+            return Ok(if cursor == span.start {
+                Coverage::Compare
+            } else {
+                Coverage::Conflict
+            });
+        };
+        if begin > cursor {
+            return Ok(Coverage::Conflict);
         }
+        if begin == span.start && end == span.end {
+            return Ok(Coverage::Compare);
+        }
+        let fact: Fact = serde_json::from_str(&payload)?;
+        // Corrections can replace the original breakdown. Deletions retain
+        // only interval evidence. Neither is a source for class arithmetic.
+        if rev == 1 && !fact.deleted {
+            if let Some(prior) = fact.span.as_ref()
+                && inconsistent(span, prior)
+            {
+                return Ok(Coverage::Conflict);
+            }
+            for (sum, (_, n)) in subtotals.iter_mut().zip(fact.tokens.classified()) {
+                *sum = sum.zip(n).and_then(|(a, b)| a.checked_add(b));
+            }
+        } else {
+            subtotals.fill(None);
+        }
+        aligned &= begin == cursor;
+        if end >= span.end {
+            // The whole must match a known sum. A subset cannot contain
+            // more of a known class than the enclosing reservations.
+            aligned &= end == span.end;
+            if subtotals
+                .into_iter()
+                .zip(tokens.classified())
+                .any(|(sum, (_, n))| {
+                    sum.zip(n)
+                        .is_some_and(|(a, b)| b > a || (aligned && b != a))
+                })
+            {
+                return Ok(Coverage::Conflict);
+            }
+            return Ok(Coverage::Reserved);
+        }
+        cursor = end;
     }
 }

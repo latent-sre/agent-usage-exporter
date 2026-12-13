@@ -110,23 +110,30 @@ async fn verify_spans(
                 return Err("overlapping interval guards".into());
             }
             let credited = conflict == Some(0) && deleted == Some(0);
-            let matches = |payload: &str| -> Result<bool> {
-                let fact: Fact = serde_json::from_str(payload)?;
-                Ok(fact
-                    .span
+            let matches = |fact: &Fact| {
+                fact.span
                     .iter()
                     .chain(fact.retained.iter().flatten())
                     .any(|span| {
                         session == hex(span.session)
                             && (basis, start, end) == (span.basis, span.start, span.end)
-                    }))
+                    })
             };
-            if matches(&payload.ok_or("orphan guard")?)? {
-                active += u64::from(credited);
-            } else {
+            let current: Fact = serde_json::from_str(&payload.ok_or("orphan guard")?)?;
+            if credited
+                && current.span.as_ref().is_some_and(|span| {
+                    session == hex(span.session)
+                        && basis == span.basis
+                        && end >= span.end
+                        && start <= span.start
+                })
+            {
+                active += 1;
+            }
+            if !matches(&current) {
                 // A correction can switch cumulative basis. Preserve the old
                 // reservation only with evidence from a verified revision.
-                // It never satisfies the required active guard count.
+                // A wider historical guard can also cover a narrower correction.
                 use tokio_stream::StreamExt;
                 let mut history = sqlx::query_scalar::<_, String>(
                     "SELECT payload FROM aue_revisions WHERE scope=$1 AND event_id=$2",
@@ -136,7 +143,7 @@ async fn verify_spans(
                 .fetch(&mut *tx);
                 loop {
                     let prior = history.next().await.ok_or("invalid retained guard")??;
-                    if matches(&prior)? {
+                    if matches(&serde_json::from_str(&prior)?) {
                         break;
                     }
                 }
@@ -189,18 +196,12 @@ async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<M
             }
             if row.0 != after.0 {
                 distinct += 1;
-                // A compacted suppression explicitly names every reservation
-                // it kept. A peer with prior history may have a different set.
-                if fact.deleted
-                    && selected == revision
-                    && row.2 == winner
-                    && let Some(retained) = &fact.retained
-                {
-                    for span in retained {
-                        if !reserved(tx, scope, &row.0, span).await? {
-                            return Err("missing retained guard".into());
-                        }
-                    }
+            }
+            // Every revision can commit a reservation, even a correction
+            // or a competing tombstone that did not win the projection.
+            for span in fact.retained.iter().flatten() {
+                if !covered(tx, scope, &row.0, span).await? {
+                    return Err("missing retained guard".into());
                 }
             }
             checksum.update(row.2.as_bytes());
@@ -380,10 +381,11 @@ async fn copy_scope(
 ) -> Result<()> {
     let mut after = (String::new(), 0i64, String::new());
     loop {
-        let rows: Vec<(String, i64, String, String, i64, i64)> = sqlx::query_as(
-            "SELECT r.event_id,r.revision,r.digest,r.payload,r.observed,COALESCE(e.conflicted,-1)
-             FROM aue_revisions r LEFT JOIN aue_events e
-               ON (e.scope,e.event_id,e.revision,e.digest)=(r.scope,r.event_id,r.revision,r.digest)
+        let rows: Vec<(String, i64, String, String, i64, i64, i64)> = sqlx::query_as(
+            "SELECT r.event_id,r.revision,r.digest,r.payload,r.observed,
+                CASE WHEN (e.revision,e.digest)=(r.revision,r.digest) THEN e.conflicted ELSE -1 END,e.deleted
+             FROM aue_revisions r JOIN aue_events e
+               ON (e.scope,e.event_id)=(r.scope,r.event_id)
              WHERE r.scope=$1 AND (r.event_id,r.revision,r.digest)>($2,$3,$4)
              ORDER BY r.event_id,r.revision,r.digest LIMIT 256",
         )
@@ -396,50 +398,35 @@ async fn copy_scope(
         if rows.is_empty() {
             break;
         }
-        for (id, revision, digest, payload, observed, conflict) in rows {
+        for (id, revision, digest, payload, observed, conflict, suppressed) in rows {
             let row = (id, revision, digest, payload);
             let fact = check_fact(secret, &row)?;
-            // Only a compacted, winning suppression with no earlier
-            // source history authorizes pruning this event on the peer.
-            // Any other divergence still fails the final manifest check.
-            if row.0 != after.0
-                && conflict == 0
-                && fact.deleted
-                && let Some(retained) = &fact.retained
-            {
-                if fact.agent == Agent::Codex {
-                    for old in retained_spans(dest, scope, &row.0).await? {
-                        if !retained.iter().any(|s| {
-                            s.session == old.session
-                                && s.basis == old.basis
-                                && s.start <= old.start
-                                && s.end >= old.end
-                        }) {
-                            return Err("migration would discard a reservation".into());
-                        }
+            // Inspect the whole suppressed event once. An earlier
+            // tombstone may precede the winner by many rows or pages.
+            if row.0 != after.0 && suppressed != 0 {
+                let from = evidence(source, scope, secret, &row.0).await?;
+                let to = evidence(dest, scope, secret, &row.0).await?;
+                if from.usage && to.latest > 0 && !to.usage {
+                    return Err("migration would restore pruned usage".into());
+                }
+                for old in &to.spans {
+                    if !covered(source, scope, &row.0, old).await? {
+                        return Err("migration would discard a reservation".into());
                     }
                 }
-                sqlx::query(
-                    "DELETE FROM aue_revisions WHERE scope=$1 AND event_id=$2 AND revision<$3",
-                )
-                .bind(scope)
-                .bind(&row.0)
-                .bind(revision)
-                .execute(&mut *dest)
-                .await?;
+                if !from.usage && from.compaction {
+                    sqlx::query(
+                        "DELETE FROM aue_revisions WHERE scope=$1 AND event_id=$2 AND revision<$3",
+                    )
+                    .bind(scope)
+                    .bind(&row.0)
+                    .bind(revision)
+                    .execute(&mut *dest)
+                    .await?;
+                }
             }
-            // The reverse copy must never rehydrate a compacted peer. If
-            // its suppression is the oldest remaining revision, leave
-            // earlier history out so the manifest mismatch rolls back.
             sqlx::query(
-                "INSERT INTO aue_revisions SELECT $1,$2,$3,$4,$5,$6
-                 WHERE NOT EXISTS (
-                     SELECT 1 FROM aue_events e WHERE e.scope=$1 AND e.event_id=$2
-                       AND e.deleted=1 AND e.revision>$3 AND NOT EXISTS (
-                         SELECT 1 FROM aue_revisions r WHERE r.scope=e.scope
-                           AND r.event_id=e.event_id AND r.revision<e.revision
-                       )
-                 ) ON CONFLICT DO NOTHING",
+                "INSERT INTO aue_revisions VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
             )
             .bind(scope)
             .bind(&row.0)
@@ -579,31 +566,55 @@ pub struct Retention {
     apply: bool,
 }
 
-async fn reserved(tx: &mut AnyConnection, scope: &str, id: &str, span: &Span) -> Result<bool> {
-    let start: Option<i64> = sqlx::query_scalar(
-        "SELECT begin_at FROM aue_spans WHERE scope=$1 AND session_id=$2
-         AND basis=$3 AND finish=$4 AND event_id=$5",
-    )
-    .bind(scope)
-    .bind(hex(span.session))
-    .bind(span.basis)
-    .bind(span.end)
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    Ok(start == Some(span.start))
+async fn guard_bounds(
+    tx: &mut AnyConnection,
+    scope: &str,
+    id: &str,
+    span: &Span,
+) -> Result<Option<(i64, i64)>> {
+    let next = store::next_guard(tx, scope, span).await?;
+    Ok(next.and_then(|(start, end, owner)| (owner == id).then_some((start, end))))
+}
+
+pub(super) async fn covered(
+    tx: &mut AnyConnection,
+    scope: &str,
+    id: &str,
+    span: &Span,
+) -> Result<bool> {
+    Ok(guard_bounds(tx, scope, id, span)
+        .await?
+        .is_some_and(|(start, end)| start <= span.start && end >= span.end))
+}
+
+#[derive(Default)]
+pub(super) struct Evidence {
+    pub(super) spans: Vec<Span>,
+    latest: i64,
+    usage: bool,
+    project: Option<String>,
+    compaction: bool,
 }
 
 // Copy only coordinates still reserved by this event. Never sign coordinates
 // read solely from aue_spans, or keep usage and annotations as guard evidence.
-async fn retained_spans(tx: &mut AnyConnection, scope: &str, id: &str) -> Result<Vec<Span>> {
+pub(super) async fn evidence(
+    tx: &mut AnyConnection,
+    scope: &str,
+    secret: &Key,
+    id: &str,
+) -> Result<Evidence> {
+    let mut result = Evidence::default();
     let mut retained = std::collections::BTreeMap::new();
     let mut cursor = (0i64, String::new());
     loop {
-        let rows: Vec<(i64, String, String)> = sqlx::query_as(
-            "SELECT revision,digest,payload FROM aue_revisions
-             WHERE scope=$1 AND event_id=$2 AND (revision,digest)>($3,$4)
-             ORDER BY revision,digest LIMIT 256",
+        let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
+            "SELECT r.revision,r.digest,r.payload,
+             CAST(CASE WHEN e.deleted=0 AND e.conflicted=0 THEN 1 ELSE 0 END AS BIGINT)
+             FROM aue_revisions r LEFT JOIN aue_events e
+               ON (e.scope,e.event_id,e.revision,e.digest)=(r.scope,r.event_id,r.revision,r.digest)
+             WHERE r.scope=$1 AND r.event_id=$2 AND (r.revision,r.digest)>($3,$4)
+             ORDER BY r.revision,r.digest LIMIT 256",
         )
         .bind(scope)
         .bind(id)
@@ -614,21 +625,36 @@ async fn retained_spans(tx: &mut AnyConnection, scope: &str, id: &str) -> Result
         if rows.is_empty() {
             break;
         }
-        for (revision, digest, payload) in rows {
-            cursor = (revision, digest);
-            let fact: Fact = serde_json::from_str(&payload)?;
-            for span in fact
+        for (revision, digest, payload, credited) in rows {
+            let row = (id.to_owned(), revision, digest, payload);
+            let fact = check_fact(secret, &row)?;
+            cursor = (revision, row.2);
+            result.latest = revision;
+            if !fact.deleted && !result.usage {
+                result.usage = true;
+                result.project = fact.project;
+            }
+            result.compaction |= fact.deleted && fact.retained.is_some();
+            for (span, required) in fact
                 .span
                 .into_iter()
-                .chain(fact.retained.into_iter().flatten())
+                .map(|span| (span, credited == 1))
+                .chain(fact.retained.into_iter().flatten().map(|span| (span, true)))
             {
-                if reserved(tx, scope, id, &span).await? {
+                let bounds = guard_bounds(tx, scope, id, &span).await?;
+                if required
+                    && !bounds.is_some_and(|(start, end)| start <= span.start && end >= span.end)
+                {
+                    return Err("unprotected prior reservation".into());
+                }
+                if bounds == Some((span.start, span.end)) {
                     retained.insert((span.session, span.basis, span.end), span);
                 }
             }
         }
     }
-    Ok(retained.into_values().collect())
+    result.spans = retained.into_values().collect();
+    Ok(result)
 }
 
 impl Retention {
@@ -655,7 +681,7 @@ impl Retention {
         loop {
             let rows:Vec<(String,i64,String,i64)>=sqlx::query_as(
                 "SELECT e.event_id,e.revision,e.payload,(SELECT COUNT(*) FROM aue_outbox o WHERE o.scope=e.scope AND o.event_id=e.event_id)
-                FROM aue_events e WHERE e.scope=$1 AND e.happened<$2 AND e.deleted=0 AND e.event_id>$3 ORDER BY e.event_id LIMIT 256")
+                FROM aue_events e WHERE e.scope=$1 AND e.happened<$2 AND e.event_id>$3 ORDER BY e.event_id LIMIT 256")
                 .bind(writer.scope).bind(cutoff).bind(&cursor).fetch_all(&mut *writer.tx).await?;
             if rows.is_empty() {
                 break;
@@ -663,9 +689,20 @@ impl Retention {
             for (id, revision, payload, pending) in rows {
                 cursor = id;
                 let mut fact: Fact = serde_json::from_str(&payload)?;
-                if project.is_some() && fact.project != project {
-                    continue;
-                }
+                // Logical deletion clears aliases, but earlier usage still
+                // belongs to its original project until locally pruned.
+                let history = if fact.deleted {
+                    let prior = evidence(&mut writer.tx, writer.scope, &secret, &cursor).await?;
+                    if !prior.usage || (project.is_some() && prior.project != project) {
+                        continue;
+                    }
+                    Some(prior)
+                } else {
+                    if project.is_some() && fact.project != project {
+                        continue;
+                    }
+                    None
+                };
                 if pending > 0 {
                     held += 1;
                     continue;
@@ -675,12 +712,17 @@ impl Retention {
                     fact.suppress();
                     fact.workload = None;
                     fact.span = None;
-                    fact.retained = Some(if fact.agent == Agent::Codex {
-                        retained_spans(&mut writer.tx, writer.scope, &cursor).await?
+                    let latest = history.as_ref().map_or(revision, |h| h.latest);
+                    fact.retained = Some(if let Some(history) = history {
+                        history.spans
+                    } else if fact.agent == Agent::Codex {
+                        evidence(&mut writer.tx, writer.scope, &secret, &cursor)
+                            .await?
+                            .spans
                     } else {
                         Vec::new()
                     });
-                    let next = revision.checked_add(1).ok_or("revision")?;
+                    let next = latest.checked_add(1).ok_or("revision")?;
                     writer.apply(&cursor, next, &fact).await?;
                     removed += sqlx::query(
                         "DELETE FROM aue_revisions WHERE scope=$1 AND event_id=$2 AND revision<$3",

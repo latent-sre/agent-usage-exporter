@@ -2,6 +2,10 @@
 
 The synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The separate provider check is identified explicitly. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
 
+## Retention lookup
+
+A synthetic in-memory SQLite comparison used one scope with 20,000 queued revisions and a page of 256 eligible events, each with one pending revision. The median of three executions of the candidate query was 261.357 ms with the schema at `36600cb` and 0.154 ms with the additional `(scope, event_id)` index. Both selected the same rows and counts. The [regression](../tests/history/reservations.rs) checks the query plan on a reopened store. The measurement excludes index creation, full ledger verification, writes and disk I/O.
+
 ## One synthetic year
 
 At revision `59ceeb0`, each command imported the same 10 GiB file into a fresh store. The three runs overlapped on the VM, so these figures describe operation under contention and cannot rank database engines. PostgreSQL 18.7 used a private Unix socket and default durability. The hybrid writer was disconnected and allowed up to 1,100,000 pending revisions. The default ceiling is lower.

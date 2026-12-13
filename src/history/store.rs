@@ -1,5 +1,6 @@
 //! The same transaction and revision rules apply to local and shared stores.
 use super::*;
+use crate::tokens::Span;
 use sqlx::{
     Connection,
     any::AnyConnectOptions,
@@ -277,6 +278,89 @@ impl Store {
     }
 }
 
+fn contains(guard: &Span, span: &Span) -> bool {
+    guard.session == span.session
+        && guard.basis == span.basis
+        && guard.start <= span.start
+        && guard.end >= span.end
+}
+
+pub(super) async fn next_guard(
+    db: &mut AnyConnection,
+    scope: &str,
+    span: &Span,
+) -> Result<Option<(i64, i64, String)>> {
+    let next: Option<(i64, i64, String)> = sqlx::query_as(
+        "SELECT begin_at,finish,event_id FROM aue_spans WHERE scope=$1 AND session_id=$2
+         AND basis=$3 AND finish>$4 ORDER BY finish LIMIT 1",
+    )
+    .bind(scope)
+    .bind(hex(span.session))
+    .bind(span.basis)
+    .bind(span.start)
+    .fetch_optional(&mut *db)
+    .await?;
+    Ok(next)
+}
+
+fn bind_guards(fact: &mut Fact, guards: Vec<Span>) {
+    for guard in guards {
+        if !fact
+            .span
+            .iter()
+            .chain(fact.retained.iter().flatten())
+            .any(|s| contains(s, &guard))
+        {
+            fact.retained.get_or_insert_default().push(guard);
+        }
+    }
+}
+
+// An event may acquire reservations on more than one cumulative basis.
+// A later revision can extend an existing guard but cannot shrink it or
+// take another event's interval. The scope lock covers both operations.
+async fn reserve(db: &mut AnyConnection, scope: &str, id: &str, span: &Span) -> Result<bool> {
+    let session = hex(span.session);
+    if super::cross_basis_overlap(db, scope, id, span).await? {
+        return Ok(false);
+    }
+    // Guards on a basis are disjoint. The first interval ending after
+    // this start either contains it, blocks it, or leaves room before it.
+    let next = next_guard(db, scope, span).await?;
+    if let Some((start, end, owner)) = next
+        && start < span.end
+    {
+        if owner != id {
+            return Ok(false);
+        }
+        if start <= span.start && end >= span.end {
+            return Ok(true);
+        }
+        // Extending the left edge at a shared endpoint cannot hit a
+        // later guard. Other overlaps need independent reconciliation.
+        if end != span.end {
+            return Ok(false);
+        }
+    }
+    let guard = sqlx::query(
+        "INSERT INTO aue_spans VALUES($1,$2,$3,$4,$5,$6)
+         ON CONFLICT(scope,session_id,basis,finish) DO UPDATE SET begin_at=excluded.begin_at
+         WHERE aue_spans.event_id=excluded.event_id",
+    )
+    .bind(scope)
+    .bind(&session)
+    .bind(span.basis)
+    .bind(span.start)
+    .bind(span.end)
+    .bind(id)
+    .execute(&mut *db)
+    .await?;
+    if guard.rows_affected() != 1 {
+        return Err("guard owner mismatch".into());
+    }
+    Ok(true)
+}
+
 impl Writer<'_> {
     pub(super) async fn commit(self) -> Result<()> {
         self.tx.commit().await?;
@@ -293,7 +377,15 @@ impl Writer<'_> {
         let mut digest = fingerprint(self.secret, id, revision, &payload);
         let now = crate::now() as i64;
         let db = &mut *self.tx;
-        if !fact.deleted {
+        if fact.deleted && fact.agent == Agent::Codex {
+            // A peer can suppress an interval using a narrower baseline.
+            // Bind our established guards before dropping the live projection.
+            let mut canonical = fact.clone();
+            let history = recovery::evidence(db, self.scope, self.secret, id).await?;
+            bind_guards(&mut canonical, history.spans);
+            payload = serde_json::to_string(&canonical)?;
+            digest = fingerprint(self.secret, id, revision, &payload);
+        } else if !fact.deleted {
             let current: Option<(i64, i64, String, String)> = sqlx::query_as(
                 "SELECT deleted,revision,digest,payload FROM aue_events WHERE scope=$1 AND event_id=$2",
             )
@@ -318,6 +410,11 @@ impl Writer<'_> {
                     .fetch_optional(&mut *db)
                     .await?;
                     let Some(original) = original else {
+                        for span in fact.retained.iter().flatten() {
+                            if !recovery::covered(db, self.scope, id, span).await? {
+                                return Err("unprotected stale correction".into());
+                            }
+                        }
                         return Ok(Applied::Older);
                     };
                     (rev, prior_digest, prior_payload) = original;
@@ -332,6 +429,23 @@ impl Writer<'_> {
                     let mut canonical = fact.clone();
                     canonical.project = prior.project;
                     canonical.task = prior.task;
+                    if revision > rev && deleted == 0 && canonical.span.is_some() {
+                        // Bind the peer's existing reservations to a correction.
+                        // Never infer a reservation from a rejected observation.
+                        let history = recovery::evidence(db, self.scope, self.secret, id).await?;
+                        bind_guards(&mut canonical, history.spans);
+                    } else if revision == rev
+                        && canonical.retained.iter().flatten().all(|s| {
+                            prior
+                                .span
+                                .iter()
+                                .chain(prior.retained.iter().flatten())
+                                .any(|p| contains(p, s))
+                        })
+                    {
+                        // A retry can lack the receiving peer's extra evidence.
+                        canonical.retained = prior.retained;
+                    }
                     // Older peers sent only the primary interval. Missing
                     // secondary coordinates alone are not a conflict. Match
                     // the original encoding without relaxing any usage checks.
@@ -346,6 +460,15 @@ impl Writer<'_> {
                     payload = serde_json::to_string(&canonical)?;
                     digest = fingerprint(self.secret, id, revision, &payload);
                 }
+            }
+        }
+        // Even a losing or retried suppression binds its retained evidence.
+        // A conflicting owner must leave the entire delivery unacknowledged.
+        for span in fact.retained.iter().flatten() {
+            if !recovery::covered(db, self.scope, id, span).await?
+                && !reserve(db, self.scope, id, span).await?
+            {
+                return Err("cannot preserve retained interval".into());
             }
         }
         let insert = sqlx::query(
@@ -390,36 +513,14 @@ impl Writer<'_> {
         if let Some(span) = &fact.span
             && matches!(result, Applied::New | Applied::Revised)
             && !fact.deleted
+            && !reserve(db, self.scope, id, span).await?
         {
-            let session = hex(span.session);
-            let incomparable = super::cross_basis_overlap(db, self.scope, id, span).await?;
-            let overlap:Option<i64>=sqlx::query_scalar("SELECT finish FROM aue_spans WHERE scope=$1 AND session_id=$2 AND basis=$3 AND begin_at<$4 AND finish>$5 AND event_id<>$6 LIMIT 1")
-                .bind(self.scope).bind(&session).bind(span.basis).bind(span.end).bind(span.start).bind(id).fetch_optional(&mut *db).await?;
-            if incomparable || overlap.is_some() {
-                sqlx::query("UPDATE aue_events SET conflicted=1 WHERE scope=$1 AND event_id=$2")
-                    .bind(self.scope)
-                    .bind(id)
-                    .execute(&mut *db)
-                    .await?;
-                result = Applied::Conflict;
-            } else {
-                let guard = sqlx::query(
-                    "INSERT INTO aue_spans VALUES($1,$2,$3,$4,$5,$6)
-                     ON CONFLICT(scope,session_id,basis,finish) DO UPDATE SET begin_at=excluded.begin_at
-                     WHERE aue_spans.event_id=excluded.event_id",
-                )
+            sqlx::query("UPDATE aue_events SET conflicted=1 WHERE scope=$1 AND event_id=$2")
                 .bind(self.scope)
-                .bind(&session)
-                .bind(span.basis)
-                .bind(span.start)
-                .bind(span.end)
                 .bind(id)
                 .execute(&mut *db)
                 .await?;
-                if guard.rows_affected() != 1 {
-                    return Err("guard owner mismatch".into());
-                }
-            }
+            result = Applied::Conflict;
         }
         if let Some(remaining) = &mut self.remaining {
             if *remaining <= 0 {

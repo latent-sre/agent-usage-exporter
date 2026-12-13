@@ -72,6 +72,15 @@ pub(crate) enum ReadMode {
     Live { quota: bool },
 }
 
+// A watched file's existing prefix has different eligibility for live
+// tokens and quota health. Reopened files may have an older checkpoint.
+#[derive(Clone, Copy, PartialEq)]
+enum Watch {
+    Initial,
+    New,
+    Reopened,
+}
+
 pub struct Source {
     agent: Agent,
     path: PathBuf,
@@ -80,8 +89,7 @@ pub struct Source {
     cursor: Cursor,
     baseline: Option<u64>,
     started: time::OffsetDateTime,
-    new_after_start: bool,
-    watched: bool,
+    watched: Option<Watch>,
     next_poll: Option<std::time::Instant>,
     token_valid: bool,
     partial: Option<(u64, u64, u64, i64, i64)>,
@@ -98,7 +106,7 @@ pub(crate) struct Batch {
     pub(crate) activity: Vec<(Activity, Key, bool)>,
     pub(crate) version: Option<String>,
     pub(crate) quotas: Vec<(quota::Reading, bool)>,
-    quota_invalid: Vec<&'static str>,
+    quota_invalid: Vec<(&'static str, bool)>,
     pub(crate) token_seen: bool,
     pub(crate) baselines: u64,
 }
@@ -123,19 +131,23 @@ impl Source {
             cursor: Cursor::default(),
             baseline: None,
             started: time::OffsetDateTime::now_utc(),
-            new_after_start: false,
-            watched: false,
+            watched: None,
             next_poll: None,
             partial: None,
             token_valid: true,
         }
     }
     pub fn watch(&mut self, started: Option<time::OffsetDateTime>) {
-        self.watched = true;
-        if let Some(start) = started {
+        self.watched = Some(if let Some(start) = started {
             self.started = start;
-            self.new_after_start = !self.tracked();
-        }
+            if self.tracked() {
+                Watch::Reopened
+            } else {
+                Watch::New
+            }
+        } else {
+            Watch::Initial
+        });
     }
     pub fn id(&self) -> Key {
         self.source
@@ -218,8 +230,8 @@ impl Source {
                 guard: key(secret, &[b""]),
                 ..Cursor::default()
             };
-            if self.tracked() {
-                self.new_after_start = false;
+            if self.tracked() && self.watched.is_some() {
+                self.watched = Some(Watch::Reopened);
             }
             self.baseline = Some(m.len());
         }
@@ -262,10 +274,12 @@ impl Source {
                 continue;
             }
             let eligible = |time: Option<i64>| {
-                if prefix && !self.new_after_start {
+                if prefix && self.watched != Some(Watch::New) {
                     return false;
                 }
-                let Some(t) = time else { return !self.watched };
+                let Some(t) = time else {
+                    return self.watched.is_none();
+                };
                 if live_cutoff.is_some_and(|limit| t > limit) {
                     return false;
                 }
@@ -273,16 +287,17 @@ impl Source {
                 let start = self.started.unix_timestamp();
                 t > start
                     || t == start
-                        && (!self.watched
+                        && (self.watched.is_none()
                             || crate::provider::observed(line)
                                 .is_some_and(|stamp| stamp > self.started))
             };
             if quota_enabled && self.agent == Agent::Codex && quota::present(line, &c.context) {
+                let historical = self.watched.is_some() && prefix;
                 match quota::decode(line) {
                     Ok(readings) => batch
                         .quotas
-                        .extend(readings.into_iter().map(|r| (r, self.watched && prefix))),
-                    Err(reason) => batch.quota_invalid.push(reason),
+                        .extend(readings.into_iter().map(|r| (r, historical))),
+                    Err(reason) => batch.quota_invalid.push((reason, historical)),
                 }
             }
             match c
@@ -343,7 +358,10 @@ impl Source {
         self.next_poll = None;
         // Session copies can advance the same watermark. Only look it up
         // before decoding new bytes, never for an unchanged idle file.
-        if self.watched && self.baseline.is_some() && self.cursor.context.session.is_some() {
+        if self.watched.is_some()
+            && self.baseline.is_some()
+            && self.cursor.context.session.is_some()
+        {
             let mut file = open(&self.path)?;
             let m = file.metadata()?;
             let c = &self.cursor;
@@ -357,7 +375,7 @@ impl Source {
                 return Ok(true);
             }
         }
-        if self.watched
+        if self.watched.is_some()
             && let Some(session) = self.cursor.context.session
         {
             let saved: Option<String> = sqlx::query_scalar("SELECT totals FROM streams WHERE id=?")
@@ -381,7 +399,7 @@ impl Source {
             && c.device == self.cursor.device
             && c.guard == self.cursor.guard
         {
-            if self.watched && ready {
+            if self.watched.is_some() && ready {
                 self.next_poll =
                     Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
             }
@@ -461,23 +479,38 @@ impl Source {
             metrics.version(self.agent, &version)
         }
         if let Some(quota) = &metrics.quota {
+            // Bootstrap health during the initial scan. Prefixes discovered
+            // later can refresh values, but only appends can change health.
+            let checks_health =
+                |historical: bool| !historical || self.watched == Some(Watch::Initial);
             let mut observed = false;
+            let mut check = None;
             for (reading, historical) in batch.quotas {
                 match quota.update(reading, historical) {
-                    quota::Update::Accepted => observed = true,
+                    quota::Update::Accepted => {
+                        observed = true;
+                        if checks_health(historical) {
+                            check = Some(true);
+                        }
+                    }
                     quota::Update::Ignored => {}
-                    quota::Update::Rejected => batch.quota_invalid.push("out_of_order"),
+                    quota::Update::Rejected => {
+                        batch.quota_invalid.push(("out_of_order", historical))
+                    }
                 }
             }
-            for reason in &batch.quota_invalid {
-                metrics.quota_rejected(reason)
+            for &(reason, historical) in &batch.quota_invalid {
+                metrics.quota_rejected(reason);
+                if checks_health(historical) {
+                    check = Some(false);
+                }
             }
             batch.ambiguous += batch.quota_invalid.len() as u64;
-            if observed || !batch.quota_invalid.is_empty() {
-                metrics.quota_check(batch.quota_invalid.is_empty());
-                if observed {
-                    metrics.supported(self.agent, "quota")
-                }
+            if let Some(valid) = check {
+                metrics.quota_check(valid);
+            }
+            if observed {
+                metrics.supported(self.agent, "quota");
             }
         }
         metrics.scan(
