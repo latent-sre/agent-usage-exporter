@@ -1,0 +1,61 @@
+{
+  "openapi": "3.1.0",
+  "info": {"title": "Private agent usage reports", "version": "0.1.0-dev"},
+  "servers": [{"url": "http://127.0.0.1:9109"}],
+  "security": [{"reportToken": []}],
+  "paths": {
+    "/api/v1/usage/daily": {
+      "get": {
+        "operationId": "dailyUsage",
+        "description": "One operator-selected account and up to 31 days. All query parameters are rejected. Responses are limited to 512 KiB.",
+        "responses": {
+          "200": {"description": "Daily totals, price estimates and coverage", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Report"}}}},
+          "400": {"description": "Scope override or query parameter supplied"},
+          "401": {"description": "Missing or incorrect report token"},
+          "429": {"description": "Another query is running"},
+          "503": {"description": "Report unavailable, oversized or timed out"}
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {"reportToken": {"type": "http", "scheme": "bearer"}},
+    "schemas": {
+      "Usage": {
+        "type": "object",
+        "required": ["events", "tokens", "quantities", "estimated_nano_usd", "unpriced_tokens"],
+        "properties": {
+          "events": {"type": "integer", "minimum": 0},
+          "tokens": {"type": "integer", "minimum": 0},
+          "quantities": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+          "estimated_nano_usd": {"type": ["integer","null"], "minimum": 0},
+          "unpriced_tokens": {"type": "integer", "minimum": 0}
+        }
+      },
+      "Report": {
+        "type": "object",
+        "required": ["since","until","zone","scope","unit","total","groups","conflicts","unknown_time","pending"],
+        "properties": {
+          "since": {"type": "string", "format": "date"},
+          "until": {"type": "string", "format": "date"},
+          "zone": {"type": "string"},
+          "scope": {"enum": ["local","shared"]},
+          "unit": {"const": "token"},
+          "total": {"$ref": "#/components/schemas/Usage"},
+          "groups": {"type": "array", "items": {
+            "type": "object", "required": ["date","agent","model","usage"],
+            "properties": {
+              "date": {"type": "string", "format": "date"},
+              "agent": {"enum": ["claude","codex","agy"]},
+              "model": {"type": "string"},
+              "usage": {"$ref": "#/components/schemas/Usage"}
+            }
+          }},
+          "conflicts": {"type": "integer"},
+          "unknown_time": {"type": "integer"},
+          "pending": {"type": "integer"}
+        }
+      }
+    }
+  }
+}

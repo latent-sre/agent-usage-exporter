@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Run in the disposable GitHub worker after the local archive has been loaded.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export EXPORTER_IMAGE=${1:?Supply the local image tag}
+DEMO_DIR=$(mktemp -d)
+DEMO_UID=$(id -u)
+DEMO_GID=$(id -g)
+export DEMO_DIR DEMO_UID DEMO_GID
+compose=(docker compose -p "ai-demo-$$" -f examples/compose/compose.yaml)
+cleanup() {
+    "${compose[@]}" down -v
+    rm -r -- "$DEMO_DIR"
+}
+trap cleanup EXIT
+docker run --rm --network none --read-only --tmpfs /tmp:mode=1777,size=16m "$EXPORTER_IMAGE" demo
+docker run --rm --network none --read-only --user "$DEMO_UID:$DEMO_GID" \
+    --mount "type=bind,source=$DEMO_DIR,target=/demo" "$EXPORTER_IMAGE" demo --directory /demo
+"${compose[@]}" --profile postgres config -q
+"${compose[@]}" up -d
+python3 examples/check-demo.py "$DEMO_DIR"

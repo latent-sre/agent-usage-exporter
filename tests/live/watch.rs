@@ -1,0 +1,230 @@
+use super::{EIGHTY, Server, UP, append, fs, limits, row, tempdir};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+#[tokio::test]
+async fn initially_absent_root_credits_new_session_and_keeps_last_discovery_during_outage() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("logs");
+    let server = Server::start(dir.path(), &["--claude-root", "logs"]);
+    let down = r#"ai_collector_up{agent="claude"} 0"#;
+    server.expect(&[down]).await;
+    let stamp = (OffsetDateTime::now_utc() + time::Duration::seconds(2))
+        .format(&Rfc3339)
+        .unwrap();
+    let dated = |name, n, t| row(name, n).replacen('{', &format!(r#"{{"timestamp":"{t}","#), 1);
+    let staged = dir.path().join("staged");
+    fs::create_dir(&staged).unwrap();
+    fs::write(
+        staged.join("session.jsonl"),
+        format!(
+            "{}{}{}",
+            dated("old", 500, "2020-01-01T00:00:00Z"),
+            row("undated", 300),
+            dated("fresh", 80, &stamp),
+        ),
+    )
+    .unwrap();
+    fs::rename(&staged, &root).unwrap();
+    server.expect(&[UP, EIGHTY]).await;
+    fs::rename(&root, &staged).unwrap();
+    server
+        .expect(&[
+            down,
+            EIGHTY,
+            r#"ai_collector_files_discovered{agent="claude"} 1"#,
+            r#"ai_collector_files_tracked{agent="claude"} 1"#,
+        ])
+        .await;
+}
+
+#[tokio::test]
+async fn copied_quota_prefix_neither_breaks_nor_repairs_live_health() {
+    let dir = tempdir().unwrap();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let parent = dir.path().join("a.jsonl");
+    let old = limits(now - 80, "codex", 5, 6, now + 900);
+    fs::write(&parent, limits(now - 5, "codex", 20, 30, now + 900)).unwrap();
+    let server = Server::start(dir.path(), &["--codex-root", ".", "--codex-quota"]);
+    let good = r#"ai_collector_feature_up{agent="codex",feature="quota"} 1"#;
+    let bad = r#"ai_collector_feature_up{agent="codex",feature="quota"} 0"#;
+    let current = r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.8"#;
+    server.expect(&[good, current]).await;
+    fs::write(dir.path().join("b.jsonl"), &old).unwrap();
+    let body = server
+        .expect(&[
+            good,
+            current,
+            r#"ai_collector_records_processed_total{agent="codex"} 2"#,
+        ])
+        .await;
+    assert!(!body.contains(r#"reason="out_of_order""#));
+
+    // A genuinely out-of-order append still fails validation for both slots.
+    append(&parent, &old);
+    let failed = r#"ai_collector_quota_rejections_total{agent="codex",reason="out_of_order"} 2"#;
+    server.expect(&[bad, current, failed]).await;
+    fs::write(dir.path().join("c.jsonl"), &old).unwrap();
+    server
+        .expect(&[
+            bad,
+            current,
+            failed,
+            r#"ai_collector_records_processed_total{agent="codex"} 4"#,
+        ])
+        .await;
+    append(&parent, &limits(now, "codex", 12, 22, now + 900));
+    server.expect(&[good, r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.88"#]).await;
+}
+
+#[tokio::test]
+async fn quota_respects_codex_fork_boundaries() {
+    let dir = tempdir().unwrap();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let unknown = r#"{"type":"session_meta","payload":{"id":"child","forked_from_id":"parent"}}"#;
+    let paginated = r#"{"type":"session_meta","ordinal":41,"payload":{"id":"other","history_mode":"paginated","forked_from_id":"parent","forked_from_ordinal_exclusive":41,"history_base":{"thread_id":"parent","end_ordinal_exclusive":41}}}"#;
+    let inherited = limits(now, "codex", 80, 90, now + 900);
+    let point = |ordinal, used| {
+        limits(now - 1, "codex", used, 40, now + 900).replacen(
+            '{',
+            &format!(r#"{{"ordinal":{ordinal},"#),
+            1,
+        )
+    };
+    fs::write(
+        dir.path().join("first.jsonl"),
+        format!("{unknown}\n{inherited}"),
+    )
+    .unwrap();
+    let path = dir.path().join("qualified.jsonl");
+    fs::write(&path, format!("{paginated}\n{}", point(40, 60))).unwrap();
+    let server = Server::start(dir.path(), &["--codex-root", ".", "--codex-quota"]);
+    let body = server
+        .expect(&[
+            r#"ai_collector_records_processed_total{agent="codex"} 4"#,
+            r#"ai_collector_accounting_discrepancies_total{agent="codex"} 0"#,
+        ])
+        .await;
+    assert!(!body.contains("ai_quota_remaining_ratio{"));
+    append(&path, &point(42, 25));
+    server.expect(&[
+        r#"ai_collector_feature_up{agent="codex",feature="quota"} 1"#,
+        r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.75"#,
+    ]).await;
+}
+
+#[tokio::test]
+async fn failed_initial_walk_still_baselines_existing_files() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("logs");
+    // One branch exceeds the walk limit. The incomplete result cannot
+    // establish that unseen files are new.
+    let deep = root.join("d/".repeat(25));
+    fs::create_dir_all(&deep).unwrap();
+    let server = Server::start(dir.path(), &["--claude-root", "logs"]);
+    server
+        .expect(&[r#"ai_collector_up{agent="claude"} 0"#])
+        .await;
+    let stamp = (OffsetDateTime::now_utc() + time::Duration::seconds(2))
+        .format(&Rfc3339)
+        .unwrap();
+    let log = row("baseline", 500).replacen('{', &format!(r#"{{"timestamp":"{stamp}","#), 1);
+    fs::write(root.join("session.jsonl"), log).unwrap();
+    fs::remove_dir(&deep).unwrap();
+    server
+        .expect(&[
+            UP,
+            r#"ai_tokens_total{agent="claude",model="demo",type="output"} 0"#,
+        ])
+        .await;
+}
+
+#[tokio::test]
+async fn recovering_future_stream_uses_current_turn_model_before_rebaselining() {
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    let args = ["--codex", "session"];
+    let header = r#"{"type":"session_meta","payload":{"id":"PRIVATE"}}
+{"type":"turn_context","payload":{"model":"gpt-5"}}
+"#;
+    fs::write(&path, format!("{header}{}", super::codex(100, 0))).unwrap();
+    let server = Server::start(dir.path(), &args);
+    server
+        .expect(&[r#"ai_collector_records_processed_total{agent="codex"} 3"#])
+        .await;
+    drop(server);
+
+    // Older exporters could persist a token timestamp in the distant future.
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(dir.path().join("state/live.sqlite")),
+    )
+    .await
+    .unwrap();
+    let saved: String = sqlx::query_scalar("SELECT totals FROM streams")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    let mut data: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    data["observed"] = serde_json::json!(4070908800_i64);
+    sqlx::query("UPDATE streams SET totals=?")
+        .bind(data.to_string())
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+
+    let server = Server::start(dir.path(), &args);
+    server
+        .expect(&[r#"ai_collector_up{agent="codex"} 1"#])
+        .await;
+    let stamp = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+    let model =
+        serde_json::json!({"type":"turn_context","timestamp":stamp,"payload":{"model":"gpt-5.4"}});
+    let timed = |n| super::codex(n, 0).replacen('{', &format!(r#"{{"timestamp":"{stamp}","#), 1);
+    append(&path, &format!("{model}\n{}{}", timed(150), timed(230)));
+    server
+        .expect(&[
+            r#"ai_tokens_total{agent="codex",model="gpt-5.4",type="output"} 80"#,
+            r#"ai_collector_accounting_discrepancies_total{agent="codex"} 0"#,
+        ])
+        .await;
+}
+
+#[tokio::test]
+async fn watched_quota_prefix_can_refresh_values_without_overwriting_live_health() {
+    let dir = tempdir().unwrap();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let live = dir.path().join("a.jsonl");
+    let reading = |age, used| limits(now - age, "codex", used, 30, now + 900);
+    fs::write(&live, reading(15_i64, 20)).unwrap();
+    let server = Server::start(dir.path(), &["--codex-root", ".", "--codex-quota"]);
+    let good = r#"ai_collector_feature_up{agent="codex",feature="quota"} 1"#;
+    let bad = r#"ai_collector_feature_up{agent="codex",feature="quota"} 0"#;
+    let ratio = |value| {
+        format!(
+            r#"ai_quota_remaining_ratio{{agent="codex",bucket="primary",scope="local",window="weekly"}} {value}"#
+        )
+    };
+    server.expect(&[good, &ratio(0.8)]).await;
+
+    let malformed = limits(now - 10, "PRIVATE", 10, 30, now + 900);
+    fs::write(
+        dir.path().join("b.jsonl"),
+        format!("{}{malformed}", reading(15, 50)),
+    )
+    .unwrap();
+    server
+        .expect(&[
+            good,
+            &ratio(0.8),
+            r#"ai_collector_records_processed_total{agent="codex"} 3"#,
+        ])
+        .await;
+
+    append(&live, &malformed);
+    server.expect(&[bad, &ratio(0.8)]).await;
+    fs::write(dir.path().join("c.jsonl"), reading(5, 25)).unwrap();
+    server.expect(&[bad, &ratio(0.75)]).await;
+    append(&live, &reading(0, 35));
+    server.expect(&[good, &ratio(0.65)]).await;
+}

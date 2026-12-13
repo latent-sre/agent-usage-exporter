@@ -1,0 +1,411 @@
+//! Offline history. No path from these transactions to the live SDK instruments.
+mod changes;
+mod intervals;
+use intervals::cross_basis_overlap;
+mod demo;
+pub use changes::{Correct, Sync};
+pub use demo::demo;
+mod recovery;
+pub use recovery::{Backup, Migrate, Retention};
+mod report;
+mod store;
+use crate::{
+    Result,
+    config::Inputs,
+    provider::{Agent, Key, Model, key},
+    reader::{self, Source},
+    tokens::Tokens,
+};
+pub use report::{Api, Report};
+use serde::{Deserialize, Serialize};
+use sqlx::{AnyConnection, Connection};
+use std::path::PathBuf;
+use store::Applied;
+pub use store::Storage;
+
+fn hex(k: Key) -> String {
+    blake3::Hash::from_bytes(k).to_hex().to_string()
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Fact {
+    agent: Agent,
+    model: Model,
+    at: Option<i64>,
+    tokens: Tokens,
+    parser: u16,
+    project: Option<String>,
+    task: Option<String>,
+    deleted: bool,
+    span: Option<crate::tokens::Span>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workload: Option<crate::provider::Workload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retained: Option<Vec<crate::tokens::Span>>,
+}
+
+impl Fact {
+    fn suppress(&mut self) {
+        self.deleted = true;
+        self.tokens = Tokens::default();
+        self.project = None;
+        self.task = None;
+        self.model = Model::Unknown;
+    }
+}
+
+#[derive(clap::Args)]
+pub struct Import {
+    #[command(flatten)]
+    storage: Storage,
+    #[command(flatten)]
+    inputs: Inputs,
+    /// Attribute only observations on or after this UTC date or RFC 3339 instant.
+    #[arg(long)]
+    since: Option<String>,
+    /// Exclude observations at or after this UTC date or RFC 3339 instant.
+    #[arg(long)]
+    until: Option<String>,
+    /// Explicit recursive Claude roots, including nested agents.
+    #[arg(long)]
+    claude_root: Vec<PathBuf>,
+    /// Repeat for Codex sessions and archives.
+    #[arg(long)]
+    codex_root: Vec<PathBuf>,
+    /// Operator-assigned alias, stored as a private keyed reference.
+    #[arg(long)]
+    project: Option<String>,
+    #[arg(long)]
+    task: Option<String>,
+}
+
+use crate::watch::{Paths, walk};
+
+// Keep only bounded reason totals. Historic checkpoints without this field
+// are still readable and previous rows are marked as lacking detail.
+#[derive(Clone, Copy, Serialize, Deserialize, Default)]
+struct Exclusions {
+    invalid_schema: u64,
+    oversize: u64,
+    ambiguous_identity_or_total: u64,
+    outside_attribution_window: u64,
+    initial_snapshot: u64,
+    duplicate_or_superseded: u64,
+    conflicting_evidence: u64,
+    non_usage: u64,
+    accepted: u64,
+}
+impl Exclusions {
+    fn add(&mut self, other: &Self) {
+        self.invalid_schema += other.invalid_schema;
+        self.oversize += other.oversize;
+        self.ambiguous_identity_or_total += other.ambiguous_identity_or_total;
+        self.outside_attribution_window += other.outside_attribution_window;
+        self.initial_snapshot += other.initial_snapshot;
+        self.duplicate_or_superseded += other.duplicate_or_superseded;
+        self.conflicting_evidence += other.conflicting_evidence;
+        self.non_usage += other.non_usage;
+        self.accepted += other.accepted;
+    }
+    fn rows(&self) -> u64 {
+        self.invalid_schema
+            + self.oversize
+            + self.ambiguous_identity_or_total
+            + self.outside_attribution_window
+            + self.initial_snapshot
+            + self.duplicate_or_superseded
+            + self.conflicting_evidence
+            + self.non_usage
+            + self.accepted
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct Checkpoint {
+    #[serde(flatten)]
+    cursor: reader::Cursor,
+    #[serde(default)]
+    counts: Exclusions,
+}
+
+#[derive(Serialize, Default)]
+struct Summary {
+    files: u64,
+    rows: u64,
+    accepted: u64,
+    repeats: u64,
+    baselines: u64,
+    conflicts: u64,
+    invalid: u64,
+    ambiguous: u64,
+    ignored: u64,
+    outside_window: u64,
+}
+
+impl Import {
+    fn paths(&self) -> Result<Paths> {
+        let mut paths = self.inputs.clone().paths();
+        let mut remaining = 100_000;
+        for (agent, roots) in [
+            (Agent::Claude, &self.claude_root),
+            (Agent::Codex, &self.codex_root),
+        ] {
+            for root in roots {
+                walk(agent, root, 0, &mut paths, &mut remaining)?
+            }
+        }
+        if paths.is_empty() {
+            return Err("no source".into());
+        }
+        paths.sort_by(|a, b| a.1.cmp(&b.1));
+        Ok(paths)
+    }
+    pub async fn run(self, scan: bool) -> Result<()> {
+        println!("{}", serde_json::to_string(&self.execute(scan).await?)?);
+        Ok(())
+    }
+    async fn execute(&self, scan: bool) -> Result<Summary> {
+        let bound = |s: &str| -> Result<i64> {
+            if s.len() == 10 {
+                return Ok(s
+                    .parse::<jiff::civil::Date>()?
+                    .at(0, 0, 0, 0)
+                    .in_tz("UTC")?
+                    .timestamp()
+                    .as_second());
+            }
+            Ok(s.parse::<jiff::Timestamp>()?.as_second())
+        };
+        let start = self
+            .since
+            .as_deref()
+            .map(bound)
+            .transpose()?
+            .unwrap_or(i64::MIN);
+        let end = self
+            .until
+            .as_deref()
+            .map(bound)
+            .transpose()?
+            .unwrap_or(i64::MAX);
+        if start >= end {
+            return Err("invalid attribution period".into());
+        }
+        let bounded = self.since.is_some() || self.until.is_some();
+        let paths = self.paths()?;
+        let mut store = if scan {
+            None
+        } else {
+            Some(self.storage.open(false).await?)
+        };
+        let mut summary = Summary::default();
+        let mut ephemeral = [0; 32];
+        getrandom::fill(&mut ephemeral).map_err(|_| "random")?;
+        let secret = store.as_ref().map_or(ephemeral, |s| s.secret);
+        let alias = |label: &[u8], value: &Option<String>| {
+            value
+                .as_ref()
+                .map(|s| hex(key(&secret, &[label, s.as_bytes()])))
+        };
+        let project = alias(b"project", &self.project);
+        let task = alias(b"task", &self.task);
+        for (agent, path, scope) in paths {
+            let mut source = Source::new(agent, path, &scope, &secret);
+            let host = store.as_ref().map_or("", |s| s.installation.as_str());
+            let within = |id: Key| {
+                if bounded {
+                    hex(key(
+                        &secret,
+                        &[
+                            b"attribution",
+                            &id,
+                            &start.to_le_bytes(),
+                            &end.to_le_bytes(),
+                        ],
+                    ))
+                } else {
+                    hex(id)
+                }
+            };
+            let id = within(key(
+                &secret,
+                &[
+                    b"file",
+                    host.as_bytes(),
+                    self.storage.profile.as_bytes(),
+                    &source.id(),
+                ],
+            ));
+            let mut counts = Exclusions::default();
+            if let Some(db) = &mut store {
+                let cursor: Option<String> = sqlx::query_scalar(
+                    "SELECT checkpoint FROM aue_sources WHERE scope=$1 AND source=$2",
+                )
+                .bind(&db.scope)
+                .bind(&id)
+                .fetch_optional(&mut db.db)
+                .await?;
+                if let Some(c) = cursor {
+                    let saved: Checkpoint = serde_json::from_str(&c)?;
+                    counts = saved.counts;
+                    source.resume(saved.cursor)
+                }
+            }
+            summary.files += 1;
+            loop {
+                // Read the session watermark and publish the next one under the
+                // same account lock. File copies can omit intermediate totals.
+                let mut writer = match store.as_mut() {
+                    Some(db) => Some(db.writer().await?),
+                    None => None,
+                };
+                if let Some(w) = &mut writer
+                    && let Some(session) = source.context().session
+                {
+                    let saved: Option<String> = sqlx::query_scalar(
+                        "SELECT totals FROM aue_streams WHERE scope=$1 AND session_id=$2",
+                    )
+                    .bind(w.scope)
+                    .bind(within(session))
+                    .fetch_optional(&mut *w.tx)
+                    .await?;
+                    if let Some(saved) = saved {
+                        source
+                            .context()
+                            .resume_history(serde_json::from_str(&saved)?);
+                    }
+                }
+                let (cursor, mut batch, done) = tokio::task::block_in_place(|| {
+                    source.read(&secret, reader::ReadMode::History)
+                })?;
+                let invalid = batch.invalid + batch.huge;
+                let baselines = batch.baselines;
+                summary.rows += batch.rows;
+                summary.ambiguous += batch.ambiguous;
+                summary.invalid += invalid;
+                summary.baselines += baselines;
+                summary.repeats += batch.duplicates;
+                let ignored = batch.rows.saturating_sub(
+                    batch.usage.len() as u64
+                        + batch.ambiguous
+                        + invalid
+                        + baselines
+                        + batch.duplicates,
+                );
+                summary.ignored += ignored;
+                counts.non_usage += ignored;
+                counts.invalid_schema += batch.invalid;
+                counts.oversize += batch.huge;
+                counts.ambiguous_identity_or_total += batch.ambiguous;
+                counts.initial_snapshot += batch.baselines;
+                if bounded {
+                    let before = batch.usage.len();
+                    batch.usage.retain(|(u, _)| {
+                        u.time.is_some_and(|t| {
+                            (start..end).contains(&t)
+                                && (agent != Agent::Codex
+                                    || u.interval_start.is_some_and(|a| a >= start && a <= t))
+                        })
+                    });
+                    let held = (before - batch.usage.len()) as u64;
+                    summary.outside_window += held;
+                    counts.outside_attribution_window += held;
+                    batch.ambiguous += held;
+                }
+                if batch.rows == 0 && done {
+                    // SQLx queues an implicit rollback on drop. A following
+                    // open can race the SQLite worker even after our file
+                    // lock is released. Complete the empty transaction here.
+                    if let Some(writer) = writer {
+                        writer.tx.rollback().await?;
+                    }
+                    break;
+                }
+                if let Some(mut writer) = writer {
+                    if let (Some(session), Some(totals)) =
+                        (cursor.context.session, cursor.context.history_checkpoint())
+                    {
+                        sqlx::query("INSERT INTO aue_streams VALUES($1,$2,$3) ON CONFLICT(scope,session_id) DO UPDATE SET totals=excluded.totals")
+                            .bind(writer.scope).bind(within(session)).bind(serde_json::to_string(&totals)?).execute(&mut *writer.tx).await?;
+                    }
+                    let mut repeats = batch.duplicates;
+                    for (u, _) in batch.usage {
+                        // Earlier files can split or combine intervals already
+                        // credited from another copy. Keep the original intact.
+                        if let Some(span) = u.span.as_deref().filter(|s| s.recovered) {
+                            match intervals::coverage(&mut writer.tx, writer.scope, span, &u.tokens)
+                                .await?
+                            {
+                                intervals::Coverage::Compare => {}
+                                intervals::Coverage::Reserved => {
+                                    repeats += 1;
+                                    summary.repeats += 1;
+                                    continue;
+                                }
+                                intervals::Coverage::Conflict => {
+                                    summary.conflicts += 1;
+                                    counts.conflicting_evidence += 1;
+                                    batch.ambiguous += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        let fact = Fact {
+                            agent,
+                            model: u.model,
+                            at: u.time,
+                            tokens: u.tokens,
+                            parser: 1,
+                            project: project.clone(),
+                            task: task.clone(),
+                            deleted: false,
+                            span: u.span.map(|s| *s),
+                            workload: u.workload,
+                            retained: None,
+                        };
+                        match writer.apply(&hex(u.id), 1, &fact).await? {
+                            Applied::New => {
+                                summary.accepted += 1;
+                                counts.accepted += 1
+                            }
+                            Applied::Conflict => {
+                                summary.conflicts += 1;
+                                counts.conflicting_evidence += 1
+                            }
+                            _ => {
+                                repeats += 1;
+                                summary.repeats += 1;
+                            }
+                        }
+                    }
+                    counts.duplicate_or_superseded += repeats;
+                    let checkpoint = Checkpoint {
+                        cursor: cursor.clone(),
+                        counts,
+                    };
+                    let encoded = serde_json::to_string(&checkpoint)?;
+                    sqlx::query("INSERT INTO aue_sources VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                        ON CONFLICT(scope,source) DO UPDATE SET checkpoint=excluded.checkpoint,
+                        scanned=aue_sources.scanned+excluded.scanned,invalid=aue_sources.invalid+excluded.invalid,
+                        ambiguous=aue_sources.ambiguous+excluded.ambiguous,repeats=aue_sources.repeats+excluded.repeats,
+                        baselines=aue_sources.baselines+excluded.baselines,updated=excluded.updated")
+                        .bind(writer.scope).bind(&id).bind(encoded)
+                        .bind(batch.rows as i64).bind(invalid as i64).bind(batch.ambiguous as i64)
+                        .bind(repeats as i64).bind(baselines as i64).bind(crate::now() as i64).execute(&mut *writer.tx).await?;
+                    writer.commit().await?;
+                } else {
+                    summary.accepted += batch.usage.len() as u64;
+                }
+                source.resume(cursor);
+                if done {
+                    break;
+                }
+            }
+        }
+        if let Some(store) = store {
+            // Keep the directory locked until the SQLite worker has exited.
+            store.db.close().await?;
+        }
+        Ok(summary)
+    }
+}

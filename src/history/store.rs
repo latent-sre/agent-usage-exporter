@@ -1,0 +1,561 @@
+//! The same transaction and revision rules apply to local and shared stores.
+use super::*;
+use crate::tokens::Span;
+use sqlx::{
+    Connection,
+    any::AnyConnectOptions,
+    postgres::{PgConnectOptions, PgSslMode},
+};
+use std::{
+    fs::{self, File},
+    io::Write,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+};
+
+#[derive(clap::Args, Clone)]
+pub struct Storage {
+    /// Dedicated directory for local history. Never use the live checkpoint directory.
+    #[arg(long, default_value = "history")]
+    pub history_dir: PathBuf,
+    /// Explicit opaque account alias. Omit to keep a profile local and unattributed.
+    #[arg(long)]
+    pub account: Option<String>,
+    #[arg(long, default_value = "default")]
+    pub profile: String,
+    /// Private 64-hex-digit correlation key. Use the same key across replicas of an account.
+    #[arg(long)]
+    pub key_file: Option<PathBuf>,
+    /// Protected file with a PostgreSQL URL using verify-full or an explicit Unix socket.
+    #[arg(long,requires_all=["account","key_file","installation"])]
+    pub postgres_file: Option<PathBuf>,
+    /// Local durability with explicit delivery via sync.
+    #[arg(long, requires = "postgres_file")]
+    pub hybrid: bool,
+    /// Maximum unacknowledged revisions in this local account.
+    #[arg(long,default_value_t=100000,value_parser=clap::value_parser!(i64).range(1..=10000000))]
+    pub max_pending: i64,
+    /// Unique per installation. Must survive a restart.
+    #[arg(long)]
+    pub installation: Option<String>,
+}
+
+pub struct Store {
+    pub db: AnyConnection,
+    pub scope: String,
+    pub secret: Key,
+    pub installation: String,
+    pub(super) delivery: String,
+    pub enqueue: bool,
+    max_pending: i64,
+    pub(super) available: Option<i64>,
+    _lock: Option<File>,
+}
+
+async fn local(path: &Path, write: bool) -> Result<(AnyConnection, File)> {
+    let lock = crate::state::private_directory(path)?;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        if !meta.is_file()
+            || meta.mode() & 0o077 != 0
+            || meta.nlink() != 1
+            || meta.uid() != rustix::process::getuid().as_raw()
+            || !matches!(
+                entry.file_name().to_str(),
+                Some("ledger.sqlite" | "ledger.sqlite-journal" | "local.key")
+            )
+        {
+            return Err("dedicated history directory required".into());
+        }
+    }
+    let path = path.canonicalize()?.join("ledger.sqlite");
+    if !path.try_exists()? {
+        if !write {
+            return Err("missing store".into());
+        }
+        File::options()
+            .write(true)
+            .mode(0o600)
+            .create_new(true)
+            .open(&path)?;
+    }
+    let mut options: AnyConnectOptions = "sqlite:///ledger.sqlite".parse()?;
+    let name = path.to_str().ok_or("invalid path")?.replace('%', "%25");
+    options.database_url.set_path(&name);
+    if !write {
+        options.database_url.set_query(Some("mode=ro"));
+    }
+    Ok((AnyConnection::connect_with(&options).await?, lock))
+}
+fn read_key(path: &Path) -> Result<Key> {
+    let data = crate::access::private_text(path, 65)?;
+    Ok(*blake3::Hash::from_hex(data.trim_end())?.as_bytes())
+}
+async fn remote(path: &Path) -> Result<AnyConnection> {
+    let uri = crate::access::private_text(path, 4096)?;
+    let options: AnyConnectOptions = uri.trim().parse()?;
+    if !matches!(options.database_url.scheme(), "postgres" | "postgresql") {
+        return Err("PostgreSQL required".into());
+    }
+    let pg: PgConnectOptions = options.database_url.as_str().parse()?;
+    let explicit_socket = pg.get_socket().is_some_and(|p| p.is_absolute())
+        && options
+            .database_url
+            .query_pairs()
+            .any(|(k, v)| k == "host" && v.starts_with('/'));
+    if !explicit_socket && !matches!(pg.get_ssl_mode(), PgSslMode::VerifyFull) {
+        return Err("verified TLS required".into());
+    }
+    Ok(tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        AnyConnection::connect_with(&options),
+    )
+    .await??)
+}
+impl Storage {
+    pub async fn open(&self, fleet: bool) -> Result<Store> {
+        self.connect(fleet, true).await
+    }
+    pub async fn connect(&self, fleet: bool, write: bool) -> Result<Store> {
+        sqlx::any::install_default_drivers();
+        let direct = fleet || self.postgres_file.is_some() && !self.hybrid;
+        let (mut db, lock) = if direct {
+            (
+                remote(self.postgres_file.as_deref().ok_or("postgres required")?).await?,
+                None,
+            )
+        } else {
+            if !write && !self.history_dir.join("ledger.sqlite").is_file() {
+                return Err("history not initialized".into());
+            }
+            let (db, lock) = local(&self.history_dir, write).await?;
+            (db, Some(lock))
+        };
+        let master = match &self.key_file {
+            Some(file) => read_key(file)?,
+            None if self.postgres_file.is_none() => {
+                let path = self.history_dir.join("local.key");
+                if !path.try_exists()? {
+                    if !write || fs::metadata(self.history_dir.join("ledger.sqlite"))?.len() > 0 {
+                        return Err("missing key".into());
+                    }
+                    let mut k = [0; 32];
+                    getrandom::fill(&mut k).map_err(|_| "random")?;
+                    let mut f = File::options()
+                        .write(true)
+                        .mode(0o600)
+                        .create_new(true)
+                        .open(&path)?;
+                    f.write_all(blake3::Hash::from_bytes(k).to_hex().as_bytes())?;
+                    f.sync_all()?;
+                }
+                read_key(&path)?
+            }
+            _ => return Err("shared key required".into()),
+        };
+        let (basis, alias) = match &self.account {
+            Some(account) => ("account", account),
+            None if !direct => ("unknown", &self.profile),
+            None => return Err("account required".into()),
+        };
+        let machine = self.installation.as_deref().unwrap_or("local");
+        if [alias, &self.profile, machine]
+            .iter()
+            .any(|s| s.trim().is_empty() || s.len() > 128)
+        {
+            return Err("invalid scope".into());
+        }
+        let secret = key(&master, &[basis.as_bytes(), alias.as_bytes()]);
+        let scope = hex(key(&secret, &[b"scope"]));
+        let installation = hex(key(&secret, &[b"host", machine.as_bytes()]));
+        let mut tx = db.begin().await?;
+        if write {
+            let mut initialize = true;
+            if direct {
+                // PostgreSQL IF NOT EXISTS cannot arbitrate two concurrent
+                // catalog inserts. Release this database-local lock at commit,
+                // before any source reads or per-account transactions.
+                sqlx::query("SELECT 1::bigint FROM pg_advisory_xact_lock(1096107313, 1)")
+                    .execute(&mut *tx)
+                    .await?;
+                // Reissuing CREATE INDEX on an existing database can deadlock
+                // with a writer holding the scope row while adding its events.
+                let exists: i64 = sqlx::query_scalar(
+                    "SELECT CASE WHEN to_regclass('aue_schema') IS NULL THEN 0 ELSE 1 END::bigint",
+                )
+                .fetch_one(&mut *tx)
+                .await?;
+                initialize = exists == 0;
+            }
+            if initialize {
+                sqlx::raw_sql(include_str!("schema.sql"))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        let versions: Vec<i64> = sqlx::query_scalar("SELECT version FROM aue_schema")
+            .fetch_all(&mut *tx)
+            .await?;
+        if versions != [1] {
+            return Err("incompatible store".into());
+        }
+        if write {
+            sqlx::query("INSERT INTO aue_scopes(scope) VALUES($1) ON CONFLICT DO NOTHING")
+                .bind(&scope)
+                .execute(&mut *tx)
+                .await?;
+        }
+        // An older writer may still have unsent deliveries, invisible to
+        // PostgreSQL at restore time. Only receipts use the fresh identity.
+        let delivery = if write && self.hybrid && !direct {
+            sqlx::query_scalar(
+                "SELECT delivery FROM aue_delivery_epochs WHERE scope=$1 AND installation=$2",
+            )
+            .bind(&scope)
+            .bind(&installation)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            None
+        }
+        .unwrap_or_else(|| installation.clone());
+        tx.commit().await?;
+        Ok(Store {
+            db,
+            scope,
+            secret,
+            installation,
+            delivery,
+            enqueue: self.hybrid && !direct,
+            max_pending: self.max_pending,
+            available: None,
+            _lock: lock,
+        })
+    }
+}
+
+pub enum Applied {
+    New,
+    Repeat,
+    Conflict,
+    Revised,
+    Older,
+}
+pub struct Writer<'a> {
+    pub tx: sqlx::Transaction<'a, sqlx::Any>,
+    pub scope: &'a str,
+    installation: &'a str,
+    remaining: Option<i64>,
+    available: &'a mut Option<i64>,
+    secret: &'a Key,
+}
+impl Store {
+    pub async fn writer(&mut self) -> Result<Writer<'_>> {
+        let mut tx = self.db.begin().await?;
+        // Serialize changes to a single scope even on concurrent PostgreSQL installations.
+        sqlx::query("UPDATE aue_scopes SET generation=generation WHERE scope=$1")
+            .bind(&self.scope)
+            .execute(&mut *tx)
+            .await?;
+        // The local directory lock excludes other writers for the Store's
+        // lifetime. Count once on restart, then publish only committed changes.
+        if self.enqueue && self.available.is_none() {
+            let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM aue_outbox WHERE scope=$1")
+                .bind(&self.scope)
+                .fetch_one(&mut *tx)
+                .await?;
+            self.available = Some(self.max_pending - pending);
+        }
+        Ok(Writer {
+            tx,
+            scope: &self.scope,
+            installation: &self.delivery,
+            remaining: self.available,
+            available: &mut self.available,
+            secret: &self.secret,
+        })
+    }
+}
+
+fn contains(guard: &Span, span: &Span) -> bool {
+    guard.session == span.session
+        && guard.basis == span.basis
+        && guard.start <= span.start
+        && guard.end >= span.end
+}
+
+pub(super) async fn next_guard(
+    db: &mut AnyConnection,
+    scope: &str,
+    span: &Span,
+) -> Result<Option<(i64, i64, String)>> {
+    let next: Option<(i64, i64, String)> = sqlx::query_as(
+        "SELECT begin_at,finish,event_id FROM aue_spans WHERE scope=$1 AND session_id=$2
+         AND basis=$3 AND finish>$4 ORDER BY finish LIMIT 1",
+    )
+    .bind(scope)
+    .bind(hex(span.session))
+    .bind(span.basis)
+    .bind(span.start)
+    .fetch_optional(&mut *db)
+    .await?;
+    Ok(next)
+}
+
+fn bind_guards(fact: &mut Fact, guards: Vec<Span>) {
+    for guard in guards {
+        if !fact
+            .span
+            .iter()
+            .chain(fact.retained.iter().flatten())
+            .any(|s| contains(s, &guard))
+        {
+            fact.retained.get_or_insert_default().push(guard);
+        }
+    }
+}
+
+// An event may acquire reservations on more than one cumulative basis.
+// A later revision can extend an existing guard but cannot shrink it or
+// take another event's interval. The scope lock covers both operations.
+async fn reserve(db: &mut AnyConnection, scope: &str, id: &str, span: &Span) -> Result<bool> {
+    let session = hex(span.session);
+    if super::cross_basis_overlap(db, scope, id, span).await? {
+        return Ok(false);
+    }
+    // Guards on a basis are disjoint. The first interval ending after
+    // this start either contains it, blocks it, or leaves room before it.
+    let next = next_guard(db, scope, span).await?;
+    if let Some((start, end, owner)) = next
+        && start < span.end
+    {
+        if owner != id {
+            return Ok(false);
+        }
+        if start <= span.start && end >= span.end {
+            return Ok(true);
+        }
+        // Extending the left edge at a shared endpoint cannot hit a
+        // later guard. Other overlaps need independent reconciliation.
+        if end != span.end {
+            return Ok(false);
+        }
+    }
+    let guard = sqlx::query(
+        "INSERT INTO aue_spans VALUES($1,$2,$3,$4,$5,$6)
+         ON CONFLICT(scope,session_id,basis,finish) DO UPDATE SET begin_at=excluded.begin_at
+         WHERE aue_spans.event_id=excluded.event_id",
+    )
+    .bind(scope)
+    .bind(&session)
+    .bind(span.basis)
+    .bind(span.start)
+    .bind(span.end)
+    .bind(id)
+    .execute(&mut *db)
+    .await?;
+    if guard.rows_affected() != 1 {
+        return Err("guard owner mismatch".into());
+    }
+    Ok(true)
+}
+
+impl Writer<'_> {
+    pub(super) async fn commit(self) -> Result<()> {
+        self.tx.commit().await?;
+        *self.available = self.remaining;
+        Ok(())
+    }
+    pub(super) async fn apply(&mut self, id: &str, revision: i64, fact: &Fact) -> Result<Applied> {
+        // Legacy outboxes could contain an increment with no representable
+        // interval. Never acknowledge it as safe to credit on another peer.
+        if fact.agent == Agent::Codex && !fact.deleted && fact.span.is_none() {
+            return Err("missing Codex interval".into());
+        }
+        let mut payload = serde_json::to_string(fact)?;
+        let mut digest = fingerprint(self.secret, id, revision, &payload);
+        let now = crate::now() as i64;
+        let db = &mut *self.tx;
+        if fact.deleted && fact.agent == Agent::Codex {
+            // A peer can suppress an interval using a narrower baseline.
+            // Bind our established guards before dropping the live projection.
+            let mut canonical = fact.clone();
+            let history = recovery::evidence(db, self.scope, self.secret, id).await?;
+            bind_guards(&mut canonical, history.spans);
+            payload = serde_json::to_string(&canonical)?;
+            digest = fingerprint(self.secret, id, revision, &payload);
+        } else if !fact.deleted {
+            let current: Option<(i64, i64, String, String)> = sqlx::query_as(
+                "SELECT deleted,revision,digest,payload FROM aue_events WHERE scope=$1 AND event_id=$2",
+            )
+            .bind(self.scope)
+            .bind(id)
+            .fetch_optional(&mut *db)
+            .await?;
+            if let Some((deleted, mut rev, mut prior_digest, mut prior_payload)) = current {
+                if deleted != 0 {
+                    // A logical deletion keeps earlier normalized history.
+                    // A replica's delayed correction belongs to that history,
+                    // but must never recreate data after retention or win.
+                    if revision == 1 {
+                        return Ok(Applied::Older);
+                    }
+                    let original = sqlx::query_as(
+                        "SELECT revision,digest,payload FROM aue_revisions
+                         WHERE scope=$1 AND event_id=$2 AND revision=1 ORDER BY digest LIMIT 1",
+                    )
+                    .bind(self.scope)
+                    .bind(id)
+                    .fetch_optional(&mut *db)
+                    .await?;
+                    let Some(original) = original else {
+                        for span in fact.retained.iter().flatten() {
+                            if !recovery::covered(db, self.scope, id, span).await? {
+                                return Err("unprotected stale correction".into());
+                            }
+                        }
+                        return Ok(Applied::Older);
+                    };
+                    (rev, prior_digest, prior_payload) = original;
+                }
+                if prior_digest != digest {
+                    // Receipts bind the incoming payload. The ledger binds the
+                    // first attribution, including on corrections from a replica.
+                    if fingerprint(self.secret, id, rev, &prior_payload) != prior_digest {
+                        return Err("invalid prior fingerprint".into());
+                    }
+                    let prior: Fact = serde_json::from_str(&prior_payload)?;
+                    let mut canonical = fact.clone();
+                    canonical.project = prior.project;
+                    canonical.task = prior.task;
+                    if revision > rev && deleted == 0 && canonical.span.is_some() {
+                        // Bind the peer's existing reservations to a correction.
+                        // Never infer a reservation from a rejected observation.
+                        let history = recovery::evidence(db, self.scope, self.secret, id).await?;
+                        bind_guards(&mut canonical, history.spans);
+                    } else if revision == rev
+                        && canonical.retained.iter().flatten().all(|s| {
+                            prior
+                                .span
+                                .iter()
+                                .chain(prior.retained.iter().flatten())
+                                .any(|p| contains(p, s))
+                        })
+                    {
+                        // A retry can lack the receiving peer's extra evidence.
+                        canonical.retained = prior.retained;
+                    }
+                    // Older peers sent only the primary interval. Missing
+                    // secondary coordinates alone are not a conflict. Match
+                    // the original encoding without relaxing any usage checks.
+                    if revision == rev
+                        && let (Some(old), Some(new)) = (&prior.span, &mut canonical.span)
+                        && (old.comparable.is_empty() || new.comparable.is_empty())
+                        && (old.session, old.basis, old.start, old.end)
+                            == (new.session, new.basis, new.start, new.end)
+                    {
+                        new.comparable.clone_from(&old.comparable);
+                    }
+                    payload = serde_json::to_string(&canonical)?;
+                    digest = fingerprint(self.secret, id, revision, &payload);
+                }
+            }
+        }
+        // Even a losing or retried suppression binds its retained evidence.
+        // A conflicting owner must leave the entire delivery unacknowledged.
+        for span in fact.retained.iter().flatten() {
+            if !recovery::covered(db, self.scope, id, span).await?
+                && !reserve(db, self.scope, id, span).await?
+            {
+                return Err("cannot preserve retained interval".into());
+            }
+        }
+        let insert = sqlx::query(
+            "INSERT INTO aue_revisions VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+        )
+        .bind(self.scope)
+        .bind(id)
+        .bind(revision)
+        .bind(&digest)
+        .bind(&payload)
+        .bind(now)
+        .execute(&mut *db)
+        .await?;
+        if insert.rows_affected() == 0 {
+            return Ok(Applied::Repeat);
+        }
+        let deleted = i64::from(fact.deleted);
+        let changed=sqlx::query("INSERT INTO aue_events VALUES($1,$2,$3,$4,$5,$6,0,$7)
+            ON CONFLICT(scope,event_id) DO UPDATE SET revision=excluded.revision,digest=excluded.digest,
+            happened=excluded.happened,payload=excluded.payload,conflicted=0,deleted=excluded.deleted
+            WHERE (aue_events.deleted=0 AND (excluded.revision>aue_events.revision OR excluded.deleted=1))
+               OR (aue_events.deleted=1 AND excluded.deleted=1 AND
+                   (excluded.revision,excluded.digest)>(aue_events.revision,aue_events.digest))")
+            .bind(self.scope).bind(id).bind(revision).bind(&digest).bind(fact.at).bind(&payload).bind(deleted).execute(&mut *db).await?;
+        let mut result = if changed.rows_affected() == 1 {
+            if revision == 1 {
+                Applied::New
+            } else {
+                Applied::Revised
+            }
+        } else {
+            let conflict=sqlx::query("UPDATE aue_events SET conflicted=1 WHERE scope=$1 AND event_id=$2 AND revision=$3 AND deleted=0")
+                .bind(self.scope).bind(id).bind(revision).execute(&mut *db).await?;
+            if conflict.rows_affected() == 1 {
+                Applied::Conflict
+            } else {
+                Applied::Older
+            }
+        };
+        // Different machines can observe different intermediate totals. Keep
+        // already credited intervals and quarantine any intersecting new one.
+        if let Some(span) = &fact.span
+            && matches!(result, Applied::New | Applied::Revised)
+            && !fact.deleted
+            && !reserve(db, self.scope, id, span).await?
+        {
+            sqlx::query("UPDATE aue_events SET conflicted=1 WHERE scope=$1 AND event_id=$2")
+                .bind(self.scope)
+                .bind(id)
+                .execute(&mut *db)
+                .await?;
+            result = Applied::Conflict;
+        }
+        if let Some(remaining) = &mut self.remaining {
+            if *remaining <= 0 {
+                return Err("pending limit".into());
+            }
+            *remaining -= 1;
+            let seq: i64 = sqlx::query_scalar(
+                "UPDATE aue_scopes SET generation=generation+1 WHERE scope=$1 RETURNING generation",
+            )
+            .bind(self.scope)
+            .fetch_one(&mut *db)
+            .await?;
+            sqlx::query("INSERT INTO aue_outbox VALUES($1,$2,$3,$4,$5,$6,$7)")
+                .bind(self.scope)
+                .bind(self.installation)
+                .bind(seq)
+                .bind(id)
+                .bind(revision)
+                .bind(&digest)
+                .bind(now)
+                .execute(&mut *db)
+                .await?;
+        }
+        Ok(result)
+    }
+}
+
+pub fn fingerprint(secret: &Key, id: &str, revision: i64, payload: &str) -> String {
+    hex(key(
+        secret,
+        &[
+            b"fact",
+            id.as_bytes(),
+            &revision.to_le_bytes(),
+            payload.as_bytes(),
+        ],
+    ))
+}

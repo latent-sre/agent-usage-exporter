@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Include a nonstandard build root with spaces, a stale home and a clean file.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+trap 'rm -r -- "$work"' EXIT
+export CARGO_HOME="$work/PRIVATE registry"
+printf '\0/cargo/registry/src/example\0' > "$work/clean"
+./ci/check-paths "$work/clean"
+for path in "$CARGO_HOME/registry/src" "/home/PRIVATE/old" "$PWD/PRIVATE/src"; do
+    printf '\0%s\0' "$path" > "$work/input"
+    if ./ci/check-paths "$work/input" > "$work/out" 2>&1 || grep -q PRIVATE "$work/out"; then
+        echo 'Expected a redacted rejection of a local build path' >&2
+        exit 1
+    fi
+done

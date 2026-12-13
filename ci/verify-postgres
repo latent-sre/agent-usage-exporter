@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Run only against a disposable, loopback PostgreSQL cluster under the CI user.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+work=$(mktemp -d)
+cleanup() {
+    if [[ -f "$work/data/postmaster.pid" ]]; then
+        pg_ctl -D "$work/data" -m fast -w stop
+    fi
+    rm -r -- "$work"
+}
+trap cleanup EXIT
+if ! command -v initdb >/dev/null; then
+    pg_bin=$(pg_config --bindir)
+    export PATH="$pg_bin:$PATH"
+fi
+openssl rand -hex 32 > "$work/pw"
+initdb -D "$work/data" --no-locale -E UTF8 -U trial --auth-local=trust --auth-host=scram-sha-256 --pwfile="$work/pw" >"$work/init.log"
+pg_ctl -D "$work/data" -l "$work/log" -o "-c listen_addresses='' -c unix_socket_permissions=0700 -k $work" -w start
+printf 'postgresql://trial@localhost:5432/postgres?host=%s\n' "$work" >"$work/url"
+
+# The temporary cluster belongs only to this test. An older recipient must
+# refuse the revision without losing local evidence or acknowledging a batch.
+export PGUSER=trial PGHOST="$work" PGPORT=5432 PGDATABASE=postgres
+openssl rand -hex 32 > "$work/key"
+printf '%s\n' '{"type":"assistant","requestId":"synthetic","message":{"id":"r","usage":{"output_tokens":80}}}' > "$work/input"
+options=(--hybrid --key-file "$work/key" --postgres-file "$work/url" --installation a --account test --history-dir "$work/offline")
+exporter=target/debug/ai-exporter
+cargo build --locked
+# Independent installations can bootstrap a completely empty shared
+# database at the same time. Every writer must succeed, with one credit.
+python3 - "$exporter" "$work" <<'PY'
+import json
+import subprocess
+import sys
+
+binary, work = sys.argv[1:]
+writers = [subprocess.Popen([
+    binary, "import", "--postgres-file", work + "/url", "--key-file", work + "/key",
+    "--account", "concurrent", "--installation", str(i), "--claude", work + "/input",
+], stdout=subprocess.PIPE) for i in range(12)]
+results = [p.communicate(timeout=30)[0] for p in writers]
+assert all(p.returncode == 0 for p in writers)
+assert sum(json.loads(out)["accepted"] for out in results) == 1
+assert sum(json.loads(out)["repeats"] for out in results) == 11
+PY
+AUE_TEST_POSTGRES_FILE="$work/url" cargo test --locked --test history -- --ignored
+"$exporter" import "${options[@]}" --claude "$work/input"
+psql -X -v ON_ERROR_STOP=1 -c 'UPDATE aue_protocol SET version=0'
+if "$exporter" sync "${options[@]}"; then
+    echo 'Incompatible delivery protocol accepted' >&2
+    exit 1
+fi
+"$exporter" verify "${options[@]}" | python3 -c 'import json,sys; assert json.load(sys.stdin)["pending"]==1'
+psql -X -v ON_ERROR_STOP=1 -c 'UPDATE aue_protocol SET version=1'
+"$exporter" sync "${options[@]}" | python3 -c 'import json,sys; assert json.load(sys.stdin)["acknowledged"]==1'
+
+# An empty restore has no pending local deliveries. Compare, repair from
+# retained revisions and only then resume. Use a separate disposable database.
+createdb restored
+printf 'postgresql://trial@localhost:5432/restored?host=%s\n' "$work" > "$work/url"
+"$exporter" sync "${options[@]}" | python3 -c 'import json,sys; assert json.load(sys.stdin)["acknowledged"]==0'
+"$exporter" report "${options[@]}" --fleet | python3 -c 'import json,sys; assert json.load(sys.stdin)["total"]["tokens"]==0'
+"$exporter" migrate "${options[@]}" --to postgres --apply | python3 -c 'import json,sys; v=json.load(sys.stdin); assert v["matched"] and v["destination"]["tokens"]==80'
+
+# Restart on a private test port with a fresh test CA. A rejected server
+# must leave the local queue untouched. Never put credentials in argv.
+pg_ctl -D "$work/data" -m fast -w stop
+openssl req -new -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=demo-ca \
+    -addext basicConstraints=critical,CA:TRUE -keyout "$work/ca.key" -out "$work/ca.crt" 2>"$work/tls.log"
+openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost \
+    -keyout "$work/data/server.key" -out "$work/server.csr" 2>>"$work/tls.log"
+printf 'subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n' > "$work/extensions"
+openssl x509 -req -days 1 -in "$work/server.csr" -extfile "$work/extensions" \
+    -CA "$work/ca.crt" -CAkey "$work/ca.key" -CAcreateserial -out "$work/data/server.crt" 2>>"$work/tls.log"
+port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+pg_ctl -D "$work/data" -l "$work/log" -o "-c listen_addresses=127.0.0.1 -c ssl=on -p $port -k $work" -w start
+printf '%s\n' '{"type":"assistant","requestId":"retry","message":{"id":"r","usage":{"output_tokens":20}}}' >> "$work/input"
+"$exporter" import "${options[@]}" --claude "$work/input"
+printf 'postgresql://trial:%s@127.0.0.1:%s/postgres?sslmode=verify-full' "$(<"$work/pw")" "$port" > "$work/url"
+if "$exporter" sync "${options[@]}"; then
+    echo 'Untrusted server accepted' >&2
+    exit 1
+fi
+"$exporter" verify "${options[@]}" | python3 -c 'import json,sys; assert json.load(sys.stdin)["pending"]==1'
+printf '&sslrootcert=%s/ca.crt\n' "$work" >> "$work/url"
+"$exporter" sync "${options[@]}" | python3 -c 'import json,sys; assert json.load(sys.stdin)["acknowledged"]==1'
+"$exporter" report "${options[@]}" --fleet | python3 -c 'import json,sys; assert json.load(sys.stdin)["total"]["tokens"]==100'

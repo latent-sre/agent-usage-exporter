@@ -62,6 +62,80 @@
       "targets": [{"refId": "A", "expr": "ai_unclassified_tokens_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{model}}"}],
       "options": {"graphMode": "none", "textMode": "value_and_name"},
       "fieldConfig": {"defaults": {"thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}]}, "decimals": 0}}
+    },
+    {
+      "id": 8, "type": "stat", "title": "Local quota remaining · fresh observations",
+      "gridPos": {"x": 0, "y": 18, "w": 12, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_quota_remaining_ratio", "instant": true, "range": false, "legendFormat": "{{agent}} · {{bucket}} · {{window}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "percentunit", "noValue": "Unknown", "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "orange", "value": 0.05}, {"color": "green", "value": 0.2}]}}}
+    },
+    {
+      "id": 9, "type": "stat", "title": "Sessions started",
+      "gridPos": {"x": 12, "y": 18, "w": 6, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_sessions_started_total", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"}
+    },
+    {
+      "id": 10, "type": "stat", "title": "Completed turns",
+      "gridPos": {"x": 18, "y": 18, "w": 6, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_turns_total", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"}
+    },
+    {
+      "id": 11, "type": "stat", "title": "Native subtotals · already included in usage",
+      "description": "Only available with native inclusive streams. Never add to classified or reported totals.",
+      "gridPos": {"x": 0, "y": 23, "w": 12, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_included_tokens_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{model}} · {{type}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"}
+    },
+    {
+      "id": 12,
+      "type": "stat",
+      "title": "Estimated USD by token class",
+      "description": "Offline estimates for priced quantities only. Excludes actual charges.",
+      "gridPos": {"x": 12, "y": 23, "w": 12, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_estimated_cost_usd_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{model}} · {{type}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "currencyUSD", "noValue": "Unknown", "decimals": 6}}
+    },
+    {
+      "id": 13,
+      "type": "stat",
+      "title": "Tokens without a price",
+      "description": "Unknown model, date or rate. Do not infer a zero price.",
+      "gridPos": {"x": 0, "y": 27, "w": 12, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_unpriced_tokens_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{model}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "short", "noValue": "Unknown", "decimals": 0}}
+    },
+    {
+      "id": 14,
+      "type": "stat",
+      "title": "Claude cache reads · share of classified input",
+      "description": "Since startup. Requires a positive denominator and a complete, aligned input breakdown on every credited Claude request. Independent native streams cannot establish coverage.",
+      "gridPos": {"x": 12, "y": 27, "w": 12, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "sum by (agent) (ai_tokens_total{agent=\"claude\",type=\"cache_read\"}) / (sum by (agent) (ai_tokens_total{agent=\"claude\",type=~\"input|cache_read|cache_write\"}) > 0) and on (agent) (min by (agent) (ai_input_breakdown_complete{agent=\"claude\"}) == 1)", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "percentunit", "noValue": "Unknown", "decimals": 1}}
+    },
+    {
+      "id": 15,
+      "type": "stat",
+      "title": "Quota available",
+      "description": "1 means a fresh observation. A stale snapshot is 0 and its numeric ratio disappears.",
+      "gridPos": {"x": 0, "y": 31, "w": 12, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_quota_available", "instant": true, "range": false, "legendFormat": "{{agent}} · {{bucket}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "short", "noValue": "Unknown", "decimals": 0}}
     }
   ]
 }

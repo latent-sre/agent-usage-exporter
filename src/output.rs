@@ -19,10 +19,12 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tonic::{Code, transport::Channel};
+use tonic_types::StatusExt;
 
 const MAX_ACK: usize = 65536;
 const ATTEMPT_LIMIT: u32 = 3;
 const TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 pub type Observer = Arc<OnceLock<Weak<Metrics>>>;
 
 enum Client {
@@ -169,6 +171,24 @@ enum Fault {
 }
 
 impl Fault {
+    fn grpc(status: tonic::Status) -> Self {
+        // OTLP permits retrying resource exhaustion only when the server
+        // explicitly signals recovery via google.rpc.RetryInfo.
+        let info = status.get_details_retry_info();
+        match status.code() {
+            Code::ResourceExhausted if info.is_none() => Self::Rejected,
+            Code::ResourceExhausted
+            | Code::Cancelled
+            | Code::DeadlineExceeded
+            | Code::Aborted
+            | Code::OutOfRange
+            | Code::Unavailable
+            | Code::DataLoss => {
+                Self::Retry(info.and_then(|i| i.retry_delay).filter(|d| !d.is_zero()))
+            }
+            _ => Self::Rejected,
+        }
+    }
     fn reason(&self) -> &'static str {
         match self {
             Self::Transport => "transport",
@@ -188,7 +208,10 @@ impl Fault {
     }
     fn delay(&self, attempt: u32) -> Option<Duration> {
         match self {
-            Self::Retry(Some(delay)) => Some(*delay),
+            // Do not retry earlier than requested when the hint exceeds our budget.
+            Self::Retry(Some(delay)) => {
+                (*delay <= MAX_RETRY_DELAY).then(|| (*delay * (1 << attempt)).min(MAX_RETRY_DELAY))
+            }
             Self::Retry(None) | Self::Transport | Self::Timeout => {
                 let jitter = getrandom::u64().unwrap_or_default() % 50;
                 Some(Duration::from_millis((100 << attempt) + jitter))
@@ -208,7 +231,6 @@ fn retry_after(header: &str) -> Option<Duration> {
                 .ok()
                 .map(|v| v.duration_since(SystemTime::now()).unwrap_or_default())
         })
-        .map(|delay| delay.min(Duration::from_secs(60)))
 }
 
 impl Client {
@@ -219,15 +241,7 @@ impl Client {
                 .export(batch.clone())
                 .await
                 .map(|r| r.into_inner())
-                .map_err(|e| match e.code() {
-                    Code::Cancelled
-                    | Code::DeadlineExceeded
-                    | Code::Aborted
-                    | Code::OutOfRange
-                    | Code::Unavailable
-                    | Code::DataLoss => Fault::Retry(None),
-                    _ => Fault::Rejected,
-                }),
+                .map_err(Fault::grpc),
             Self::Http(client, url) => {
                 let mut response = client
                     .post(url)
@@ -288,6 +302,9 @@ impl PushMetricExporter for Sink {
                 None => 0,
             })
             .sum::<usize>();
+        if let Some(m) = self.queue.metrics() {
+            m.snapshot_points(self.queue.name, points);
+        }
         if points == 0 {
             return Ok(());
         }
@@ -298,7 +315,12 @@ impl PushMetricExporter for Sink {
             .try_acquire_many_owned(u32::try_from(points).map_err(|_| unavailable())?)
         else {
             if let Some(m) = self.queue.metrics() {
-                m.drop_points(self.queue.name, "queue_full", points as u64)
+                let reason = if points > self.queue.capacity {
+                    "snapshot_too_large"
+                } else {
+                    "queue_full"
+                };
+                m.drop_points(self.queue.name, reason, points as u64)
             }
             return Err(unavailable());
         };

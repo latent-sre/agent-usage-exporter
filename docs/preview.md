@@ -1,10 +1,10 @@
 # Local live exporter
 
-This development build targets Linux and an isolated single-user environment. It reads only selected regular JSONL files. Use synthetic data while real CLI versions and privacy controls remain unqualified. There is no provider login, automatic discovery of private history or provider settings change.
+This development build targets Linux and an isolated single-user environment. It reads selected regular JSONL files or explicitly configured directories. Start with synthetic data. Select private inputs only with permission and after checking access controls. The exporter never searches the home directory by default, logs into a provider or changes provider settings.
 
 ## Try one increment
 
-From the repository root with rustup and a C toolchain, build with `cargo build --release --locked`. Run this in a shell and keep the printed temporary directory for the next step.
+From the repository root with rustup and a C toolchain, build with `cargo build --release --locked` and run `./ci/check-paths target/release/ai-exporter` for [build path privacy](../SECURITY.md#build-path-privacy). Run this in a shell and keep the printed temporary directory for the next step.
 
 ```sh
 work=$(mktemp -d)
@@ -31,19 +31,72 @@ Run `ai-exporter serve --help`. The listener is IPv4 loopback only. Use one priv
 
 | Option | Coverage |
 | --- | --- |
-| `--claude FILE` | Repeatable. Assistant usage needs a request ID and message ID. The first complete observation wins across selected files. Conflicting revisions increment discrepancies without changing live counters. No historical correction ledger |
+| `--claude FILE` | Repeatable. Assistant usage needs a request ID and message ID. The first complete observation wins across selected files. Conflicting revisions increment discrepancies without changing live counters. Use [separate history](history.md) for corrections |
 | `--codex FILE` | One session with `session_meta.payload.id`, optional `turn_context` model and running `token_count` snapshots. First total is the baseline. Ignore last usage. Reject regressions, conflicting session IDs and unresolved forks. Use the [token counting rules](metrics.md#token-consumption) for input, output, reasoning, reported and unclassified usage |
-| `--agy FILE --conversation ALIAS` | One interactive transcript. Use the same local alias for copies and a different one per conversation. Count completed MODEL PLANNER_RESPONSE steps by index. Report inclusive output with unknown model when absent. No headless or database reading yet |
-| `--port 9108 --poll-ms 1000` | Default scrape port and polling interval. Up to 32 files. No parent traversal or symlinks. A failed check sets the agent down while other files continue. Parse failures and ambiguous identities have separate counters |
+| `--agy FILE --conversation ALIAS` | One interactive transcript. Use the same local alias for copies and a different one per conversation. Count completed MODEL PLANNER_RESPONSE steps by index. Report inclusive output with unknown model when absent. No database reading yet |
+| `--agy-headless FILE` | Alternative to interactive agy. Read [JSON or streaming JSON](https://antigravity.google/docs/cli/headless/) results with one fresh conversation per invocation. Skip intermediate steps. A changed result for the same conversation is ambiguous. Do not mix representations of a conversation across profiles |
+| `--port 9108 --poll-ms 1000` | Default scrape port and polling interval. Up to 32 individually selected files. No parent traversal or symlinks. A failed check sets the agent down while other files continue. Parse failures and ambiguous identities have separate counters |
 | `--otlp-http 4318`, `--otlp-grpc 4317` | Optional local collectors. Use independent destinations. HTTP uses binary protobuf at /v1/metrics. Default export interval 5000 ms, adjustable with `--export-ms`. See [delivery behavior](#delivery-behavior) for retry and capacity limits |
 
-The [metrics catalog](metrics.md) defines units and labels. The [token coverage table](metrics.md#token-consumption) describes the implemented counters. Reader health, exclusions and push acknowledgments are also available. See [adapter allowlist](../src/provider.rs) for model aliases. Capability, account, quota, version, other token classes and cost coverage remain open.
+The [metrics catalog](metrics.md) defines units and labels. The [token coverage table](metrics.md#token-consumption) describes the implemented counters. Reader health, exclusions and push acknowledgments are also available. See [adapter allowlist](../src/provider.rs) for model aliases. The [activity and quota contract](metrics.md#quotas) describes the additional Codex fields. Automatic account attribution remains open.
+
+## Private configuration and diagnostics
+
+```sh
+ai-exporter init --config exporter.toml --claude session.jsonl
+ai-exporter config-schema
+ai-exporter doctor --config exporter.toml
+ai-exporter serve --config exporter.toml
+```
+
+`init` creates a new owner-only TOML file and refuses to overwrite an existing one. Edit the file in a private directory. Use either `--config` or individual serve flags. Relative paths resolve from the config directory. The 64 KiB config limit, owner-only permissions, strict keys, version, timeouts and port checks apply before opening state. The JSON Schema describes field types and ranges. Use doctor to check cross-field constraints, file access and the existing live schema read-only. An incompatible or unrecovered database needs operator review before a version change.
+
+```toml
+version = 1
+state_dir = "state"
+port = 9108
+poll_ms = 1000
+# scrape_token_file = "scrape.token"
+# otlp_http = 4318
+# otlp_grpc = 4317
+# export_ms = 5000
+# queue_points = 1024
+# receive_http = 14318
+# receive_grpc = 14317
+# receiver_token_file = "receiver.token"
+
+[sources]
+claude = ["session.jsonl"]
+```
+
+`doctor` performs a read-only source and state permission check and probes configured loopback destinations over TCP. Only delivery metrics verify a collector acknowledgment. `/healthz` checks HTTP liveness and `/readyz` returns 503 while a selected file is unavailable or behind. Both endpoints omit source details. Set `scrape_token_file` or `--scrape-token-file` for Bearer authentication on `/metrics`. Configure Alloy with a matching `bearer_token_file`. Apply the receiver token file rules below and use separate credentials. The [stack test](../examples/README.md) creates disposable credentials for every run.
+
+## Follow new sessions
+
+To follow a provider as it creates sessions, replace its individual file selection with one root. Use `--claude-root`, `--codex-root`, `--agy-root` or the following TOML table. Choose only the providers you need. Keep archives outside the selected directories.
+
+```toml
+[watch]
+claude_root = "/private/claude/projects"
+codex_root = "/private/codex/sessions"
+agy_root = "/private/antigravity-cli/brain"
+```
+
+Claude and Codex scan nested `.jsonl` files. Antigravity reads only `<conversation>/.system_generated/logs/transcript.jsonl` and keys step IDs by conversation. Symlinks are skipped. Each root allows 4,096 files, 100,000 entries and 24 directory levels. Discovery runs at the polling interval with a one-second minimum. An empty readable root is healthy. A failed discovery marks that provider down and retries with its previous file set. Check the tracked file count as well as readiness.
+
+The first scan of existing files establishes a baseline and can read substantial history. Later scans use checkpoints. A newly discovered file may already contain a complete turn. A missing root on the first scan establishes an empty baseline. An incomplete or inaccessible initial scan waits for a successful baseline. Watched inputs require a source timestamp strictly after the scan began and no more than 60 seconds ahead. Fractional timestamps can establish activity within the startup second. Undated rows and whole-second ties remain excluded. Replacement files and restarts establish a new baseline. Counters show activity since launch. They do not backfill downtime.
+
+## Activity and quota
+
+For a Codex file or sessions root belonging to one known profile, set `codex_quota = true` or pass `--codex-quota`. This opts into the local account scope. The exporter reads passive snapshots only. Omit the setting when multiple accounts share the input. `quota_ttl` defaults to 300 seconds. Stale observations retain their timestamp and availability flag while their ratio and exhaustion state disappear. No provider commands run.
+
+Use the [activity and capability metrics](metrics.md#agent-activity-versions-and-capabilities) to distinguish observed support from configuration. A malformed quota can fail a quota check while verified token collection continues. A zero activity count with an up reader indicates no recorded starts or completions since baseline. It says nothing about how many agents remain open.
 
 ## Delivery behavior
 
-Each destination has a separate in-memory queue. `--queue-points` defaults to 1,024 numeric or histogram points per destination including the batch in flight. A snapshot that cannot fit is discarded as a whole. Size the limit above the largest single export. Monitor `ai_exporter_queue_size`, `ai_exporter_queue_capacity`, `ai_exporter_export_retries_total` and `ai_exporter_metrics_dropped_total` separately for HTTP and gRPC.
+Each destination has a separate in-memory queue. `--queue-points` defaults to 1,024 numeric or histogram points per destination including the batch in flight. The supported range is 64 to 65,536. Increase older settings below 64 before upgrading. A snapshot that cannot fit is discarded as a whole. Compare `ai_exporter_snapshot_points` with capacity under load. A `snapshot_too_large` drop needs more capacity or fewer series. A `queue_full` drop can clear as the destination catches up. Monitor `ai_exporter_queue_size`, `ai_exporter_queue_capacity`, `ai_exporter_export_retries_total` and `ai_exporter_metrics_dropped_total` separately for HTTP and gRPC.
 
-Each attempt times out after two seconds. Transient failures get up to two more attempts at the same snapshot with exponential backoff and jitter. HTTP 429, 502, 503 and 504 can specify Retry-After in seconds or HTTP date format, capped at 60 seconds. The receiver may already have accepted a timed-out request. An exhausted ambiguous delivery has drop reason `unknown`. Partial acknowledgments count accepted and rejected points independently and end retries. Subsequent cumulative exports cover prior counter increments within this process. A process restart loses any undelivered snapshots.
+Each attempt times out after two seconds. Transient failures get up to two more attempts at the same snapshot with exponential backoff and jitter. HTTP 429, 502, 503 and 504 can specify Retry-After in seconds or HTTP date format. Retryable gRPC failures honor `google.rpc.RetryInfo`. A gRPC `RESOURCE_EXHAUSTED` response needs this signal to be retried. Each retry delay is capped at 60 seconds. A longer server hint ends retries for that snapshot to avoid sending early. The receiver may already have accepted a timed-out request. An exhausted ambiguous delivery has drop reason `unknown`. Partial acknowledgments count accepted and rejected points independently and end retries. Subsequent cumulative exports cover prior counter increments within this process. A process restart loses any undelivered snapshots.
 
 ## Native Claude opt-in
 
@@ -51,17 +104,21 @@ Select `--receive-http PORT`, `--receive-grpc PORT` or both, with `--receiver-to
 
 This selects native telemetry as the **only live Claude writer** until shutdown. If also selected, Claude files continue to advance private checkpoints and reader health. A healthy file check cannot establish native availability. Watch received, rejected and duplicate point counters. There is no automatic fallback.
 
-The [Claude counter mapping](https://code.claude.com/docs/en/monitoring-usage) accepts uncompressed monotonic `claude_code.token.usage` sums in `tokens` with a recognized token type, a session ID and nonnegative integral values. It needs valid start and end times. First cumulative points and resets establish zero-credit baselines. A delta must begin after startup. Exact repeats of the latest interval are acknowledged once per stream. Overlapping, reordered or unsupported points get partial rejection. Gaps can miss activity. Session, model, type, query source and effort identify a private stream. Keep a single producer per such combination. Multiple processes sharing a session or additional independent dimensions may collide. No request-level claims apply.
+The [Claude counter mapping](https://code.claude.com/docs/en/monitoring-usage) accepts uncompressed monotonic `claude_code.token.usage` sums in `tokens` with a recognized token type, a session ID and nonnegative integral values. It needs valid start and end times. First cumulative points and resets establish zero-credit baselines, including a cumulative point whose nonzero start equals its end. Native mappings accept nonnegative signed 64-bit integers or integral doubles below 2⁵³. Each credited increment is limited to 4,294,967,295 after baseline subtraction. A delta must begin after startup. Exact repeats of the latest interval are acknowledged once per stream. Overlapping, reordered or unsupported points get partial rejection. A gap between accepted intervals increments `ai_otlp_interval_gaps_total`. The next delta covers only its own interval. Session, model, type, query source and effort identify a private stream. Keep a single producer per such combination. Multiple processes sharing a session or additional independent dimensions may collide. No request-level claims apply.
 
-The receivers limit messages to 256 KiB, process up to 512 points per request, restrict each point to 32 attributes and cap private stream state at 1,024 keys until restart. Neither traces nor logs are accepted. Native Codex histogram mapping and agy OTLP support are unverified. No receiver or outbound collector is enabled by default.
+Use `--native-mapping codex` to select Codex instead. This keeps Claude files active. The [Codex mapping](metrics.md#token-consumption) reads histogram sums with no declared unit, checks bucket shape, and requires stable bounds and nondecreasing counts for a cumulative series. Keep only one producer per receiver. Different processes can emit identical attributes. The exporter can suppress a retry or reject overlap but cannot distinguish those processes reliably.
+
+For a separately instrumented client, choose `genai-claude`, `genai-codex` or `genai-agy` explicitly. This is an operator assertion about the sole producer. The agent label never comes from the sender. The mapping accepts the five development inference usage counters only. Include the same model, operation and provider attributes on successive points. Incoming dimensions outside the allowlist do not separate streams. Use dedicated listeners in separate profiles for independent producers.
+
+The receivers limit messages to 256 KiB, process up to 512 points per request, restrict each point to 32 attributes and cap private stream state at 1,024 keys until restart. Neither traces nor logs are accepted. Both transports share one mapping and one in-memory replay cache. Agy native OTLP support remains unconfirmed. No receiver or outbound collector is enabled by default.
 
 ## Recovery boundaries
 
-The reader examines at most 512 rows and 1 MiB plus one lookahead byte per source per pass. It waits for a newline and skips oversized rows through the next newline. SQLite commits the cursor, provider context and keyed BLAKE3 replay evidence together before any live credit. No raw source lines, identifiers or paths are stored. Running totals also have a session checkpoint so that a rotated Codex file missing an intermediate snapshot cannot lower its baseline. The streams table is added on first open. An older build will not maintain it. Back up private state with collection stopped before changing versions. Identity storage grows with the number of distinct records. Protect the database and its local key together.
+The reader examines at most 512 rows and 1 MiB plus one lookahead byte per source per pass. It waits for a newline and skips oversized rows through the next newline. For oversized Codex rows, the reader examines at most 512 bytes of the prefix to recognize response items and item-completed events. Those count as processed non-usage rows. Oversized token events and unrecognized prefixes still count as errors. The reader never interprets the skipped content as usage. SQLite commits the cursor, provider context and keyed BLAKE3 replay evidence together before any live credit. No raw source lines, identifiers or paths are stored. Running totals also have a session checkpoint so that a rotated Codex file missing an intermediate snapshot cannot lower its baseline. The streams table is added on first open. An older build will not maintain it. Back up private state with collection stopped before changing versions. Identity storage grows with the number of distinct records. Protect the database and its local key together.
 
 On upgrade, existing two-field Codex checkpoints still supply output and reasoning. Newly tracked fields need a baseline before their first increment. A missing field interrupts that field’s deltas. Its previous maximum survives restarts to reject stale observations. A copied Claude request with additional previously untracked fields can register a discrepancy against an old fingerprint without receiving fresh credit. Restore the pre-upgrade state backup if rolling back, as older readers cannot decode all newer checkpoint shapes.
 
-All bytes present on first open, restart, detected truncation or rotation form a baseline, including any row already started. This prevents import spikes and can miss activity across gaps. A keyed 256-byte cursor guard detects many same-inode replacements. Arbitrary in-place edits with an unchanged guard are outside the append-only contract. Timestamped records older than startup or over 60 seconds ahead receive no credit. Undated, previously unseen historical rows appended to active files cannot be distinguished from live usage. Keep imports separate. An unseen series may be absent until the first observation. Counters reset with the process. A crash between commit and delivery can lose an increment. Acknowledgment proves only receiver acceptance.
+For individually selected files, all bytes present on first open, restart, detected truncation or rotation form a baseline, including any row already started. This prevents import spikes and can miss activity across gaps. A keyed 256-byte cursor guard detects many same-inode replacements. Arbitrary in-place edits with an unchanged guard are outside the append-only contract. Timestamped records older than startup or over 60 seconds ahead receive no credit. A Codex token snapshot over that future limit also leaves the session checkpoint unchanged. If a previous build saved a checkpoint beyond the limit, the next valid snapshot becomes a new baseline. A valid turn context can select the current model before that snapshot arrives. Usage across that gap is unknown. Undated, previously unseen historical rows appended to individually selected files cannot be distinguished from live usage. Keep imports separate. An unseen series may be absent until the first observation. Counters reset with the process. A crash between commit and delivery can lose an increment. Acknowledgment proves only receiver acceptance.
 
 ## Build evidence
 
@@ -75,9 +132,31 @@ Use a static musl build on Linux amd64 with rustup and musl-gcc available. Copy 
 ```sh
 rustup target add x86_64-unknown-linux-musl
 cargo build --locked --release --target x86_64-unknown-linux-musl
+./ci/check-paths target/x86_64-unknown-linux-musl/release/ai-exporter
 mkdir -p target/image
 cp Dockerfile .dockerignore target/x86_64-unknown-linux-musl/release/ai-exporter target/image/
 docker build --network=none -t ai-exporter:dev target/image
 ```
 
 The [image](../Dockerfile) uses a numeric unprivileged user and a static binary. Use a dedicated read-only source mount and a separate private writable state directory owned by the selected UID. A neighboring collector must share the same isolated network namespace for loopback access. Publishing a port alone will not reach it. The container has no CLI tools, shell or provider credentials. See [packaging constraints](decisions.md) before testing. Docker runtime and arm64 qualification are still pending.
+
+## Service and upgrade checks
+
+The [user unit](../examples/systemd/ai-exporter-user.service) expects a binary under `~/.local/bin` and private TOML under `~/.config/ai-exporter`. Select only the necessary read-only files. The [system unit](../examples/systemd/ai-exporter.service) uses a dedicated service account with no home access. It suits loopback OTLP reception. The system config and token files must be owned by the service user with mode 0600. Set `state_dir = "/var/lib/ai-exporter"` in that config. For either unit, protect the scrape port, disable core dumps and check `doctor` as the intended user first.
+
+For a private upgrade, compare `REVISION` and verify the checksums in the [artifact directory](../CONTRIBUTING.md#verification-and-private-delivery). Test the new binary with a copy of the configuration and synthetic inputs in an isolated environment. Stop the old process before copying its whole private state directory. Keep the old executable and its matching state, key and configuration together. Start only one writer on a given state directory. Recheck readiness, fresh increments and both destinations. Roll back the complete saved set if any check fails. A restored live checkpoint establishes a fresh baseline. Review offline history for any missed interval. Do not restore a disconnected replica without reconciling outstanding revisions and deletions.
+
+## Preview and roll back a passive integration
+
+Run `ai-exporter init` in a private directory and prepare an explicit synthetic source. The following commands select an input in the exporter's configuration only. Provider settings, managed policy, sign-in files and status lines stay untouched.
+
+```sh
+ai-exporter configure claude --source session.jsonl --dry-run
+ai-exporter configure claude --source session.jsonl --apply
+ai-exporter doctor
+ai-exporter configure claude --rollback --apply
+```
+
+Source paths are relative to the config directory. Claude appends one selection, Codex replaces the selected file and interactive agy also needs `--conversation`. A native writer for the same provider blocks passive selection. Preview is the default. Application rewrites the typed TOML, which reformats it and removes comments. Keep the private `.rollback` file for one pending change. It preserves the exact original bytes. Rollback refuses to replace any subsequent edit. To keep a verified change, archive the rollback file privately before another change. Restart the service to pick up new settings.
+
+Trace and log processing stay disabled. The only exposed OTLP service is MetricsService. There is no receiver, persistence or forwarding path for either signal. A future opt-in implementation would require independent enablement and credentials, an allowlist for typed measurements with content excluded before queuing, coverage and rejection counters per signal, and a privacy replay against both transports. A metrics mapping cannot authorize either signal.
