@@ -266,11 +266,14 @@ impl Import {
                     .fetch_optional(&mut *w.tx)
                     .await?;
                     if let Some(saved) = saved {
-                        source.context().previous = Some(serde_json::from_str(&saved)?);
+                        source
+                            .context()
+                            .resume_history(serde_json::from_str(&saved)?);
                     }
                 }
-                let (cursor, mut batch, done) =
-                    tokio::task::block_in_place(|| source.read(&secret, false))?;
+                let (cursor, mut batch, done) = tokio::task::block_in_place(|| {
+                    source.read(&secret, reader::ReadMode::History)
+                })?;
                 let invalid = batch.invalid + batch.huge;
                 let baselines = batch.baselines;
                 summary.rows += batch.rows;
@@ -316,13 +319,33 @@ impl Import {
                 }
                 if let Some(mut writer) = writer {
                     if let (Some(session), Some(totals)) =
-                        (cursor.context.session, cursor.context.previous)
+                        (cursor.context.session, cursor.context.history_checkpoint())
                     {
                         sqlx::query("INSERT INTO aue_streams VALUES($1,$2,$3) ON CONFLICT(scope,session_id) DO UPDATE SET totals=excluded.totals")
                             .bind(writer.scope).bind(within(session)).bind(serde_json::to_string(&totals)?).execute(&mut *writer.tx).await?;
                     }
                     let mut repeats = batch.duplicates;
                     for (u, _) in batch.usage {
+                        // Earlier files can split or combine intervals already
+                        // credited from another copy. Keep the original intact.
+                        if let Some(span) = u.span.as_deref().filter(|s| s.recovered) {
+                            let reserved: Option<i64> = sqlx::query_scalar(
+                                "SELECT begin_at FROM aue_spans WHERE scope=$1 AND session_id=$2
+                                 AND basis=$3 AND finish>$4 ORDER BY finish LIMIT 1",
+                            )
+                            .bind(writer.scope)
+                            .bind(hex(span.session))
+                            .bind(span.basis)
+                            .bind(span.start)
+                            .fetch_optional(&mut *writer.tx)
+                            .await?;
+                            if reserved.is_some_and(|begin| begin < span.end) {
+                                summary.ambiguous += 1;
+                                batch.ambiguous += 1;
+                                counts.ambiguous_identity_or_total += 1;
+                                continue;
+                            }
+                        }
                         let fact = Fact {
                             agent,
                             model: u.model,

@@ -114,6 +114,9 @@ pub struct Totals {
 pub struct Baseline {
     #[serde(default)]
     pub observed: Option<i64>,
+    // Legacy checkpoints only stored Unix seconds.
+    #[serde(default)]
+    nanos: u32,
     #[serde(flatten)]
     pub last: Totals,
     #[serde(default)]
@@ -121,20 +124,37 @@ pub struct Baseline {
 }
 
 impl Baseline {
-    pub fn new(last: Totals, observed: Option<i64>) -> Self {
+    pub fn new(last: Totals, time: Option<time::OffsetDateTime>) -> Self {
         Self {
             last,
             high: last,
-            observed,
+            observed: time.map(|t| t.unix_timestamp()),
+            nanos: time.map_or(0, |t| t.nanosecond()),
         }
     }
 
-    pub fn advance(&mut self, next: Totals, observed: Option<i64>) -> Result<Tokens, Failure> {
-        // A replay can change the available fields without reducing any
-        // comparable count. Reject it before updating either baseline.
-        if observed
-            .zip(self.observed)
-            .is_some_and(|(new, old)| new < old)
+    pub fn timestamp(&self) -> Option<(i64, u32)> {
+        self.observed.map(|s| (s, self.nanos))
+    }
+
+    pub fn repeat(&mut self, time: Option<time::OffsetDateTime>) {
+        if let Some(t) = time
+            && Some((t.unix_timestamp(), t.nanosecond())) > self.timestamp()
+        {
+            self.observed = Some(t.unix_timestamp());
+            self.nanos = t.nanosecond();
+        }
+    }
+
+    pub fn advance(
+        &mut self,
+        next: Totals,
+        time: Option<time::OffsetDateTime>,
+    ) -> Result<Tokens, Failure> {
+        // Reject stale copies before they can change the breakdown.
+        if time
+            .zip(self.timestamp())
+            .is_some_and(|(new, old)| (new.unix_timestamp(), new.nanosecond()) < old)
         {
             return Err(Failure::Ambiguous);
         }
@@ -166,9 +186,8 @@ impl Baseline {
         };
         let tokens = next.difference(self.last)?;
         *self = Self {
-            last: next,
             high,
-            observed,
+            ..Self::new(next, time)
         };
         Ok(tokens)
     }
@@ -211,8 +230,20 @@ pub struct Span {
     pub basis: i64,
     pub start: i64,
     pub end: i64,
+    // Import hint only. The stored fact must match the same forward delta.
+    #[serde(skip)]
+    pub recovered: bool,
 }
 impl Totals {
+    // Only recover earlier segments on the same cumulative basis. A
+    // missing breakdown must not turn an equal total into an earlier one.
+    pub fn basis(self) -> Option<(i64, u64)> {
+        self.total_tokens
+            .map(|v| (0, v))
+            .or_else(|| self.output_tokens.map(|v| (1, v)))
+            .or_else(|| self.input_tokens.map(|v| (2, v)))
+    }
+
     pub fn span(self, old: Self, session: Key) -> Option<Span> {
         for (basis, prior, current) in [
             (0, old.total_tokens, self.total_tokens),
@@ -227,6 +258,7 @@ impl Totals {
                     basis,
                     start: a.try_into().ok()?,
                     end: b.try_into().ok()?,
+                    recovered: false,
                 });
             }
         }

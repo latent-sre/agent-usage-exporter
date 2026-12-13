@@ -293,6 +293,36 @@ fn postgres_and_hybrid_replay_recovery() {
 }
 
 #[test]
+fn codex_history_counts_earlier_segments_in_both_file_orders() {
+    for reverse in [false, true] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("logs")).unwrap();
+        let header = json!({"type":"session_meta","payload":{"id":"shared"}});
+        let point = |minute, n| json!({"type":"event_msg","timestamp":format!("2026-01-01T00:0{minute}:00Z"),"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":n,"output_tokens":n}}}});
+        for (i, (a, b)) in [(100, 150), (150, 180)].into_iter().enumerate() {
+            let name = if reverse { 1 - i } else { i };
+            fs::write(
+                root.join(format!("logs/{name}.jsonl")),
+                format!("{header}\n{}\n{}\n", point(i, a), point(i + 1, b)),
+            )
+            .unwrap();
+        }
+        let import = ["import", "--codex-root", "logs"];
+        run(root, &[], &import);
+        assert_eq!(run(root, &[], &["verify"])["tokens"], 80);
+        assert_eq!(run(root, &[], &import)["rows"], 0);
+        fs::write(
+            root.join("logs/extension.jsonl"),
+            format!("{header}\n{}\n{}\n", point(0, 100), point(3, 220)),
+        )
+        .unwrap();
+        run(root, &[], &import);
+        assert_eq!(run(root, &[], &["verify"])["tokens"], 120);
+    }
+}
+
+#[test]
 fn codex_copy_missing_an_intermediate_snapshot_is_not_a_second_interval() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
@@ -944,8 +974,11 @@ fn older_codex_copy_cannot_change_the_breakdown_at_midnight() {
     let header = json!({"type":"session_meta","payload":{"id":"boundary"}});
     let token = |t, counts: Value| json!({"timestamp":t,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":counts}}});
     let boundary = "2026-03-09T00:00:00Z";
-    let first = token(boundary, json!({"output_tokens":100,"total_tokens":100}));
-    let old = token("2026-03-08T23:59:59Z", json!({"total_tokens":100}));
+    let first = token(
+        "2026-03-09T00:00:00.900Z",
+        json!({"output_tokens":100,"total_tokens":100}),
+    );
+    let old = token("2026-03-09T00:00:00.100Z", json!({"total_tokens":100}));
     let next = token(
         "2026-03-09T00:01:00Z",
         json!({"output_tokens":180,"total_tokens":180}),
@@ -957,4 +990,332 @@ fn older_codex_copy_cannot_change_the_breakdown_at_midnight() {
     let report = run(root, &[], &["report"]);
     assert_eq!(report["total"]["tokens"], 80);
     assert_eq!(report["total"]["quantities"]["output_inclusive"], 80);
+}
+
+fn write_codex_interval(root: &Path, start: u32, end: u32) {
+    let header = json!({"type":"session_meta","payload":{"id":"PRIVATE"}});
+    let token = |n| json!({"timestamp":START,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":n,"total_tokens":n}}}});
+    fs::write(
+        root.join("interval"),
+        format!("{header}\n{}\n{}\n", token(start), token(end)),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn verify_rejects_damaged_codex_guards() {
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    write_codex_interval(root, 100, 200);
+    run(root, &[], &["import", "--codex", "interval"]);
+    assert_eq!(run(root, &[], &["verify"])["tokens"], 100);
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(root.join("history/ledger.sqlite")),
+    )
+    .await
+    .unwrap();
+    for statement in [
+        "UPDATE aue_spans SET begin_at=150",
+        "UPDATE aue_spans SET event_id='orphan'",
+        "DELETE FROM aue_spans",
+    ] {
+        assert_eq!(
+            sqlx::query(statement)
+                .execute(&mut db)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert!(!command(root, &[], &["verify"]).status.success());
+        sqlx::query("UPDATE aue_spans SET begin_at=100,event_id=(SELECT event_id FROM aue_events)")
+            .execute(&mut db)
+            .await
+            .unwrap();
+    }
+    assert!(
+        !command(root, &[], &["backup", "--to", "copy"])
+            .status
+            .success()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires AUE_TEST_POSTGRES_FILE pointing to a disposable PostgreSQL database"]
+async fn corrected_replica_reserves_the_whole_interval() {
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let mut store = [
+        "--postgres-file",
+        &uri,
+        "--account",
+        "span-correction",
+        "--key-file",
+        "key",
+        "--installation",
+        "a",
+        "--history-dir",
+        "a",
+        "--hybrid",
+    ];
+    for (machine, start, end) in [("a", 150, 200), ("b", 100, 200), ("c", 100, 120)] {
+        store[7] = machine;
+        store[9] = machine;
+        write_codex_interval(root, start, end);
+        run(root, &store, &["import", "--codex", "interval"]);
+        run(root, &store, &["sync"]);
+        if machine == "b" {
+            let local = run(root, &store, &["explain"]);
+            let event = local["sample"][0]["event"].as_str().unwrap();
+            run(
+                root,
+                &store,
+                &[
+                    "correct",
+                    "--event",
+                    event,
+                    "--revision",
+                    "1",
+                    "--output",
+                    "110",
+                    "--apply",
+                ],
+            );
+            run(root, &store, &["sync"]);
+        }
+    }
+    let fleet = run(root, &store, &["report", "--fleet"]);
+    assert_eq!(fleet["total"]["tokens"], 110);
+    assert_eq!(fleet["conflicts"], 1);
+    // A damaged source must fail before it can replace fleet reservations.
+    store[7] = "b";
+    store[9] = "b";
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(root.join("b/ledger.sqlite")),
+    )
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM aue_spans")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    assert!(
+        !command(root, &store, &["migrate", "--to", "postgres"])
+            .status
+            .success()
+    );
+    // A's deletion carries a narrower interval than B's winning correction.
+    store[7] = "a";
+    store[9] = "a";
+    let local = run(root, &store, &["explain"]);
+    let event = local["sample"][0]["event"].as_str().unwrap();
+    run(
+        root,
+        &store,
+        &[
+            "correct",
+            "--event",
+            event,
+            "--revision",
+            "1",
+            "--delete",
+            "--apply",
+        ],
+    );
+    run(root, &store, &["sync"]);
+    let direct = &store[..8];
+    assert_eq!(run(root, direct, &["verify"])["deletions"], 1);
+    run(
+        root,
+        direct,
+        &["retention", "--before", "2026-03-09", "--apply"],
+    );
+    let retained = run(root, direct, &["verify"]);
+    assert_eq!(retained["deletions"], 2);
+    store[9] = "restored";
+    let migrated = run(root, &store, &["migrate", "--to", "sqlite", "--apply"]);
+    assert_eq!(migrated["destination"]["digest"], retained["digest"]);
+    write_codex_interval(root, 110, 130);
+    assert_eq!(
+        run(root, &store, &["import", "--codex", "interval"])["conflicts"],
+        1
+    );
+}
+
+#[test]
+#[ignore = "requires AUE_TEST_POSTGRES_FILE pointing to a disposable PostgreSQL database"]
+fn corrected_replica_keeps_fleet_attribution() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let mut store = [
+        "--postgres-file",
+        &uri,
+        "--account",
+        "aliases",
+        "--key-file",
+        "key",
+        "--installation",
+        "a",
+        "--history-dir",
+        "a",
+        "--hybrid",
+    ];
+    for machine in ["a", "b"] {
+        store[7] = machine;
+        store[9] = machine;
+        run(
+            root,
+            &store,
+            &[
+                "import",
+                "--claude-root",
+                "PRIVATE",
+                "--project",
+                machine,
+                "--task",
+                machine,
+            ],
+        );
+        assert_eq!(run(root, &store, &["sync"])["acknowledged"], 1);
+    }
+    let first = run(root, &store, &["explain", "--fleet"]);
+    let event = first["sample"][0]["event"].as_str().unwrap();
+    run(
+        root,
+        &store,
+        &[
+            "correct",
+            "--event",
+            event,
+            "--revision",
+            "1",
+            "--output",
+            "90",
+            "--apply",
+        ],
+    );
+    // The receipt still authenticates B's original, differently attributed
+    // payload on retry even though the fleet revision is stored under A.
+    let local = root.join("b/ledger.sqlite");
+    let pending = fs::read(&local).unwrap();
+    assert_eq!(run(root, &store, &["sync"])["acknowledged"], 1);
+    fs::write(&local, pending).unwrap();
+    assert_eq!(run(root, &store, &["sync"])["duplicate_receipts"], 1);
+    let fleet = run(root, &store, &["explain", "--fleet"]);
+    assert_eq!(fleet["total"]["tokens"], 1090);
+    for field in ["project", "task"] {
+        assert_ne!(first["sample"][0][field], Value::Null);
+        assert_eq!(fleet["sample"][0][field], first["sample"][0][field]);
+    }
+    let direct = &store[..8];
+    assert_eq!(run(root, direct, &["verify"])["revisions"], 2);
+    for (project, eligible) in [("b", 0), ("a", 1)] {
+        let result = run(
+            root,
+            direct,
+            &[
+                "retention",
+                "--before",
+                "2026-03-09",
+                "--project",
+                project,
+                "--apply",
+            ],
+        );
+        assert_eq!(result["eligible"], eligible);
+    }
+    assert_eq!(run(root, direct, &["verify"])["deletions"], 1);
+}
+
+#[test]
+fn older_codex_file_resumes_without_replacing_or_splitting_prior_credit() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let header = json!({"type":"session_meta","payload":{"id":"shared"}});
+    let point = |n| json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":n}}}});
+    let import = |name| run(root, &[], &["import", "--codex", name]);
+    fs::write(
+        root.join("later"),
+        format!("{header}\n{}\n{}\n{}\n", point(150), point(180), point(200)),
+    )
+    .unwrap();
+    import("later");
+    let start = format!("{header}\n{}\n", point(100));
+    fs::write(root.join("earlier"), &start).unwrap();
+    assert_eq!(import("earlier")["accepted"], 0);
+    fs::write(
+        root.join("earlier"),
+        format!(
+            "{start}{}\n{}\n{}\n{}\n",
+            point(150),
+            point(160),
+            point(180),
+            point(220)
+        ),
+    )
+    .unwrap();
+    let restored = import("earlier");
+    assert_eq!(restored["accepted"], 2); // 100→150 and 200→220 only
+    assert_eq!(restored["conflicts"], 0);
+    assert_eq!(run(root, &[], &["verify"])["tokens"], 120);
+}
+
+#[test]
+#[ignore = "requires AUE_TEST_POSTGRES_FILE pointing to a disposable PostgreSQL database"]
+fn correction_can_retain_a_guard_on_an_earlier_basis() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let mut store = [
+        "--postgres-file",
+        &uri,
+        "--account",
+        "basis",
+        "--key-file",
+        "key",
+        "--installation",
+        "a",
+        "--history-dir",
+        "a",
+        "--hybrid",
+    ];
+    for machine in ["a", "b"] {
+        store[7] = machine;
+        store[9] = machine;
+        write_codex_interval(root, 100, 200);
+        if machine == "a" {
+            // Only the first replica lacks the starting combined total.
+            let file = root.join("interval");
+            let lines = fs::read_to_string(&file).unwrap();
+            fs::write(file, lines.replace(",\"total_tokens\":100", "")).unwrap();
+        }
+        run(root, &store, &["import", "--codex", "interval"]);
+        run(root, &store, &["sync"]);
+    }
+    let local = run(root, &store, &["explain"]);
+    let id = local["sample"][0]["event"].as_str().unwrap();
+    run(
+        root,
+        &store,
+        &[
+            "correct",
+            "--event",
+            id,
+            "--revision",
+            "1",
+            "--output",
+            "110",
+            "--apply",
+        ],
+    );
+    run(root, &store, &["sync"]);
+    assert_eq!(run(root, &store[..8], &["verify"])["tokens"], 110);
 }

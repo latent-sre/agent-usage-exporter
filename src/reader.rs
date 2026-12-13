@@ -67,6 +67,11 @@ pub(crate) struct Cursor {
     skip_content: bool,
     pub(crate) context: Context,
 }
+pub(crate) enum ReadMode {
+    History,
+    Live { quota: bool },
+}
+
 pub struct Source {
     agent: Agent,
     path: PathBuf,
@@ -188,11 +193,11 @@ impl Source {
     }
     // A new file generation is a coverage boundary. Never assume a replacement
     // contains only fresh records, even if its length exceeds the previous one.
-    pub(crate) fn read(
-        &mut self,
-        secret: &Key,
-        quota_enabled: bool,
-    ) -> Result<(Cursor, Batch, bool)> {
+    pub(crate) fn read(&mut self, secret: &Key, mode: ReadMode) -> Result<(Cursor, Batch, bool)> {
+        let (live_cutoff, quota_enabled) = match mode {
+            ReadMode::History => (None, false),
+            ReadMode::Live { quota } => (Some(crate::now() as i64 + 60), quota),
+        };
         let mut file = open(&self.path)?;
         let m = file.metadata()?;
         let mut c = self.cursor.clone();
@@ -261,7 +266,9 @@ impl Source {
             }
             let eligible = |time: Option<i64>| {
                 live && (!self.watched || time.is_some_and(|t| t > self.started))
-                    && time.is_none_or(|t| t >= self.started && t <= crate::now() as i64 + 60)
+                    && time.is_none_or(|t| {
+                        t >= self.started && live_cutoff.is_none_or(|limit| t <= limit)
+                    })
             };
             if quota_enabled && self.agent == Agent::Codex && quota::present(line) {
                 match quota::decode(line) {
@@ -273,7 +280,7 @@ impl Source {
             }
             match c
                 .context
-                .parse(self.agent, secret, self.scope.as_ref(), line)
+                .parse(self.agent, secret, self.scope.as_ref(), line, live_cutoff)
             {
                 Ok(Record::Ignore) => {}
                 Ok(Record::Turn { id, time }) => {
@@ -354,8 +361,14 @@ impl Source {
                 self.cursor.context.previous = Some(serde_json::from_str(&saved)?);
             }
         }
-        let (mut c, mut batch, ready) =
-            tokio::task::block_in_place(|| self.read(&state.secret, metrics.quota.is_some()))?;
+        let (mut c, mut batch, ready) = tokio::task::block_in_place(|| {
+            self.read(
+                &state.secret,
+                ReadMode::Live {
+                    quota: metrics.quota.is_some(),
+                },
+            )
+        })?;
         if c.offset == self.cursor.offset
             && c.inode == self.cursor.inode
             && c.device == self.cursor.device

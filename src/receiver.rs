@@ -167,10 +167,6 @@ impl Receiver {
         };
         let result = advance(&mut streams, id, interval, self.0.started);
         if let Outcome::Credit(value, _) = result {
-            for feature in ["tokens", "native_otlp"] {
-                self.0.metrics.feature(agent, feature, true);
-                self.0.metrics.supported(agent, feature);
-            }
             if let Kind::Subtotal(name) = kind {
                 self.0.subtotals.add(
                     value,
@@ -202,7 +198,10 @@ impl Receiver {
         let labels = [KeyValue::new("transport", transport)];
         self.0.requests.add(1, &labels);
         let mut received = 0;
-        let mut rejected = 0;
+        let mut unmapped = 0;
+        let mut invalid = 0;
+        let mapper = self.0.mapping;
+        let mut credited = false;
         for m in batch
             .resource_metrics
             .iter()
@@ -218,21 +217,28 @@ impl Receiver {
                 None => 0,
             } as u64;
             received += n;
+            if !mapper.recognizes(&m.name) {
+                unmapped += n;
+                continue;
+            }
             if received > 512 {
-                rejected += n;
+                invalid += n;
                 continue;
             }
             let mut process = |p| match self.point(p) {
-                Outcome::Credit(_, true) => self.0.gaps.add(1, &labels),
-                Outcome::Credit(_, false) => {}
+                Outcome::Credit(_, gap) => {
+                    credited = true;
+                    if gap {
+                        self.0.gaps.add(1, &labels);
+                    }
+                }
                 Outcome::Duplicate => self.0.duplicates.add(1, &labels),
                 Outcome::Older => {
                     self.0.older.add(1, &labels);
-                    rejected += 1
+                    invalid += 1
                 }
-                Outcome::Invalid => rejected += 1,
+                Outcome::Invalid => invalid += 1,
             };
-            let mapper = self.0.mapping;
             let secret = &self.0.secret;
             match &m.data {
                 Some(Data::Sum(s)) if s.is_monotonic => {
@@ -257,9 +263,20 @@ impl Receiver {
                         ));
                     }
                 }
-                _ => rejected += n,
+                _ => invalid += n,
             }
         }
+        // A partial batch can prove support while failing its latest check.
+        if credited || invalid > 0 {
+            let agent = mapper.agent();
+            for feature in ["tokens", "native_otlp"] {
+                if credited {
+                    self.0.metrics.supported(agent, feature);
+                }
+                self.0.metrics.feature(agent, feature, invalid == 0);
+            }
+        }
+        let rejected = invalid + unmapped;
         self.0
             .received
             .add(received, &[KeyValue::new("source", "otlp")]);
