@@ -30,6 +30,10 @@ On Linux with Bubblewrap, Python 3 and unprivileged network namespaces available
 
 Add `--headless` to replace the interactive agy fixture with a repeated final JSON result. Expect 1,000 inclusive input, 31 inclusive output and a separate reported total of 1,031 with no unclassified remainder.
 
+### Restart recovery
+
+Run `python3 examples/verify.py --grafana-home /usr/share/grafana --recovery` in the isolated environment above. After the regular file checks, the script stops the exporter, appends duplicate synthetic usage while it is offline and restarts with the same checkpoints. The recovery panels should show 1,105 Claude tokens, 37 Codex tokens and 31 agy tokens, with zero live usage. One undated and one stale Claude row remain excluded. The script compares both [recovery metrics](../docs/metrics.md#restart-recovery) across all five destinations. This mode uses the file readers and ends automatically.
+
 ### Pricing, efficiency and alerts
 
 The [invented table](prices.toml) is for the synthetic Claude model. The expected estimate is USD 0.00225 across 400 input, 600 cache reads, 25 cache writes and 80 output. The harness checks each component and the other agents' unpriced usage at all five destinations. The cache panel divides Claude cache reads by classified input including reads and writes. The [coverage gauge](../docs/metrics.md#token-consumption) gates the ratio. With a complete input breakdown the example shows 600 / 1,025 (58.5%). Zero denominators and independent native Claude streams show Unknown. In automated file mode the final check appends one request without a cache creation count and verifies that the ratio disappears even though all three token series still exist. The interactive `--hold` run leaves the example totals intact.
