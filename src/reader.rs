@@ -1,4 +1,5 @@
 //! Append-only JSONL. Commit the cursor and request identities before publishing.
+mod recovery;
 use crate::{
     Result,
     metrics::{Activity, Metrics},
@@ -6,6 +7,7 @@ use crate::{
     quota,
     state::State,
 };
+pub(crate) use recovery::Credit;
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use serde::{Deserialize, Serialize};
 use sqlx::Connection;
@@ -65,6 +67,10 @@ pub(crate) struct Cursor {
     // Older cursors that stopped mid-row conservatively report an oversize error.
     #[serde(default)]
     skip_content: bool,
+    // No recovery before the original baseline is drained. Legacy and
+    // offline cursors intentionally have no such evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recover_after: Option<(i64, u32)>,
     pub(crate) context: Context,
 }
 pub(crate) enum ReadMode {
@@ -101,7 +107,7 @@ pub(crate) struct Batch {
     pub(crate) huge: u64,
     pub(crate) exclusions: std::collections::BTreeMap<Exclusion, u64>,
     pub(crate) duplicates: u64,
-    pub(crate) usage: Vec<(Usage, bool)>,
+    pub(crate) usage: Vec<(Usage, Credit)>,
     pub(crate) new_session: bool,
     pub(crate) activity: Vec<(Activity, Key, bool)>,
     pub(crate) version: Option<String>,
@@ -233,7 +239,13 @@ impl Source {
             if self.tracked() && self.watched.is_some() {
                 self.watched = Some(Watch::Reopened);
             }
+            // Check the old boundary before replacing it. A copy can appear
+            // between any two batches while another source is still resuming.
+            let lost_resume = self.resuming();
             self.baseline = Some(m.len());
+            if lost_resume {
+                return Ok((c, Batch::default(), false));
+            }
         }
         let boundary = *self.baseline.get_or_insert(m.len());
         let len = (m.len() - c.offset).min((LIMIT + 1) as u64) as usize;
@@ -330,7 +342,12 @@ impl Source {
                 Err(Failure::Excluded(reason)) => *batch.exclusions.entry(reason).or_default() += 1,
                 Ok(Record::Usage(u)) => {
                     batch.token_seen = true;
-                    let credit = eligible(u.time);
+                    let credit = self.credit(
+                        eligible(u.time),
+                        c.recover_after,
+                        prefix && c.offset <= boundary,
+                        line,
+                    );
                     batch.usage.push((u, credit))
                 }
             }
@@ -386,6 +403,7 @@ impl Source {
                 self.cursor.context.previous = Some(serde_json::from_str(&saved)?);
             }
         }
+        let read_at = recovery::instant(time::OffsetDateTime::now_utc());
         let (mut c, mut batch, ready) = tokio::task::block_in_place(|| {
             self.read(
                 &state.secret,
@@ -394,11 +412,19 @@ impl Source {
                 },
             )
         })?;
-        if c.offset == self.cursor.offset
+        let unchanged = c.offset == self.cursor.offset
             && c.inode == self.cursor.inode
             && c.device == self.cursor.device
-            && c.guard == self.cursor.guard
+            && c.guard == self.cursor.guard;
+        if !writer {
+            c.recover_after = None;
+        } else if ready
+            && self.baseline.is_some_and(|end| c.offset >= end)
+            && (!unchanged || c.recover_after.is_none())
         {
+            c.recover_after = Some(read_at);
+        }
+        if unchanged && c.recover_after == self.cursor.recover_after {
             if self.watched.is_some() && ready {
                 self.next_poll =
                     Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
@@ -523,8 +549,9 @@ impl Source {
             batch.duplicates,
             &batch.exclusions,
         );
-        for (u, live) in accepted {
-            metrics.usage(self.agent, &u, live)
+        for (u, credit) in accepted {
+            metrics.usage(self.agent, &u, credit == Credit::Live);
+            metrics.recovery(self.agent, &u.tokens, credit);
         }
         Ok(ready)
     }
@@ -549,6 +576,10 @@ fn watched_prefix_distinguishes_observations_in_the_startup_second() {
     let (_, batch, _) = source
         .read(&secret, ReadMode::Live { quota: false })
         .unwrap();
-    let credited: Vec<_> = batch.usage.iter().map(|(_, live)| *live).collect();
+    let credited: Vec<_> = batch
+        .usage
+        .iter()
+        .map(|(_, credit)| *credit == Credit::Live)
+        .collect();
     assert_eq!(credited, [false, false, false, true]);
 }

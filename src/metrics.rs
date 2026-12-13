@@ -39,6 +39,8 @@ pub struct Metrics {
     estimated: Counter<f64>,
     unpriced: Counter<u64>,
     tokens: Counter<u64>,
+    recovered: Counter<u64>,
+    recovery_records: Counter<u64>,
     input_complete: Gauge<u64>,
     reported: Counter<u64>,
     unclassified: Counter<u64>,
@@ -89,6 +91,8 @@ impl Metrics {
                 .build(),
             unpriced: counter("ai_unpriced_tokens", "{token}"),
             tokens: counter("ai_tokens", "{token}"),
+            recovered: counter("ai_recovered_tokens", "{token}"),
+            recovery_records: counter("ai_collector_recovery_records", "{record}"),
             input_complete: gauge("ai_input_breakdown_complete", "1"),
             reported: counter("ai_reported_tokens", "{token}"),
             unclassified: counter("ai_unclassified_tokens", "{token}"),
@@ -125,6 +129,13 @@ impl Metrics {
         if agent == Agent::Claude {
             self.input_complete
                 .record(u64::from(file && !native), &labels);
+        }
+        if file && !native {
+            self.recovered.add(0, &labels);
+            for result in ["recovered", "undated", "outside_window"] {
+                self.recovery_records
+                    .add(0, &[labels[0].clone(), KeyValue::new("result", result)]);
+            }
         }
         enabled("tokens", true);
         enabled("account_attribution", false);
@@ -315,6 +326,36 @@ impl Metrics {
         if let Some(n) = u.tokens.unclassified {
             self.unclassified.add(if live { n } else { 0 }, &labels);
         }
+    }
+    pub fn recovery(
+        &self,
+        agent: Agent,
+        tokens: &crate::tokens::Tokens,
+        credit: crate::reader::Credit,
+    ) {
+        use crate::reader::Credit;
+        let result = match credit {
+            Credit::Live | Credit::Baseline => return,
+            Credit::Undated => "undated",
+            Credit::OutsideWindow => "outside_window",
+            Credit::Recovered => {
+                // One counting basis. The provider total covers all classes
+                // including any unclassified remainder.
+                let n = tokens
+                    .reported
+                    .unwrap_or_else(|| tokens.classified().iter().filter_map(|(_, n)| *n).sum());
+                self.recovered
+                    .add(n, &[KeyValue::new("agent", agent.name())]);
+                "recovered"
+            }
+        };
+        self.recovery_records.add(
+            1,
+            &[
+                KeyValue::new("agent", agent.name()),
+                KeyValue::new("result", result),
+            ],
+        );
     }
     pub fn enable_destination(&self, name: &'static str, capacity: u32) {
         let labels = [KeyValue::new("destination", name)];

@@ -523,6 +523,34 @@ codex = "codex"
     check(None, "ai_exporter_snapshot_points", sizes, ("destination",), gauge=True)
     amount = "1080" if codex_native else "1117 (37 unclassified)"
     print(f"Verified Claude +1105, Codex +{amount}, agy +{1031 if args.headless else 31}", ui + "/d/agent-live", flush=True)
+    if args.recovery:
+        # Exercise the actual restart path. Reuse the collectors, dashboard,
+        # checkpoint directory and scrape port, without changing the inputs.
+        original = processes[-1]
+        original.terminate()
+        assert original.wait(timeout=8) == 0
+        rows = fixture(3, 0)
+        rows[1] = codex(total_tokens=1775)  # Last accepted total was 1738.
+        for row in rows:
+            row["timestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        append(rows)
+        append(rows)
+        with sources[0].open("a") as out:
+            for idx, stamp in [(4, None), (5, "2001-01-01T00:00:00Z")]:
+                row = fixture(idx, 0)[0]
+                row["timestamp"] = stamp
+                print(json.dumps(row), file=out)
+        start("resumed.log", str(args.binary.resolve()), "serve", "--config", "exporter.toml")
+        start_time = time.monotonic()
+        check(31, "ai_recovered_tokens", {("claude",): 1105, ("codex",): 37, ("agy",): 31},
+              ("agent",))
+        records = {(agent, result): int(result == "recovered" or agent == "claude")
+                   for agent in ("claude", "codex", "agy")
+                   for result in ("recovered", "undated", "outside_window")}
+        check(32, "ai_collector_recovery_records", records, ("agent", "result"))
+        check(1, "ai_tokens", {key: 0 for key in keys if key[0] != "codex"})
+        totals(0, 0)
+        print("Verified recovery of 1105, 37 and 31 with zero live usage.", flush=True)
     if args.hold:
         input("Press Enter to stop the temporary stack. ")
 
@@ -535,7 +563,11 @@ if __name__ == "__main__":
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--native", nargs="?", const="claude", choices=["claude", "codex"])
     parser.add_argument("--hold", action="store_true")
+    parser.add_argument("--recovery", action="store_true",
+                        help="restart the file exporter and verify recovery separately from live usage")
     args = parser.parse_args()
+    if args.recovery and (args.native or args.headless or args.hold):
+        parser.error("--recovery requires the automated file test")
     with tempfile.TemporaryDirectory() as directory:
         processes = []
         try:
