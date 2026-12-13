@@ -1589,3 +1589,6 @@ fn retention_cannot_discard_a_peers_wider_reservation() {
     );
     assert_eq!(run(root, &narrow[..8], &["verify"]), before);
 }
+
+#[path = "history/reservations.rs"]
+mod reservations;

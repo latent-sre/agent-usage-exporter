@@ -143,9 +143,14 @@ impl Baseline {
     }
 
     pub fn repeat(&mut self, time: Option<time::OffsetDateTime>) {
-        if let Some(t) = time
-            && Some((t.unix_timestamp(), t.nanosecond())) > self.timestamp()
-        {
+        let Some(t) = time else {
+            // An undated repeat breaks attribution just like an increment.
+            self.last_dated = self.timestamp();
+            self.observed = None;
+            self.nanos = 0;
+            return;
+        };
+        if Some((t.unix_timestamp(), t.nanosecond())) > self.timestamp() {
             self.observed = Some(t.unix_timestamp());
             self.nanos = t.nanosecond();
             self.last_dated = None;

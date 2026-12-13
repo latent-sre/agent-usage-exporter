@@ -31,6 +31,10 @@ impl Correct {
         let before = fact.tokens.clone();
         if self.delete {
             fact.suppress();
+            if fact.agent == Agent::Codex {
+                // The writer records only authenticated reservations.
+                fact.span = None;
+            }
         } else if let Some(n) = self.output {
             let t = &mut fact.tokens;
             let field = t
@@ -148,7 +152,15 @@ pub(super) async fn deliver(
                 if prior != *digest {
                     return Err("receipt mismatch".into());
                 }
+                // The original transaction already applied this payload.
+                // Never re-sign it with a later projection's reservations.
+                for span in fact.retained.iter().flatten() {
+                    if !recovery::covered(&mut w.tx, w.scope, id, span).await? {
+                        return Err("missing acknowledged reservation".into());
+                    }
+                }
                 duplicates += 1;
+                continue;
             }
             w.apply(id, *revision, &fact).await?;
         }

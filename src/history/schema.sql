@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS aue_outbox(
     event_id TEXT NOT NULL, revision BIGINT NOT NULL, digest TEXT NOT NULL, created BIGINT NOT NULL,
     PRIMARY KEY(scope,installation,seq)
 );
+CREATE INDEX IF NOT EXISTS aue_outbox_event ON aue_outbox(scope,event_id);
 CREATE TABLE IF NOT EXISTS aue_delivery_epochs(
     scope TEXT NOT NULL, installation TEXT NOT NULL, delivery TEXT NOT NULL,
     PRIMARY KEY(scope,installation)

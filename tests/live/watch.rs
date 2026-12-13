@@ -137,3 +137,94 @@ async fn failed_initial_walk_still_baselines_existing_files() {
         ])
         .await;
 }
+
+#[tokio::test]
+async fn recovering_future_stream_uses_current_turn_model_before_rebaselining() {
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    let args = ["--codex", "session"];
+    let header = r#"{"type":"session_meta","payload":{"id":"PRIVATE"}}
+{"type":"turn_context","payload":{"model":"gpt-5"}}
+"#;
+    fs::write(&path, format!("{header}{}", super::codex(100, 0))).unwrap();
+    let server = Server::start(dir.path(), &args);
+    server
+        .expect(&[r#"ai_collector_records_processed_total{agent="codex"} 3"#])
+        .await;
+    drop(server);
+
+    // Older exporters could persist a token timestamp in the distant future.
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(dir.path().join("state/live.sqlite")),
+    )
+    .await
+    .unwrap();
+    let saved: String = sqlx::query_scalar("SELECT totals FROM streams")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    let mut data: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    data["observed"] = serde_json::json!(4070908800_i64);
+    sqlx::query("UPDATE streams SET totals=?")
+        .bind(data.to_string())
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+
+    let server = Server::start(dir.path(), &args);
+    server
+        .expect(&[r#"ai_collector_up{agent="codex"} 1"#])
+        .await;
+    let stamp = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+    let model =
+        serde_json::json!({"type":"turn_context","timestamp":stamp,"payload":{"model":"gpt-5.4"}});
+    let timed = |n| super::codex(n, 0).replacen('{', &format!(r#"{{"timestamp":"{stamp}","#), 1);
+    append(&path, &format!("{model}\n{}{}", timed(150), timed(230)));
+    server
+        .expect(&[
+            r#"ai_tokens_total{agent="codex",model="gpt-5.4",type="output"} 80"#,
+            r#"ai_collector_accounting_discrepancies_total{agent="codex"} 0"#,
+        ])
+        .await;
+}
+
+#[tokio::test]
+async fn watched_quota_prefix_can_refresh_values_without_overwriting_live_health() {
+    let dir = tempdir().unwrap();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let live = dir.path().join("a.jsonl");
+    let reading = |age, used| limits(now - age, "codex", used, 30, now + 900);
+    fs::write(&live, reading(15_i64, 20)).unwrap();
+    let server = Server::start(dir.path(), &["--codex-root", ".", "--codex-quota"]);
+    let good = r#"ai_collector_feature_up{agent="codex",feature="quota"} 1"#;
+    let bad = r#"ai_collector_feature_up{agent="codex",feature="quota"} 0"#;
+    let ratio = |value| {
+        format!(
+            r#"ai_quota_remaining_ratio{{agent="codex",bucket="primary",scope="local",window="weekly"}} {value}"#
+        )
+    };
+    server.expect(&[good, &ratio(0.8)]).await;
+
+    let malformed = limits(now - 10, "PRIVATE", 10, 30, now + 900);
+    fs::write(
+        dir.path().join("b.jsonl"),
+        format!("{}{malformed}", reading(15, 50)),
+    )
+    .unwrap();
+    server
+        .expect(&[
+            good,
+            &ratio(0.8),
+            r#"ai_collector_records_processed_total{agent="codex"} 3"#,
+        ])
+        .await;
+
+    append(&live, &malformed);
+    server.expect(&[bad, &ratio(0.8)]).await;
+    fs::write(dir.path().join("c.jsonl"), reading(5, 25)).unwrap();
+    server.expect(&[bad, &ratio(0.75)]).await;
+    append(&live, &reading(0, 35));
+    server.expect(&[good, &ratio(0.65)]).await;
+}

@@ -333,14 +333,16 @@ impl Import {
                         // Earlier files can split or combine intervals already
                         // credited from another copy. Keep the original intact.
                         if let Some(span) = u.span.as_deref().filter(|s| s.recovered) {
-                            match intervals::coverage(&mut writer.tx, writer.scope, span).await? {
-                                intervals::Coverage::New => {}
+                            match intervals::coverage(&mut writer.tx, writer.scope, span, &u.tokens)
+                                .await?
+                            {
+                                intervals::Coverage::Compare => {}
                                 intervals::Coverage::Reserved => {
                                     repeats += 1;
                                     summary.repeats += 1;
                                     continue;
                                 }
-                                intervals::Coverage::Partial => {
+                                intervals::Coverage::Conflict => {
                                     summary.conflicts += 1;
                                     counts.conflicting_evidence += 1;
                                     batch.ambiguous += 1;

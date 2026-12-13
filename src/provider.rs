@@ -406,12 +406,13 @@ impl Context {
             "turn_context" => {
                 if let Some(t) = observed {
                     let at = (t.unix_timestamp(), t.nanosecond());
-                    if live_cutoff.is_some_and(|limit| at.0 > limit)
-                        || self.model_at.is_some_and(|last| at < last)
-                        || self
-                            .previous
-                            .and_then(|b| b.timestamp())
-                            .is_some_and(|last| at < last)
+                    // The model can arrive before the first token snapshot
+                    // repairs an out-of-bounds checkpoint from an older build.
+                    let future = |(s, _): (i64, u32)| live_cutoff.is_some_and(|limit| s > limit);
+                    let stale = |last| !future(last) && at < last;
+                    if future(at)
+                        || self.model_at.is_some_and(stale)
+                        || self.previous.and_then(|b| b.timestamp()).is_some_and(stale)
                     {
                         return Err(Failure::Ambiguous);
                     }
@@ -460,6 +461,7 @@ impl Context {
         // checkpoint or replace the shared session checkpoint.
         let mut base = self.previous;
         let mut recovering = false;
+        let mut joining = false;
         if let Some(latest) = self.frontier {
             let comparable = total
                 .basis()
@@ -473,7 +475,10 @@ impl Context {
                 };
             // An exact join may be the only proof of usage up to a
             // baseline-only tail. Let the ledger check for prior credit.
-            recovering = before || (base.is_some() && total == latest.last);
+            // A different breakdown at the same endpoint is evidence
+            // for comparison, never a replacement for the shared baseline.
+            joining = base.is_some() && comparable.is_some_and(|((_, n), (_, m))| n == m);
+            recovering = before || joining;
             if !recovering {
                 base = Some(latest);
             }
@@ -505,15 +510,12 @@ impl Context {
         }
         let interval_start = old.observed;
         let tokens = old.advance(total, observed)?;
-        if recovering {
-            if let Some(mut latest) = self.frontier
-                && total == latest.last
-            {
+        if joining && let Some(mut latest) = self.frontier.take() {
+            if total == latest.last {
                 latest.repeat(observed);
-                old = latest;
-                self.frontier = None;
             }
-        } else {
+            old = latest;
+        } else if !recovering {
             self.frontier = None;
         }
         self.previous = Some(old);
