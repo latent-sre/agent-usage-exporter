@@ -97,6 +97,9 @@ pub struct Context {
     model_at: Option<(i64, u32)>,
     pub session: Option<Key>,
     pub previous: Option<Baseline>,
+    // Header and first usage are read in separate transactions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_started: Option<(i64, u32)>,
     // A new history file may start before a different file's last sample.
     // Keep that session checkpoint intact while following the older file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,6 +107,8 @@ pub struct Context {
     fork: bool,
     #[serde(default)]
     child_after: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subagent_start: Option<u64>,
     #[serde(default)]
     pub version: Option<String>,
 }
@@ -246,11 +251,18 @@ pub fn observed(row: &[u8]) -> Option<OffsetDateTime> {
 }
 
 impl Context {
-    pub fn allows_quota(&self, ordinal: Option<u64>) -> bool {
-        !self.fork
+    // A fork header occupies the cutoff ordinal. A subagent's first own
+    // record is at its boundary, so that boundary is inclusive.
+    fn owns_ordinal(&self, ordinal: Option<u64>) -> bool {
+        self.child_after
+            .is_none_or(|end| ordinal.is_some_and(|n| n > end))
             && self
-                .child_after
-                .is_none_or(|end| ordinal.is_some_and(|n| n > end))
+                .subagent_start
+                .is_none_or(|start| ordinal.is_some_and(|n| n >= start))
+    }
+
+    pub fn allows_quota(&self, ordinal: Option<u64>) -> bool {
+        !self.fork && self.owns_ordinal(ordinal)
     }
 
     pub fn resume_history(&mut self, latest: Baseline) {
@@ -276,7 +288,14 @@ impl Context {
         if agent == Agent::Agy && scope.is_none() {
             return headless(secret, row);
         }
-        let header: Header = decode(row)?;
+        // A malformed envelope (e.g. a numeric timestamp) can hide a
+        // repeated session header before we can even inspect its kind.
+        let header: Header = decode(row).inspect_err(|_| self.root_started = None)?;
+        if agent == Agent::Codex && header.kind == "session_meta" {
+            // A second header may change the inherited history before the
+            // first snapshot, even if its timestamp or payload fails validation.
+            self.root_started = None;
+        }
         let observed = header
             .timestamp
             .or(header.created_at)
@@ -363,6 +382,10 @@ impl Context {
         }
         #[derive(Deserialize)]
         struct Payload {
+            session_id: Option<String>,
+            parent_thread_id: Option<serde::de::IgnoredAny>,
+            subagent_history_start_ordinal: Option<u64>,
+            attached_thread: Option<bool>,
             history_mode: Option<String>,
             history_base: Option<HistoryBase>,
             forked_from_ordinal_exclusive: Option<u64>,
@@ -390,11 +413,7 @@ impl Context {
         {
             return Ok(Record::Ignore);
         }
-        if kind != "session_meta"
-            && self
-                .child_after
-                .is_some_and(|cutoff| ordinal.is_none_or(|n| n <= cutoff))
-        {
+        if kind != "session_meta" && !self.owns_ordinal(ordinal) {
             return Err(Failure::Excluded(Exclusion::AmbiguousInheritance));
         }
         match kind {
@@ -402,6 +421,15 @@ impl Context {
                 let id = identity(p.id.as_deref())
                     .ok_or(Failure::Excluded(Exclusion::MissingIdentity))?;
                 let session = key(secret, &[b"codex", id]);
+                let root = ordinal == Some(0)
+                    && p.history_mode.as_deref() == Some("paginated")
+                    && p.session_id.as_deref() == p.id.as_deref()
+                    && p.forked_from_id.is_none()
+                    && p.forked_from_ordinal_exclusive.is_none()
+                    && p.history_base.is_none()
+                    && p.subagent_history_start_ordinal.is_none()
+                    && p.parent_thread_id.is_none()
+                    && !p.attached_thread.unwrap_or(false);
                 if self.session.is_some() && self.session != Some(session) {
                     self.fork = true;
                     return Err(Failure::Excluded(Exclusion::SessionMismatch));
@@ -428,7 +456,11 @@ impl Context {
                 if self.session != Some(session) {
                     *self = Self {
                         session: Some(session),
+                        root_started: observed
+                            .filter(|_| root)
+                            .map(|t| (t.unix_timestamp(), t.nanosecond())),
                         child_after,
+                        subagent_start: p.subagent_history_start_ordinal,
                         fork: unresolved,
                         ..Self::default()
                     };
@@ -442,7 +474,9 @@ impl Context {
                             .then(|| key(secret, &[b"session-start", &session])),
                     });
                 }
-                self.fork |= unresolved || self.child_after != child_after;
+                self.fork |= unresolved
+                    || self.child_after != child_after
+                    || self.subagent_start != p.subagent_history_start_ordinal;
                 return Ok(Record::Ignore);
             }
             "turn_context" => {
@@ -456,6 +490,7 @@ impl Context {
                         return Err(Failure::Excluded(Exclusion::FutureTimestamp));
                     }
                     if self.model_at.is_some_and(stale)
+                        || self.root_started.is_some_and(stale)
                         || self.previous.and_then(|b| b.timestamp()).is_some_and(stale)
                     {
                         return Err(Failure::Excluded(Exclusion::OutOfOrder));
@@ -478,6 +513,7 @@ impl Context {
             _ => {}
         }
         let session = self.codex_session()?;
+        let root = self.root_started.take();
         let total = p.info.ok_or(Failure::Invalid)?.total_token_usage;
         total.validate()?;
         if let Some(limit) = live_cutoff {
@@ -499,6 +535,14 @@ impl Context {
         // Stage the join on a copy. No invalid sample may evict the file
         // checkpoint or replace the shared session checkpoint.
         let mut base = self.previous;
+        if base.is_none()
+            && let Some(start) = root
+            && ordinal.is_some_and(|n| n > 0)
+            && observed.is_some_and(|t| (t.unix_timestamp(), t.nanosecond()) >= start)
+            && matches_first_response(row, total)
+        {
+            base = total.root_baseline(start);
+        }
         let mut recovering = false;
         let mut joining = false;
         if let Some(latest) = self.frontier {
@@ -575,6 +619,24 @@ impl Context {
             time,
         }))
     }
+}
+
+// Only inspect last usage for a candidate root. A malformed or missing
+// optional comparison must not invalidate an otherwise usable running total.
+fn matches_first_response(row: &[u8], total: Totals) -> bool {
+    #[derive(Deserialize)]
+    struct Event {
+        payload: Payload,
+    }
+    #[derive(Deserialize)]
+    struct Payload {
+        info: Info,
+    }
+    #[derive(Deserialize)]
+    struct Info {
+        last_token_usage: Totals,
+    }
+    decode::<Event>(row).is_ok_and(|e| e.payload.info.last_token_usage == total)
 }
 
 pub fn valid_version(value: &str) -> bool {

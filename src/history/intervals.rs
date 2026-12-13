@@ -7,6 +7,15 @@ fn ranges(span: &Span) -> impl Iterator<Item = (i64, i64, i64)> + '_ {
     std::iter::once((span.basis, span.start, span.end)).chain(span.comparable.iter().copied())
 }
 
+fn reservation<'a>(fact: &'a Fact, span: &Span, bounds: (i64, i64, i64)) -> Option<&'a Span> {
+    fact.span
+        .iter()
+        .chain(fact.retained.iter().flatten())
+        .find(|prior| {
+            prior.session == span.session && (prior.basis, prior.start, prior.end) == bounds
+        })
+}
+
 // Disjoint endpoints on a shared field establish separation. Without
 // comparable evidence we cannot safely credit a second copy.
 fn overlaps(a: &Span, b: &Span) -> bool {
@@ -49,14 +58,7 @@ pub(super) async fn cross_basis_overlap(
     while let Some(row) = rows.next().await {
         let (basis, begin, end, payload) = row?;
         let fact: Fact = serde_json::from_str(&payload)?;
-        let prior = fact
-            .span
-            .iter()
-            .chain(fact.retained.iter().flatten())
-            .find(|prior| {
-                (prior.basis, prior.start, prior.end) == (basis, begin, end)
-                    && prior.session == span.session
-            });
+        let prior = reservation(&fact, span, (basis, begin, end));
         // A guard from an older revision may lack comparable coordinates.
         // Its primary coordinates remain authoritative for this interval.
         if let Some(prior) = prior {
@@ -94,7 +96,9 @@ fn inconsistent(a: &Span, b: &Span) -> bool {
     ranges(a).any(|(basis, lo, hi)| {
         ranges(b).any(|(other, start, end)| {
             basis == other
-                && (disagrees(a.start, b.start, lo, start) || disagrees(a.end, b.end, hi, end))
+                && (disagrees(a.start, b.start, lo, start)
+                    || disagrees(a.end, b.end, hi, end)
+                    || (a.end == b.start && hi != start))
         })
     })
 }
@@ -124,20 +128,30 @@ pub(super) async fn coverage(
         .bind(cursor)
         .fetch_optional(&mut *db)
         .await?;
-        let Some((begin, end, rev, payload)) = next.filter(|(begin, ..)| *begin < span.end) else {
+        let Some((begin, end, rev, payload)) = next.filter(|(begin, ..)| *begin <= span.end) else {
             return Ok(if cursor == span.start {
                 Coverage::Compare
             } else {
                 Coverage::Conflict
             });
         };
-        if begin > cursor {
-            return Ok(Coverage::Conflict);
-        }
         if begin == span.start && end == span.end {
             return Ok(Coverage::Compare);
         }
         let fact: Fact = serde_json::from_str(&payload)?;
+        if begin > cursor {
+            // A gap after partial overlap is always a conflict. A new prefix
+            // adjoining a reserved tail must agree on their shared boundary.
+            if cursor != span.start || begin != span.end {
+                return Ok(Coverage::Conflict);
+            }
+            let tail = reservation(&fact, span, (span.basis, begin, end));
+            return Ok(if tail.is_some_and(|prior| inconsistent(span, prior)) {
+                Coverage::Conflict
+            } else {
+                Coverage::Compare
+            });
+        }
         // Corrections can replace the original breakdown. Deletions retain
         // only interval evidence. Neither is a source for class arithmetic.
         if rev == 1 && !fact.deleted {
