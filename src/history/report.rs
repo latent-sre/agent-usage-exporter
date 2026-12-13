@@ -40,21 +40,18 @@ struct Group {
     quantities: BTreeMap<&'static str, u64>,
 }
 impl Group {
-    fn add(&mut self, t: &Tokens, rate: Option<&crate::prices::Rate>) -> Result<()> {
+    fn add(&mut self, fact: &Fact, rate: Option<&crate::prices::Rate>) -> Result<()> {
         self.events += 1;
-        let mut counted = 0u64;
+        let t = &fact.tokens;
+        let counted = fact.accounted()?;
         for (name, n) in t
             .classified()
             .into_iter()
             .chain([("unclassified", t.unclassified), ("reported", t.reported)])
         {
             if let Some(n) = n {
-                if n > u32::MAX.into() {
-                    return Err("invalid quantity".into());
-                }
                 *self.quantities.entry(name).or_default() += n;
                 if name != "reported" {
-                    counted += n;
                     if let Some(cost) = rate.and_then(|r| r.estimate(name, n)) {
                         self.estimated_nano_usd = Some(
                             self.estimated_nano_usd
@@ -70,9 +67,6 @@ impl Group {
                     }
                 }
             }
-        }
-        if t.reported.is_some_and(|n| n != counted) {
-            return Err("unbalanced event".into());
         }
         self.tokens = self.tokens.checked_add(counted).ok_or("overflow")?;
         Ok(())
@@ -165,8 +159,8 @@ impl Report {
                 groups
                     .entry((day, fact.agent.name(), fact.model.name()))
                     .or_default()
-                    .add(&fact.tokens, rate)?;
-                total.add(&fact.tokens, rate)?;
+                    .add(&fact, rate)?;
+                total.add(&fact, rate)?;
             }
         }
         let coverage:(i64,i64,i64,i64,i64,i64)=sqlx::query_as(

@@ -14,7 +14,7 @@ The script warms up Codex with one output token, then appends the same synthetic
 | --- | --- | --- |
 | Claude | 400 uncached input, 600 reads, 25 writes, 80 output | 1,105 classified across four series |
 | Codex | 400 uncached input, 600 reads, 50 output, 30 reasoning, followed by 37 total-only tokens | 51 output including warm-up, 1,118 reported including warm-up, 37 unclassified |
-| agy | 31 inclusive output | 31 with an unknown model |
+| agy | 100 input, 400 cache reads, 31 inclusive output | 531 on `gemini-4-neon-high` |
 
 The three diagnostic panels separate accounting exclusions, quota rejections and suppressed duplicates. The test sends one regressing Codex total and one unsupported quota pool. It expects one exclusion, one rejected quota observation and one aggregate discrepancy. A subsequent valid increment still uses the original baseline. See the [reason catalog](../docs/metrics.md#reader-health-and-accounting-quality).
 
@@ -36,11 +36,11 @@ In automated mode the stack check temporarily removes the synthetic agy input an
 
 On Linux with Bubblewrap, Python 3 and unprivileged network namespaces available, run `python3 examples/offline.py` after a release build. The harness exposes the binary, test script and system tools with no home directory, credentials or outside network. It fills a separate 1 MiB tmpfs, checks failure before credit, frees space and expects one +80. After killing the process it checks the scrape, diagnostics and remaining database files for the synthetic marker.
 
-Add `--headless` to replace the interactive agy fixture with a repeated final JSON result. Expect 1,000 inclusive input, 31 inclusive output and a separate reported total of 1,031 with no unclassified remainder.
+Add `--headless` to replace the interactive agy fixture with a repeated final JSON result. Expect 1,000 input, 600 cache reads, 21 output and 10 reasoning. That gives 1,631 classified and a separate reported total of 1,031 with no unclassified remainder.
 
 ### Restart recovery
 
-Run `python3 examples/verify.py --grafana-home /usr/share/grafana --recovery` in the isolated environment above. After the regular file checks, the script stops the exporter, appends duplicate synthetic usage while it is offline and restarts with the same checkpoints. The recovery panels should show 1,105 Claude tokens, 37 Codex tokens and 31 agy tokens, with zero live usage. One undated and one stale Claude row remain excluded. The script compares both [recovery metrics](../docs/metrics.md#restart-recovery) across all five destinations. This mode uses the file readers and ends automatically.
+Run `python3 examples/verify.py --grafana-home /usr/share/grafana --recovery` in the isolated environment above. After the regular file checks, the script stops the exporter, appends duplicate synthetic usage while it is offline and restarts with the same checkpoints. The recovery panels should show 1,105 Claude tokens, 37 Codex tokens and 531 agy tokens, with zero live usage. One undated and one stale Claude row remain excluded. The script compares both [recovery metrics](../docs/metrics.md#restart-recovery) across all five destinations. This mode uses the file readers and ends automatically.
 
 ### Pricing, efficiency and alerts
 
