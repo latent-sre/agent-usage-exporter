@@ -333,35 +333,19 @@ impl Import {
                         // Earlier files can split or combine intervals already
                         // credited from another copy. Keep the original intact.
                         if let Some(span) = u.span.as_deref().filter(|s| s.recovered) {
-                            let reserved: Option<(i64,i64)> = sqlx::query_as(
-                                "SELECT begin_at,finish FROM aue_spans WHERE scope=$1 AND session_id=$2
-                                 AND basis=$3 AND finish>$4 ORDER BY finish LIMIT 1",
-                            )
-                            .bind(writer.scope)
-                            .bind(hex(span.session))
-                            .bind(span.basis)
-                            .bind(span.start)
-                            .fetch_optional(&mut *writer.tx)
-                            .await?;
-                            if let Some((begin, finish)) = reserved
-                                && begin < span.end
-                            {
-                                if (begin, finish) == (span.start, span.end) {
+                            match intervals::coverage(&mut writer.tx, writer.scope, span).await? {
+                                intervals::Coverage::New => {}
+                                intervals::Coverage::Reserved => {
                                     repeats += 1;
                                     summary.repeats += 1;
                                     continue;
                                 }
-                                // This file alone cannot establish which token
-                                // classes or billing date belong to the gap.
-                                if span.start < begin || span.end > finish {
+                                intervals::Coverage::Partial => {
                                     summary.conflicts += 1;
                                     counts.conflicting_evidence += 1;
-                                } else {
-                                    summary.ambiguous += 1;
-                                    counts.ambiguous_identity_or_total += 1;
+                                    batch.ambiguous += 1;
+                                    continue;
                                 }
-                                batch.ambiguous += 1;
-                                continue;
                             }
                         }
                         let fact = Fact {
