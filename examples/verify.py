@@ -343,8 +343,8 @@ codex = "codex"
                 if f["data"]["values"] and f["data"]["values"][-1]]
 
     def check(panel_id, family, expected, dimensions=("agent", "model", "type"), gauge=False):
-        query = queries[panel_id] if panel_id else family
         prom_name = family if gauge else family + "_total"
+        query = queries[panel_id] if panel_id else prom_name
 
         def raw():
             lines = read(metrics, token=scrape_token).splitlines()
@@ -412,6 +412,18 @@ codex = "codex"
         usage([0, 0, 0, 0, 0, 0, 1, 0, 0])
         totals(1, 0)
     assert cache_ratio() == [], "zero classified input must hide the ratio"
+
+    # One bad quota pool and one regressing total have distinct outcomes.
+    # The next valid fixture must still use the pre-regression baseline.
+    with sources[1].open("a") as out:
+        print(json.dumps(dict(type="event_msg", payload=dict(
+            type="token_count", rate_limits=dict(limit_id="PRIVATE")))), file=out)
+        print(json.dumps(codex(total_tokens=1)), file=out)
+    by_reason = ("agent", "reason")
+    check(21, "ai_collector_accounting_exclusions", {("codex", "counter_regression"): 1}, by_reason)
+    check(22, "ai_collector_quota_rejections", {("codex", "unknown_bucket"): 1}, by_reason)
+    check(None, "ai_collector_accounting_discrepancies",
+          {("claude",): 0, ("codex",): 1, ("agy",): 0}, ("agent",))
     start_time = time.monotonic()
     append(fixture(1, 200 if codex_native else 201))
     append(fixture(1, 200 if codex_native else 201))
@@ -426,6 +438,12 @@ codex = "codex"
                 print(json.dumps(codex(total_tokens=1738)), file=out)
             print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete", turn_id="demo"))), file=out)
             print(json.dumps(quota), file=out)
+    # File observations still supply diagnostics in native mode. The
+    # warm-up duplicates the original Claude and agy observations.
+    copies = 1 if codex_native else 2
+    check(23, "ai_collector_duplicates_suppressed",
+          {("claude",): copies, ("codex",): 2 if codex_native else 3, ("agy",): copies},
+          ("agent",))
     if args.native:
         native(True)
     if codex_native:
@@ -440,6 +458,30 @@ codex = "codex"
         ("codex", "primary", "local", "weekly"): 0.35,
         ("codex", "secondary", "local", "five_hour"): 0.75,
     }, ("agent", "bucket", "scope", "window"), gauge=True)
+    def by_agent(panel):
+        return {f["schema"]["fields"][-1]["labels"]["agent"]: f["data"]["values"][-1][-1]
+                for f in frames(queries[panel]) if f["data"]["values"] and f["data"]["values"][-1]}
+
+    def health(agy):
+        expected = {"claude": 1, "codex": 1, "agy": agy}
+        check(2, "ai_collector_up", {(agent,): v for agent, v in expected.items()},
+              ("agent",), gauge=True)
+        wait(lambda: by_agent(41) == expected, "token health panel")
+
+    health(1)
+    # Quiet scans stay current. Undated agy usage must not invent an event age.
+    scans = by_agent(4)
+    assert set(scans) == {"agy", "codex", "claude"} and all(0 <= v < 60 for v in scans.values())
+    events = by_agent(42)
+    assert "agy" not in events and 0 <= events["claude"] < 120
+    if not args.hold:
+        unavailable = sources[2].rename(work / "unavailable")
+        try:
+            health(0)
+        finally:
+            unavailable.rename(sources[2])
+        health(1)
+
     check(12, "ai_estimated_cost_usd", {("claude", "demo", kind): n for kind, n in
                                         [("input", 0.001), ("output", 0.001),
                                          ("cache_read", 0.00015), ("cache_write", 0.0001)]})

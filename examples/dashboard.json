@@ -15,7 +15,8 @@
       "fieldConfig": {"defaults": {"color": {"mode": "fixed", "fixedColor": "light-blue"}, "decimals": 0}}
     },
     {
-      "id": 2, "type": "stat", "title": "Reader health",
+      "id": 2, "type": "stat", "title": "Source availability",
+      "description": "A readable source can be idle. Check token health separately. A missing series can mean that scraping stopped.",
       "gridPos": {"x": 16, "y": 0, "w": 8, "h": 4},
       "datasource": {"type": "prometheus", "uid": "agent-prom"},
       "targets": [{"refId": "A", "expr": "ai_collector_up", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
@@ -31,12 +32,31 @@
       "fieldConfig": {"defaults": {"min": 0, "custom": {"fillOpacity": 12, "lineWidth": 2}}}
     },
     {
-      "id": 4, "type": "stat", "title": "Time since successful scan",
+      "id": 4, "type": "stat", "title": "Last successful scan",
+      "description": "Age of the latest successful collection check, including quiet polls. Check the target and source if this keeps rising.",
       "gridPos": {"x": 16, "y": 4, "w": 8, "h": 4},
       "datasource": {"type": "prometheus", "uid": "agent-prom"},
-      "targets": [{"refId": "A", "expr": "time() - ai_collector_last_success_timestamp_seconds", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
+      "targets": [{"refId": "A", "expr": "clamp_min(time() - ai_collector_last_success_timestamp_seconds, 0)", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
       "options": {"graphMode": "none", "textMode": "value_and_name"},
       "fieldConfig": {"defaults": {"unit": "s", "decimals": 0}}
+    },
+    {
+      "id": 41, "type": "stat", "title": "Token collection health",
+      "description": "Latest token check. A file can be available while parsing fails. Native writers report their own validation status.",
+      "gridPos": {"x": 0, "y": 50, "w": 12, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_collector_feature_up{feature=\"tokens\"}", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"noValue": "Unknown", "mappings": [{"type": "value", "options": {"0": {"text": "Check input", "color": "red"}, "1": {"text": "Healthy", "color": "green"}}}]}}
+    },
+    {
+      "id": 42, "type": "stat", "title": "Time since last dated token observation",
+      "description": "A rising age with successful scans can simply mean no activity. A CLI with no dated live observation has no series. Future clock skew displays as zero.",
+      "gridPos": {"x": 12, "y": 50, "w": 12, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "clamp_min(time() - ai_collector_last_event_timestamp_seconds, 0)", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "s", "decimals": 0, "noValue": "Unknown"}}
     },
     {
       "id": 5, "type": "stat", "title": "Failed or partially rejected pushes",
@@ -125,6 +145,33 @@
       "targets": [{"refId": "A", "expr": "sum by (agent) (ai_tokens_total{agent=\"claude\",type=\"cache_read\"}) / (sum by (agent) (ai_tokens_total{agent=\"claude\",type=~\"input|cache_read|cache_write\"}) > 0) and on (agent) (min by (agent) (ai_input_breakdown_complete{agent=\"claude\"}) == 1)", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
       "options": {"graphMode": "none", "textMode": "value_and_name"},
       "fieldConfig": {"defaults": {"unit": "percentunit", "noValue": "Unknown", "decimals": 1}}
+    },
+    {
+      "id": 21, "type": "stat", "title": "Accounting exclusions by reason",
+      "description": "Records excluded since startup. Check the reason before investigating missing usage. Each record contributes to exactly one reason.",
+      "gridPos": {"x": 0, "y": 35, "w": 11, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_collector_accounting_exclusions_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{reason}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"decimals": 0, "noValue": "No observations"}}
+    },
+    {
+      "id": 22, "type": "stat", "title": "Rejected quota readings",
+      "description": "Quota observations rejected since startup. One update can contain multiple quota windows. Token usage is checked separately.",
+      "gridPos": {"x": 11, "y": 35, "w": 8, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_collector_quota_rejections_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{reason}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"decimals": 0, "noValue": "No observations"}}
+    },
+    {
+      "id": 23, "type": "stat", "title": "Duplicates suppressed",
+      "description": "Repeated records identified before accounting, including unchanged Codex snapshots. No extra tokens are credited.",
+      "gridPos": {"x": 19, "y": 35, "w": 5, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_collector_duplicates_suppressed_total", "instant": true, "range": false, "legendFormat": "{{agent}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"decimals": 0, "noValue": "No observations"}}
     },
     {
       "id": 15,

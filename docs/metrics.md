@@ -133,8 +133,25 @@ Use a fixed feature list covering discovery, tokens, cache, reasoning, model, ac
 | `ai_collector_unclassified_records_total{agent="codex"} 1` | C | Records with unallocated usage |
 | `ai_collector_quota_rejections_total{agent="codex",reason="unknown_bucket"} 1` | C | Invalid or unrecognized local quota observation. Other bounded reasons are `schema`, `timestamp`, `unsupported_window`, `invalid_value`, `missing_window` and `out_of_order` |
 | `ai_collector_unknown_models_total{agent="agy"} 2` | C | Observations with missing or unmapped model |
-| `ai_collector_accounting_discrepancies_total{agent="codex"} 1` | C | Unresolved conflicts or inconsistent totals |
+| `ai_collector_accounting_discrepancies_total{agent="codex"} 1` | C | File records excluded from accounting, aggregated across the reasons below |
+| `ai_collector_accounting_exclusions_total{agent="codex",reason="counter_regression"} 1` | C | Breakdown of the same records by one bounded reason per record. Absent until observed |
 | `ai_collector_scan_duration_seconds{agent="agy"} 0.04` | H | Duration of one scan |
+
+The discrepancy counter is the sum of the exclusion reasons for an agent. Choose one representation per query. Counts cover processed records, including initial scans and activity metadata, and reset at process start. They cannot quantify lost tokens. Exact repeats, schema errors and quota rejections have separate counters. A single row can have a valid token delta and two rejected quota windows. Before this change, both rejected windows also incremented discrepancies.
+
+| Accounting reason | What the reader observed |
+| --- | --- |
+| `conflicting_evidence` | A previously seen identity had different model or usage evidence. The original credit stands |
+| `counter_regression` | A cumulative quantity decreased |
+| `invalid_total` | An impossible subtotal, negative remainder, unrepresentable count or oversized increment |
+| `out_of_order` | A changed snapshot or model context preceded a trusted timestamp |
+| `future_timestamp` | A token or model timestamp exceeded the live clock allowance |
+| `ambiguous_inheritance` | A fork or inherited record lacked a verified child boundary |
+| `session_mismatch` | A file switched to a different session identity |
+| `missing_identity` | A required request, message, conversation, session or turn identifier was missing or unusable |
+| `unsuccessful_result` | A headless result lacked a successful completion status |
+
+A missing identity prevents reliable attribution to an event. Billing account attribution remains a separate, unsupported live capability. These reason values are fixed by the exporter. No source identifiers become labels.
 
 ### Exporter and transport health
 
