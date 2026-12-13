@@ -389,6 +389,8 @@ fn first_response_needs_a_proven_root_and_matching_complete_counts() {
         "undated",
         "stale",
         "changed_header",
+        "malformed_header",
+        "malformed_header_time",
         "cache_write",
         "missing_last",
         "attached",
@@ -433,6 +435,15 @@ fn first_response_needs_a_proven_root_and_matching_complete_counts() {
                 prefix = format!("{h}\n");
                 h["payload"]["history_base"] =
                     json!({"thread_id":"older","end_ordinal_exclusive":1});
+            }
+            "malformed_header" => {
+                prefix = format!("{h}\n");
+                h["payload"]["forked_from_id"] = json!("parent");
+                h["payload"]["history_base"] = json!({});
+            }
+            "malformed_header_time" => {
+                prefix = format!("{h}\n");
+                h["timestamp"] = json!("not-a-timestamp");
             }
             _ => unreachable!(),
         }

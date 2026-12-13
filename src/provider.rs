@@ -280,6 +280,11 @@ impl Context {
             return headless(secret, row);
         }
         let header: Header = decode(row)?;
+        if agent == Agent::Codex && header.kind == "session_meta" {
+            // A second header may change the inherited history before the
+            // first snapshot, even if its timestamp or payload fails validation.
+            self.root_started = None;
+        }
         let observed = header
             .timestamp
             .or(header.created_at)
@@ -459,9 +464,6 @@ impl Context {
                             .then(|| key(secret, &[b"session-start", &session])),
                     });
                 }
-                // A second header may change the inherited history before
-                // the first snapshot. Require an explicit baseline instead.
-                self.root_started = None;
                 self.fork |= unresolved || self.child_after != child_after;
                 return Ok(Record::Ignore);
             }
