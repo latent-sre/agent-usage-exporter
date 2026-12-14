@@ -44,6 +44,18 @@ pub struct Reading {
 }
 
 impl Reading {
+    // The reset is an estimate, not a sequence number. A newer observation
+    // can move it earlier. Conflicting values at one timestamp stay invalid.
+    fn compare(self, old: &Self, ignore_older: bool) -> Update {
+        if self == *old || ignore_older && self.observed < old.observed {
+            Update::Ignored
+        } else if self.observed <= old.observed {
+            Update::Rejected
+        } else {
+            Update::Accepted
+        }
+    }
+
     fn fresh(&self, age: u64) -> bool {
         let time = now();
         time < self.reset && time.saturating_sub(self.observed.unix_timestamp() as u64) < age
@@ -104,6 +116,33 @@ pub fn decode(row: &[u8]) -> Result<Vec<Reading>, &'static str> {
     (!result.is_empty())
         .then_some(result)
         .ok_or("missing_window")
+}
+
+// A watched file has its own append order. Keep only the newest observation
+// per decoded Codex slot (at most four), even if another file is ahead.
+#[derive(Default)]
+pub struct FileOrder(Vec<Reading>);
+
+impl FileOrder {
+    pub fn update(&mut self, quota: &Quota, reading: Reading, historical: bool) -> Update {
+        let previous = self.0.iter_mut().find(|r| r.bucket == reading.bucket);
+        if let Some(old) = previous.as_deref() {
+            match reading.compare(old, historical) {
+                Update::Accepted => {}
+                other => return other,
+            }
+        }
+        // A valid advance here can be older than the account-wide value.
+        // It cannot refresh that gauge or repair an earlier health failure.
+        let result = quota.update(reading, true);
+        if !matches!(result, Update::Rejected) {
+            match previous {
+                Some(old) => *old = reading,
+                None => self.0.push(reading),
+            }
+        }
+        result
+    }
 }
 
 type Slot = (&'static str, &'static str);
@@ -187,20 +226,15 @@ impl Quota {
         Some(store)
     }
 
-    pub fn update(&self, reading: Reading, historical: bool) -> Update {
+    pub fn update(&self, reading: Reading, independent: bool) -> Update {
         let Ok(mut values) = self.values.lock() else {
             return Update::Rejected;
         };
         let key = (reading.agent.name(), reading.bucket);
         if let Some(previous) = values.get(&key) {
-            // The reset is an estimate, not a sequence number. A newer
-            // observation can legitimately move it earlier. History across
-            // files has no chronological ordering and cannot heal a failure.
-            if *previous == reading || historical && reading.observed < previous.observed {
-                return Update::Ignored;
-            }
-            if reading.observed <= previous.observed {
-                return Update::Rejected;
+            match reading.compare(previous, independent) {
+                Update::Accepted => {}
+                other => return other,
             }
         }
         values.insert(key, reading);
