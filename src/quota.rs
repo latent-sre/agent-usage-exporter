@@ -1,6 +1,7 @@
-//! Opt-in Codex quota snapshots. Windows are identified by provider slot and
+//! Opt-in local quota snapshots. Windows are identified by provider slot and
 //! pool, never inferred from their duration or from a session's creator ID.
-use crate::now;
+pub mod claude;
+use crate::{now, provider::Agent};
 use opentelemetry::{KeyValue, metrics::Meter};
 use serde::Deserialize;
 use std::{
@@ -33,6 +34,7 @@ struct Payload {
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Reading {
+    agent: Agent,
     bucket: &'static str,
     window: &'static str,
     observed: OffsetDateTime,
@@ -48,7 +50,7 @@ impl Reading {
     }
     fn labels(&self) -> [KeyValue; 4] {
         [
-            KeyValue::new("agent", "codex"),
+            KeyValue::new("agent", self.agent.name()),
             KeyValue::new("scope", "local"),
             KeyValue::new("bucket", self.bucket),
             KeyValue::new("window", self.window),
@@ -90,6 +92,7 @@ pub fn decode(row: &[u8]) -> Result<Vec<Reading>, &'static str> {
             return Err("invalid_value");
         }
         result.push(Reading {
+            agent: Agent::Codex,
             bucket: slot,
             window: name,
             observed,
@@ -103,9 +106,12 @@ pub fn decode(row: &[u8]) -> Result<Vec<Reading>, &'static str> {
         .ok_or("missing_window")
 }
 
-type Readings = Arc<Mutex<BTreeMap<&'static str, Reading>>>;
-#[derive(Default)]
-pub struct Quota(Readings);
+type Slot = (&'static str, &'static str);
+pub struct Quota {
+    values: Arc<Mutex<BTreeMap<Slot, Reading>>>,
+    codex: bool,
+    claude: bool,
+}
 
 pub enum Update {
     Accepted,
@@ -114,11 +120,29 @@ pub enum Update {
 }
 
 impl Quota {
-    pub fn register(meter: &Meter, age: u64) -> Self {
-        let store = Self::default();
+    pub fn enabled(&self, agent: Agent) -> bool {
+        match agent {
+            Agent::Claude => self.claude,
+            Agent::Codex => self.codex,
+            Agent::Agy => false,
+        }
+    }
+
+    pub fn register(meter: &Meter, config: &crate::config::Serve) -> Option<Self> {
+        let age = config.quota_ttl;
+        let codex = config.codex_quota;
+        let claude = config.claude_quota_dir.is_some();
+        if !codex && !claude {
+            return None;
+        }
+        let store = Self {
+            values: Default::default(),
+            codex,
+            claude,
+        };
         // Observable gauges let a stale value disappear on both SDK readers.
         let register = |name, unit, measure: fn(&Reading, bool) -> Option<u64>| {
-            let state = store.0.clone();
+            let state = store.values.clone();
             meter
                 .u64_observable_gauge(name)
                 .with_unit(unit)
@@ -148,7 +172,7 @@ impl Quota {
         register("ai_quota_exhausted", "1", |r, f| {
             f.then_some(u64::from(r.remaining == 0.0))
         });
-        let state = store.0.clone();
+        let state = store.values.clone();
         meter
             .f64_observable_gauge("ai_quota_remaining_ratio")
             .with_unit("1")
@@ -160,14 +184,15 @@ impl Quota {
                 }
             })
             .build();
-        store
+        Some(store)
     }
 
     pub fn update(&self, reading: Reading, historical: bool) -> Update {
-        let Ok(mut values) = self.0.lock() else {
+        let Ok(mut values) = self.values.lock() else {
             return Update::Rejected;
         };
-        if let Some(previous) = values.get(reading.bucket) {
+        let key = (reading.agent.name(), reading.bucket);
+        if let Some(previous) = values.get(&key) {
             // The reset is an estimate, not a sequence number. A newer
             // observation can legitimately move it earlier. History across
             // files has no chronological ordering and cannot heal a failure.
@@ -178,7 +203,7 @@ impl Quota {
                 return Update::Rejected;
             }
         }
-        values.insert(reading.bucket, reading);
+        values.insert(key, reading);
         Update::Accepted
     }
 }

@@ -92,6 +92,34 @@ For a Codex file or sessions root belonging to one known profile, set `codex_quo
 
 Use the [activity and capability metrics](metrics.md#agent-activity-versions-and-capabilities) to distinguish observed support from configuration. A malformed quota can fail a quota check while verified token collection continues. A zero activity count with an up reader indicates no recorded starts or completions since baseline. It says nothing about how many agents remain open.
 
+### Claude Code quota
+
+This optional input works alongside a Claude file, watch root or native token receiver. It uses the [Claude Code status line](https://code.claude.com/docs/en/statusline) without provider requests or credentials. Use one local subscription and a dedicated directory outside the state, history and session directories. Do not combine accounts. The helper and exporter run as the same OS user.
+
+1. Add `claude_quota_dir = "quota"` at the top level of the private TOML, before any tables. The directory resolves beside the config. Alternatively, pass `--claude-quota-dir` to `serve`.
+2. Test with a synthetic observation from the config directory. The helper creates the last directory component with mode 0700. Use a separate test profile for this example.
+
+```sh
+reset=$(( $(date +%s) + 3600 ))
+printf '{"rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":%s}}}\n' "$reset" |
+  ai-exporter claude-quota --directory quota
+ai-exporter doctor --config exporter.toml
+ai-exporter serve --config exporter.toml
+```
+
+3. Check the Grafana **Local quota remaining** panel for 76.5% or scrape `ai_quota_remaining_ratio{agent="claude",bucket="five_hour",scope="local",window="five_hour"} 0.765`. See [window freshness](metrics.md#quotas). Before a snapshot exists, doctor reports the missing input and serve continues collecting tokens.
+4. For actual use, feed the helper the original status line JSON on stdin, never in arguments, logs or a temporary file. It prints nothing on success. If you already have a status line, keep its existing command and split the input in a wrapper. For example, with Bash, GNU tee and executables in trusted locations, adapt these paths to your installation.
+
+```bash
+#!/usr/bin/env bash
+tee -p >("$HOME/.local/bin/ai-exporter" claude-quota --directory "$HOME/.config/ai-exporter/quota" >/dev/null 2>&1) |
+  "$HOME/.local/bin/current-status-line"
+```
+
+Only select the wrapper as the Claude Code status line command if you control that setting. The exporter changes no provider files. The helper reads up to 1 MiB and atomically replaces a private 0600 `claude-quota.json` containing only the two optional percentages, resets and local observation times. Missing windows leave previous observations alone. Invalid input or a busy directory fails the helper without replacing the snapshot. The daemon reads at most 1 KiB per discovery pass. A malformed file needs removal or repair before capture can resume.
+
+To disable, restore the previous status line command, remove the exporter setting and restart the exporter. Remove the dedicated snapshot when retiring or switching accounts.
+
 ## Delivery behavior
 
 Each destination has a separate in-memory queue. `--queue-points` defaults to 1,024 numeric or histogram points per destination including the batch in flight. The supported range is 64 to 65,536. Increase older settings below 64 before upgrading. A snapshot that cannot fit is discarded as a whole. Compare `ai_exporter_snapshot_points` with capacity under load. A `snapshot_too_large` drop needs more capacity or fewer series. A `queue_full` drop can clear as the destination catches up. Monitor `ai_exporter_queue_size`, `ai_exporter_queue_capacity`, `ai_exporter_export_retries_total` and `ai_exporter_metrics_dropped_total` separately for HTTP and gRPC.
