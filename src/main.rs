@@ -114,6 +114,12 @@ enum Command {
         #[arg(long)]
         directory: PathBuf,
     },
+    /// Read Antigravity CLI status line JSON from stdin. Save only known quota buckets.
+    AgyQuota {
+        /// Dedicated private directory shared with serve --agy-quota-dir.
+        #[arg(long)]
+        directory: PathBuf,
+    },
     /// Print the JSON Schema for TOML configuration.
     ConfigSchema,
     /// Collect new usage and serve loopback metrics.
@@ -229,8 +235,10 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 "Check source, provider mode and private config. Preserve existing rollback and concurrent edits."
             });
         }
-        Command::ClaudeQuota {directory} => return quota::claude::capture(&directory)
+        Command::ClaudeQuota {directory} => return quota::status::capture::<quota::claude::Snapshot>(&directory)
             .map_err(|_| "Check Claude status line input and private quota directory."),
+        Command::AgyQuota {directory} => return quota::status::capture::<quota::agy::Snapshot>(&directory)
+            .map_err(|_| "Check Antigravity status line input and private quota directory."),
         Command::ConfigSchema => return config::schema(),
         Command::Doctor { config } => return config::load(&config)?.doctor().await,
         Command::Serve(args) => match &args.config {
@@ -363,13 +371,17 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
         let _ = axum::serve(listener, app).await;
     });
     println!("http://{addr}/metrics");
-    let mut claude_quota = args.claude_quota_dir.map(quota::claude::Source::new);
+    let mut claude_quota = args.claude_quota_dir.map(quota::status::Source::new);
+    let mut agy_quota = args.agy_quota_dir.map(quota::status::Source::new);
     let mut next_discovery = std::time::Instant::now();
     let mut recovering = true;
     loop {
         if std::time::Instant::now() >= next_discovery {
             if let Some(source) = &mut claude_quota {
-                source.poll(&metrics);
+                source.poll::<quota::claude::Snapshot>(&metrics);
+            }
+            if let Some(source) = &mut agy_quota {
+                source.poll::<quota::agy::Snapshot>(&metrics);
             }
             for dir in &mut directories {
                 dir.healthy = dir.refresh(&mut state).await.is_ok();

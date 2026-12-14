@@ -9,7 +9,7 @@ groups:
         annotations:
           summary: Check selected source permissions and checkpoint space
       - alert: AgentQuotaStale
-        expr: ai_quota_available == 0
+        expr: (ai_quota_available == 0) unless (ai_quota_disabled == 1)
         for: 5m
         labels:
           severity: info

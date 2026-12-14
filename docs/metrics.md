@@ -24,7 +24,7 @@ Repository fixtures are synthetic. See the [installed CLI checks](qualification.
 | --- | --- | --- |
 | Claude Code JSONL and [monitoring documentation](https://code.claude.com/docs/en/monitoring-usage), [installed CLI check](qualification.md#installed-cli-checks) | Request and message identity, optional sidechain flag, four token classes, native token sums | No identity from a transcript path or automatic provider configuration |
 | Codex fixture version 0.177.3 and [source snapshot 640a5d9](https://github.com/openai/codex/blob/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/rollout/src/recorder_tests.rs#L806-L876) | Active and archived running totals, paginated forks, lifecycle, quota, turn histogram sums | A paginated child must match the parent, history-base cutoff, logical cutoff and header ordinal. Only rows above the boundary qualify. The first child total establishes a new baseline. Legacy forks and ambiguous reverts remain excluded |
-| agy [headless documentation](https://antigravity.google/docs/cli/headless/) and [interactive trial](../trials/parser-comparison/README.md), [1.5.29 print-mode check](qualification.md#antigravity-cli-provider-check) | Selected transcript steps or one final result per fresh conversation | No provider-native OTLP proof or database reader. Repeated changed results remain ambiguous |
+| agy [headless documentation](https://antigravity.google/docs/cli/headless/) and [interactive trial](../trials/parser-comparison/README.md), [1.5.29 print-mode check](qualification.md#antigravity-cli-provider-check) | Selected transcript steps or one final result per fresh conversation, optional [status line quota](#antigravity-quota) | No provider-native OTLP proof or database reader. Repeated changed results remain ambiguous |
 | GenAI revision 203e363 | Explicit inference counters with inclusive parents | No automatic fallback to legacy histograms |
 
 These are candidate sources for version-specific tests. Publish verified support by feature, CLI version and collection mode. Never infer support for every instrument from the presence of a source.
@@ -115,16 +115,31 @@ Every series uses the same identity. `scope` is a configured non-identifying ali
 
 | Example | Kind | Source and meaning |
 | --- | --- | --- |
-| `ai_quota_remaining_ratio{agent="agy",scope="local",bucket="model_a",window="weekly"} 0.35` | G | Fresh fraction remaining, from 0 through 1 |
-| `ai_quota_reset_timestamp_seconds{agent="agy",scope="local",bucket="model_a",window="weekly"} 1800000000` | G | Next known provider reset |
-| `ai_quota_window_duration_seconds{agent="agy",scope="local",bucket="model_a",window="weekly"} 604800` | G | Explicit window length. Never assume the first bucket is a five-hour window |
-| `ai_quota_last_observation_timestamp_seconds{agent="agy",scope="local",bucket="model_a",window="weekly"} 1799996400` | G | Time of last valid observation, independent of scrape time |
-| `ai_quota_available{agent="agy",scope="local",bucket="model_a",window="weekly"} 1` | G | 1 for a fresh usable reading, 0 when stale or unavailable for a known bucket |
-| `ai_quota_exhausted{agent="agy",scope="local",bucket="model_a",window="weekly"} 0` | G | 1 for confirmed exhaustion, 0 for known remaining capacity. Omit on expiry |
-| `ai_quota_remaining_units{agent="generic",scope="local",bucket="pool_b",window="weekly",unit="credits"} 70` | G | Absolute remainder only when explicitly reported |
+| `ai_quota_remaining_ratio{agent="agy",scope="local",bucket="gemini-weekly",window="weekly"} 0.35` | G | Fresh fraction remaining, from 0 through 1 |
+| `ai_quota_reset_timestamp_seconds{agent="agy",scope="local",bucket="gemini-weekly",window="weekly"} 1800000000` | G | Next known provider reset |
+| `ai_quota_window_duration_seconds{agent="agy",scope="local",bucket="gemini-weekly",window="weekly"} 604800` | G | Explicit window length. Never assume the first bucket is a five-hour window |
+| `ai_quota_last_observation_timestamp_seconds{agent="agy",scope="local",bucket="gemini-weekly",window="weekly"} 1799996400` | G | Time of last valid observation, independent of scrape time |
+| `ai_quota_available{agent="agy",scope="local",bucket="gemini-weekly",window="weekly"} 1` | G | 1 for a fresh usable reading, 0 when stale or unavailable for a known bucket |
+| `ai_quota_exhausted{agent="agy",scope="local",bucket="gemini-weekly",window="weekly"} 0` | G | 1 for confirmed exhaustion, 0 for known remaining capacity. Omit on expiry |
+| `ai_quota_disabled{agent="agy",scope="local",bucket="3p-5h",window="five_hour"} 1` | G | Last known applicability. 1 when explicitly disabled, 0 when a usable balance was supplied. Omit for an unknown balance |
+| `ai_quota_remaining_units{agent="agy",scope="local",bucket="3p-weekly",window="weekly",unit="unspecified"} 12.5` | G | Fresh absolute remainder in the provider’s own units. No inferred currency, percentage or limit |
 | `ai_quota_limit_units{agent="generic",scope="local",bucket="pool_b",window="weekly",unit="credits"} 200` | G | Confirmed ceiling in the same bounded unit |
 
 Keep reset time out of labels. Expire readings on the earlier of the reset boundary and the configured freshness deadline. Compute a ratio from absolute units only with a known positive matching denominator. Keep independent model, shared and purchased pools separate. Test four buckets across two window values, including a weekly primary, stale data, a temporary dip and a subsequent reset.
+
+#### Antigravity quota
+
+The [status line helper](preview.md#antigravity-cli-quota) reads the top-level [quota map](https://antigravity.google/docs/cli/statusline/). Google documents the fields and a `gemini-weekly` example. The four exact keys and duration mappings below follow [observed CLI payloads](https://agy-powerline.com/docs/payload/). These are format assumptions subject to version qualification. Unknown keys never become labels. A shared bucket appears once regardless of how many models use it. Keep third-party pools under `agent="agy"`, separate from a Claude Code subscription.
+
+| Bucket keys | Window | Duration |
+| --- | --- | --- |
+| `gemini-5h`, `3p-5h` | `five_hour` | 18,000 seconds |
+| `gemini-weekly`, `3p-weekly` | `weekly` | 604,800 seconds |
+
+- Use `remaining_fraction` directly in [0, 1]. An explicit zero means exhaustion. A nonnegative `remaining_amount` up to 2⁵³ − 1 supplies only an absolute gauge. Its scale is unspecified. Both forms together are ambiguous and fail capture.
+- A disabled bucket suppresses any old balance. Its availability is zero and the last disabled state remains visible after expiry. A present bucket without either value also withdraws the balance, with unknown exhaustion. An omitted bucket keeps its previous expiry. [Upstream release notes](https://github.com/google-antigravity/antigravity-cli/releases) describe older clients representing missing amounts as zero. Use a version with the omission fix.
+- Prefer RFC 3339 `reset_time`. When only `reset_in_seconds` is present, anchor the countdown to local capture time. A zero countdown without an absolute reset or an elapsed absolute reset expires only that bucket. Keep the first known deadline across positive countdown repaints at an unchanged balance. An explicit new absolute deadline or changed balance can refresh the window. A countdown-only rollover at an identical balance may remain stale until the next change. With neither reset field, use TTL alone and omit the reset gauge.
+- Observations expire at the earlier of reset and TTL. Keep enabled and disabled status distinct from freshness. File failures affect quota feature health independently of token health. Use one trusted status feed per account because the CLI supplies no cross-session ordering timestamp.
 
 ### Agent activity, versions and capabilities
 
