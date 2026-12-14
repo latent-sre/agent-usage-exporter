@@ -351,7 +351,7 @@ async fn three_agents_over_both_protocols() {
     );
     let total_only = snapshot(serde_json::json!({"total_tokens":1737}));
     append(&x, &format!("{detail}{detail}{total_only}{total_only}"));
-    let step = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":100,"cache_read_tokens":400,"output_tokens":31}
+    let step = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"cache_read_tokens":400,"output_tokens":31}
 "#;
     append(&a, &step.repeat(2));
     let expected = [
@@ -363,7 +363,15 @@ async fn three_agents_over_both_protocols() {
         ("ai_tokens", "codex", "gpt-5", "cache_read", 600),
         ("ai_tokens", "codex", "gpt-5", "output", 50),
         ("ai_tokens", "codex", "gpt-5", "reasoning", 30),
-        ("ai_tokens", "agy", "unknown", "output_inclusive", 31),
+        ("ai_tokens", "agy", "gemini-4-neon-high", "input", 100),
+        ("ai_tokens", "agy", "gemini-4-neon-high", "cache_read", 400),
+        (
+            "ai_tokens",
+            "agy",
+            "gemini-4-neon-high",
+            "output_inclusive",
+            31,
+        ),
         ("ai_reported_tokens", "codex", "gpt-5", "", 1117),
         ("ai_unclassified_tokens", "codex", "gpt-5", "", 37),
     ];
@@ -373,7 +381,9 @@ async fn three_agents_over_both_protocols() {
             r#"ai_tokens_total{agent="claude",model="demo",type="input"} 400"#,
             r#"ai_tokens_total{agent="claude",model="demo",type="cache_read"} 600"#,
             r#"ai_tokens_total{agent="claude",model="demo",type="cache_write"} 25"#,
-            r#"ai_tokens_total{agent="agy",model="unknown",type="output_inclusive"} 31"#,
+            r#"ai_tokens_total{agent="agy",model="gemini-4-neon-high",type="input"} 100"#,
+            r#"ai_tokens_total{agent="agy",model="gemini-4-neon-high",type="cache_read"} 400"#,
+            r#"ai_tokens_total{agent="agy",model="gemini-4-neon-high",type="output_inclusive"} 31"#,
             r#"ai_tokens_total{agent="codex",model="gpt-5",type="input"} 400"#,
             r#"ai_tokens_total{agent="codex",model="gpt-5",type="cache_read"} 600"#,
             r#"ai_tokens_total{agent="codex",model="gpt-5",type="output"} 50"#,
@@ -387,7 +397,7 @@ async fn three_agents_over_both_protocols() {
         body.lines()
             .filter(|s| s.starts_with("ai_tokens_total{"))
             .count(),
-        9
+        11
     );
     for rx in [&mut hr, &mut gr] {
         tokens(rx, &expected).await
@@ -1706,8 +1716,10 @@ async fn headless_result_excludes_checkpoints_retries_and_ambiguous_resumes() {
     let body = server
         .expect(&[
             up,
-            r#"ai_tokens_total{agent="agy",model="unknown",type="input_inclusive"} 1000"#,
-            r#"ai_tokens_total{agent="agy",model="unknown",type="output_inclusive"} 80"#,
+            r#"ai_tokens_total{agent="agy",model="unknown",type="input"} 1000"#,
+            r#"ai_tokens_total{agent="agy",model="unknown",type="cache_read"} 600"#,
+            r#"ai_tokens_total{agent="agy",model="unknown",type="output"} 50"#,
+            r#"ai_tokens_total{agent="agy",model="unknown",type="reasoning"} 30"#,
             r#"ai_reported_tokens_total{agent="agy",model="unknown"} 1080"#,
             r#"ai_collector_duplicates_suppressed_total{agent="agy"} 1"#,
             r#"ai_collector_accounting_discrepancies_total{agent="agy"} 1"#,
@@ -1717,7 +1729,7 @@ async fn headless_result_excludes_checkpoints_retries_and_ambiguous_resumes() {
         body.lines()
             .filter(|s| s.starts_with("ai_tokens_total{"))
             .count(),
-        2
+        4
     );
 }
 

@@ -258,13 +258,7 @@ async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<M
             }
             result.events += 1;
             active_spans += u64::from(fact.span.is_some());
-            let n = fact.tokens.reported.unwrap_or_else(|| {
-                fact.tokens
-                    .classified()
-                    .iter()
-                    .filter_map(|(_, n)| *n)
-                    .sum()
-            });
+            let n = fact.accounted()?;
             result.tokens = result.tokens.checked_add(n).ok_or("overflow")?;
         }
     }
