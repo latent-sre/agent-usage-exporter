@@ -96,6 +96,7 @@ pub struct Source {
     baseline: Option<u64>,
     started: time::OffsetDateTime,
     watched: Option<Watch>,
+    quota_order: quota::FileOrder,
     next_poll: Option<std::time::Instant>,
     token_valid: bool,
     partial: Option<(u64, u64, u64, i64, i64)>,
@@ -112,6 +113,7 @@ pub(crate) struct Batch {
     pub(crate) activity: Vec<(Activity, Key, bool)>,
     pub(crate) version: Option<String>,
     pub(crate) quotas: Vec<(quota::Reading, bool)>,
+    new_generation: bool,
     quota_invalid: Vec<(&'static str, bool)>,
     pub(crate) token_seen: bool,
     pub(crate) baselines: u64,
@@ -138,6 +140,7 @@ impl Source {
             baseline: None,
             started: time::OffsetDateTime::now_utc(),
             watched: None,
+            quota_order: quota::FileOrder::default(),
             next_poll: None,
             partial: None,
             token_valid: true,
@@ -225,11 +228,13 @@ impl Source {
             return Ok((c, Batch::default(), true));
         }
         self.partial = None;
+        let mut batch = Batch::default();
         if c.device != m.dev()
             || c.inode != m.ino()
             || c.offset > m.len()
             || guard(&mut file, c.offset, secret)? != c.guard
         {
+            batch.new_generation = true;
             c = Cursor {
                 device: m.dev(),
                 inode: m.ino(),
@@ -244,12 +249,11 @@ impl Source {
             let lost_resume = self.resuming();
             self.baseline = Some(m.len());
             if lost_resume {
-                return Ok((c, Batch::default(), false));
+                return Ok((c, batch, false));
             }
         }
         let boundary = *self.baseline.get_or_insert(m.len());
         let len = (m.len() - c.offset).min((LIMIT + 1) as u64) as usize;
-        let mut batch = Batch::default();
         if len == 0 {
             return Ok((c, batch, true));
         }
@@ -496,6 +500,9 @@ impl Source {
             .await?;
         tx.commit().await?;
         self.cursor = c;
+        if batch.new_generation {
+            self.quota_order = quota::FileOrder::default();
+        }
         if batch.invalid > 0 || batch.huge > 0 {
             self.token_valid = false;
         } else if batch.token_seen {
@@ -518,7 +525,12 @@ impl Source {
             let mut observed = false;
             let mut check = None;
             for (reading, historical) in batch.quotas {
-                match quota.update(reading, historical) {
+                let update = if self.watched.is_some() {
+                    self.quota_order.update(quota, reading, historical)
+                } else {
+                    quota.update(reading, false)
+                };
+                match update {
                     quota::Update::Accepted => {
                         observed = true;
                         if checks_health(historical) {
