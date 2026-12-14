@@ -150,7 +150,13 @@ For an existing installation, add `agy_quota_dir = "agy-quota"` before any table
 
 `stack_with_default` preserves the built-in line. If you already use a custom renderer, keep it and split its stdin as in the [Claude wrapper](#claude-code-quota), substituting `agy-quota` and the dedicated directory. Keep the raw JSON out of arguments, files and logs. Capture is silent on success. The helper reads up to 1 MiB, writing only normalized values, reset times and local observation times to an atomic 0600 `agy-quota.json` in a 0700 directory. Both processes need the same OS user. A sandboxed service needs read access to that directory.
 
-Restart the exporter after configuration. Before the first supported payload, `doctor` reports the missing snapshot and token collection continues. Malformed input or a busy directory fails capture without replacing the last good file. Verify the feed with `doctor` and `ai_collector_feature_up{agent="agy",feature="quota"}`. For rollback, restore the previous status line, remove the profile key, restart the exporter and retire the dedicated snapshot. Use a new directory when switching accounts.
+Verify the new binary supports `agy-quota` before enabling the hook and profile key. Keep existing checkpoints. Restart the exporter after configuration.
+
+1. Before the first supported payload, `doctor` reports the missing snapshot and token collection continues. Malformed input or a busy directory fails capture without replacing the last good file.
+2. Open the interactive CLI. The [tested version](qualification.md#passive-quota-checks) supplied readings on startup without a prompt. Check `doctor`, quota feature health and `ai_quota_available{agent="agy"}` separately. A readable feed can have expired balances.
+3. Compare each fresh fraction on the authenticated scrape and in Grafana. A missing reset time leaves the corresponding reset gauge absent. After expiry, confirm that the fraction disappears while reader and token health stay up. Check that a restart did not replay history as live usage.
+
+For rollback, restore the previous status line and remove the profile key before starting an older binary. Retire only the dedicated Antigravity snapshot. Use a new directory when switching accounts.
 
 ## Delivery behavior
 

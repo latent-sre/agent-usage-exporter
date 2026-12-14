@@ -79,7 +79,11 @@ impl Window {
                 .reset_in_seconds
                 .map(|s| now.checked_add(s).ok_or("invalid reset"))
                 .transpose()?;
-            if let Some(previous) = old.filter(|s| s.balance == balance && s.reset.is_some()) {
+            // Zero explicitly ends the window, even if the first estimate
+            // was later. Repeated zeroes keep the original expiry.
+            if let Some(previous) = old.filter(|s| {
+                s.balance == balance && s.reset.is_some_and(|t| deadline != Some(now) || t <= now)
+            }) {
                 return Ok(previous);
             }
             deadline
@@ -131,8 +135,9 @@ impl status::Snapshot for Snapshot {
             };
             if !valid
                 || observed > OffsetDateTime::now_utc()
-                || s.reset
-                    .is_some_and(|t| t <= seconds || t - seconds > duration + 60)
+                // A status line can still include a just-ended window.
+                // Reading::fresh suppresses it independently of its peers.
+                || s.reset.is_some_and(|t| t > seconds + duration + 60)
             {
                 return Err("invalid quota".into());
             }
