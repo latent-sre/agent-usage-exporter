@@ -1592,3 +1592,68 @@ fn retention_cannot_discard_a_peers_wider_reservation() {
 
 #[path = "history/reservations.rs"]
 mod reservations;
+
+#[test]
+fn agy_source_total_excludes_cache_and_includes_thinking() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let row = json!({"status":"SUCCESS","conversation_id":"PRIVATE","usage":{
+        "input_tokens":100,"cache_read_tokens":400,"output_tokens":80,
+        "thinking_tokens":30,"total_tokens":180}});
+    let mut invalid = row.clone();
+    invalid["conversation_id"] = json!("other");
+    invalid["usage"]["thinking_tokens"] = json!(81);
+    fs::write(root.join("result"), format!("{row}\n{row}\n{invalid}\n")).unwrap();
+    let import = ["import", "--agy-headless", "result"];
+    let stats = run(root, &[], &import);
+    assert_eq!(stats["accepted"], 1);
+    assert_eq!(stats["repeats"], 1);
+    assert_eq!(run(root, &[], &import)["rows"], 0);
+    let total = &run(root, &[], &["report"])["total"];
+    assert_eq!(
+        total["quantities"],
+        json!({"input":100,"cache_read":400,"output":50,
+        "reasoning":30,"reported":180,"unclassified":0})
+    );
+    assert_eq!(total["tokens"], 580);
+    assert_eq!(total["unpriced_tokens"], 580);
+    assert_eq!(run(root, &[], &["verify"])["tokens"], 580);
+}
+
+#[test]
+fn agy_transcript_distinguishes_missing_zero_and_conflicting_cache() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut row = json!({"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE",
+        "source":"MODEL","model":"gemini-4-PRIVATE","output_tokens":7});
+    let write = |name: &str, row: &Value| fs::write(root.join(name), format!("{row}\n")).unwrap();
+    let import = |name: &str| {
+        run(
+            root,
+            &[],
+            &["import", "--agy", name, "--conversation", "sample"],
+        )
+    };
+    let quantities = || run(root, &[], &["report"])["total"]["quantities"].clone();
+    write("first", &row);
+    assert_eq!(import("first")["accepted"], 1);
+    assert_eq!(quantities(), json!({"output_inclusive":7}));
+    row["step_index"] = json!(2);
+    row["input_tokens"] = json!(0);
+    row["cache_read_tokens"] = json!(40);
+    write("second", &row);
+    assert_eq!(import("second")["accepted"], 1);
+    assert_eq!(
+        quantities(),
+        json!({"input":0,"cache_read":40,"output_inclusive":14})
+    );
+    write("copy", &row);
+    assert_eq!(import("copy")["repeats"], 1);
+    row["cache_read_tokens"] = json!(41);
+    write("different", &row);
+    assert_eq!(import("different")["conflicts"], 1);
+    assert_eq!(quantities(), json!({"output_inclusive":7}));
+    row["cache_read_tokens"] = json!(-1);
+    write("bad", &row);
+    assert_eq!(import("bad")["invalid"], 1);
+}
