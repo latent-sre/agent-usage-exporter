@@ -24,6 +24,8 @@ Add `--native` to send four synthetic Claude cumulative streams from a second Op
 
 The exporter runs from a private TOML file. The direct check and Alloy use a temporary scrape credential. The test also checks a new Codex session and a repeated completion, plus 35% remaining on a weekly primary and 75% on a five-hour secondary quota. Run with `--native --alloy` to relay both OTLP input transports and both output transports through Alloy. The output collectors still write independent files. Keep test traffic separate from production collectors.
 
+The same replay pipes synthetic JSON through the [Claude Code quota helper](../docs/preview.md#claude-code-quota). Expect 76.5% remaining over five hours and 25% over seven days next to the two Codex windows. The raw scrape, Prometheus, Grafana and decoded OTLP outputs must agree on remaining ratios, availability, durations and reset timestamps.
+
 Run with `--native codex` or `--native codex --alloy` for the alternative histogram fixture. Six synthetic Codex histograms advance from one to three observations. Their sums add 1,000 inclusive input and 80 inclusive output. The reported total rises independently by 1,080. The native subtotal panel should show 600 cache reads, zero cache writes and 30 reasoning tokens. This variant skips the warm-up token and the total-only interval. The matching Codex file still supplies turns, sessions and quota.
 
 ### Health and freshness

@@ -2035,3 +2035,6 @@ async fn verified_codex_child_counts_usage_without_a_new_session_start() {
 
 #[path = "live/recovery.rs"]
 mod recovery;
+
+#[path = "live/claude_quota.rs"]
+mod claude_quota;

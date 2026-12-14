@@ -108,6 +108,12 @@ enum Command {
         #[arg(long, default_value = "exporter.toml")]
         config: PathBuf,
     },
+    /// Read Claude Code status line JSON from stdin. Save only subscription quota.
+    ClaudeQuota {
+        /// Dedicated private directory shared with serve --claude-quota-dir.
+        #[arg(long)]
+        directory: PathBuf,
+    },
     /// Print the JSON Schema for TOML configuration.
     ConfigSchema,
     /// Collect new usage and serve loopback metrics.
@@ -135,7 +141,7 @@ async fn main() -> ExitCode {
     }
 }
 async fn run(command: Command) -> std::result::Result<(), &'static str> {
-    let args = match command {
+    let mut args = match command {
         Command::Correct(args) => {
             return args.run().await.map_err(|_| {
                 "Check event reference, current revision and correction."
@@ -223,6 +229,8 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 "Check source, provider mode and private config. Preserve existing rollback and concurrent edits."
             });
         }
+        Command::ClaudeQuota {directory} => return quota::claude::capture(&directory)
+            .map_err(|_| "Check Claude status line input and private quota directory."),
         Command::ConfigSchema => return config::schema(),
         Command::Doctor { config } => return config::load(&config)?.doctor().await,
         Command::Serve(args) => match &args.config {
@@ -231,7 +239,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
         },
     };
     let access = args.validate()?;
-    let paths = args.inputs.paths();
+    let paths = std::mem::take(&mut args.inputs).paths();
     let ports = [args.receive_http, args.receive_grpc];
     let mapping = args.native_mapping.unwrap_or_default();
     let native = access.receiver.map(|_| mapping.agent());
@@ -280,7 +288,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     let meter = sdk.meter("agent-usage-exporter");
     let metrics = Arc::new(Metrics::new(
         &meter,
-        args.codex_quota.then_some(args.quota_ttl),
+        quota::Quota::register(&meter, &args),
         access.prices,
     ));
     let mut servers = tokio::task::JoinSet::new();
@@ -355,10 +363,14 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
         let _ = axum::serve(listener, app).await;
     });
     println!("http://{addr}/metrics");
+    let mut claude_quota = args.claude_quota_dir.map(quota::claude::Source::new);
     let mut next_discovery = std::time::Instant::now();
     let mut recovering = true;
     loop {
         if std::time::Instant::now() >= next_discovery {
+            if let Some(source) = &mut claude_quota {
+                source.poll(&metrics);
+            }
             for dir in &mut directories {
                 dir.healthy = dir.refresh(&mut state).await.is_ok();
             }
