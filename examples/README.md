@@ -28,6 +28,8 @@ The same replay pipes synthetic JSON through the [Claude Code quota helper](../d
 
 Run with `--native codex` or `--native codex --alloy` for the alternative histogram fixture. Six synthetic Codex histograms advance from one to three observations. Their sums add 1,000 inclusive input and 80 inclusive output. The reported total rises independently by 1,080. The native subtotal panel should show 600 cache reads, zero cache writes and 30 reasoning tokens. This variant skips the warm-up token and the total-only interval. Two watched Codex files supply passive diagnostics. After the first reports 35% weekly capacity remaining, the second receives a five-second-older reading of 40%. The test waits for the delayed record at each destination, then requires 35% remaining, healthy quota collection and only the original unsupported-pool rejection. The first file still supplies the session and turn counts.
 
+The [Antigravity status line fixture](../docs/preview.md#antigravity-cli-quota) adds an exhausted Gemini five-hour bucket, 93.78% weekly remaining, a disabled third-party five-hour bucket and 12.5 weekly units. Check the **Local quota remaining**, **Absolute quota remaining**, **Quota available** and **Quota bucket status** panels. The disabled bucket stays out of the stale quota alert. The harness compares all three providers in one snapshot, including the reset, duration and exhaustion gauges.
+
 ### Health and freshness
 
 Compare source availability, token collection health, the last successful scan and the age of dated usage. A working reader can be quiet or lack any timestamped events. A source can also be readable while the token format fails validation. Check scrape health separately if the entire exporter disappears.

@@ -312,6 +312,7 @@ state_dir = "state"
 prices = "prices.toml"
 codex_quota = true
 claude_quota_dir = "quota"
+agy_quota_dir = "agy-quota"
 port = {scrape}
 scrape_token_file = "scrape-token"
 otlp_http = {http}
@@ -448,6 +449,16 @@ claude = ["claude"]
         spend_limit=dict(period="PRIVATE")))
     subprocess.run([args.binary.resolve(), "claude-quota", "--directory", work / "quota"],
                    input=json.dumps(status).encode(), check=True, cwd=work)
+    deadline = datetime.datetime.fromtimestamp(reset, datetime.timezone.utc).isoformat()
+    agy_status = dict(session_id="PRIVATE", quota={
+        "gemini-5h": dict(remaining_fraction=0, reset_time=deadline),
+        "gemini-weekly": dict(remaining_fraction=0.9378, reset_time=deadline),
+        "3p-5h": dict(disabled=True),
+        "3p-weekly": dict(remaining_amount=12.5, reset_time=deadline),
+        "PRIVATE": dict(remaining_fraction=0.8),
+    })
+    subprocess.run([args.binary.resolve(), "agy-quota", "--directory", work / "agy-quota"],
+                   input=json.dumps(agy_status).encode(), check=True, cwd=work)
     quota = dict(type="event_msg", timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                  payload=dict(type="token_count", rate_limits=dict(
                      limit_id="codex", primary=dict(used_percent=65, window_minutes=10080, resets_at=reset),
@@ -480,6 +491,8 @@ claude = ["claude"]
         ("codex", "secondary", "local", "five_hour"): 0.75,
         ("claude", "five_hour", "local", "five_hour"): 0.765,
         ("claude", "seven_day", "local", "weekly"): 0.25,
+        ("agy", "gemini-5h", "local", "five_hour"): 0,
+        ("agy", "gemini-weekly", "local", "weekly"): 0.9378,
     }
     dimensions = ("agent", "bucket", "scope", "window")
     check(8, "ai_quota_remaining_ratio", remaining, dimensions, gauge=True)
@@ -494,18 +507,27 @@ claude = ["claude"]
             print(json.dumps(late), file=out)
         check(None, "ai_collector_records_processed",
               {("codex",): 12, ("claude",): 3, ("agy",): 3}, ("agent",))
-        features = {"claude": ["tokens", "quota"], "agy": ["tokens"],
+        features = {"claude": ["tokens", "quota"], "agy": ["tokens", "quota"],
                     "codex": ["tokens", "quota", "sessions", "turns", "native_otlp"]}
         check(None, "ai_collector_feature_up",
               {(a, f): 1 for a, names in features.items() for f in names},
               ("agent", "feature"), gauge=True)
         check(22, "ai_collector_quota_rejections", {("codex", "unknown_bucket"): 1}, by_reason)
         check(8, "ai_quota_remaining_ratio", remaining, dimensions, gauge=True)
-    check(15, "ai_quota_available", dict.fromkeys(remaining, 1), dimensions, gauge=True)
-    check(None, "ai_quota_reset_timestamp_seconds", dict.fromkeys(remaining, reset),
+    available = dict.fromkeys(remaining, 1)
+    available[("agy", "3p-weekly", "local", "weekly")] = 1
+    disabled = ("agy", "3p-5h", "local", "five_hour")
+    check(15, "ai_quota_available", {**available, disabled: 0}, dimensions, gauge=True)
+    check(16, "ai_quota_remaining_units", {("agy", "3p-weekly", "local", "unspecified", "weekly"): 12.5},
+          ("agent", "bucket", "scope", "unit", "window"), gauge=True)
+    check(17, "ai_quota_disabled", {**{k: 0 for k in available if k[0] == "agy"}, disabled: 1},
+          dimensions, gauge=True)
+    check(None, "ai_quota_exhausted", {k: int(remaining.get(k) == 0) for k in available},
+          dimensions, gauge=True)
+    check(None, "ai_quota_reset_timestamp_seconds", dict.fromkeys(available, reset),
           dimensions, gauge=True)
     check(None, "ai_quota_window_duration_seconds",
-          {k: 18000 if k[-1] == "five_hour" else 604800 for k in remaining}, dimensions, gauge=True)
+          {k: 18000 if k[-1] == "five_hour" else 604800 for k in available}, dimensions, gauge=True)
     def by_agent(panel):
         return {f["schema"]["fields"][-1]["labels"]["agent"]: f["data"]["values"][-1][-1]
                 for f in frames(queries[panel]) if f["data"]["values"] and f["data"]["values"][-1]}

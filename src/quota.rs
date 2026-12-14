@@ -1,9 +1,11 @@
 //! Opt-in local quota snapshots. Windows are identified by provider slot and
 //! pool, never inferred from their duration or from a session's creator ID.
+pub mod agy;
 pub mod claude;
+pub mod status;
 use crate::{now, provider::Agent};
 use opentelemetry::{KeyValue, metrics::Meter};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -32,6 +34,23 @@ struct Payload {
     rate_limits: Limits,
 }
 
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+enum Balance {
+    Ratio(f64),
+    Amount(f64),
+    Disabled,
+    Unknown,
+}
+
+impl Balance {
+    fn value(self) -> Option<f64> {
+        match self {
+            Self::Ratio(n) | Self::Amount(n) => Some(n),
+            Self::Disabled | Self::Unknown => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub struct Reading {
     agent: Agent,
@@ -39,8 +58,8 @@ pub struct Reading {
     window: &'static str,
     observed: OffsetDateTime,
     duration: u64,
-    reset: u64,
-    remaining: f64,
+    reset: Option<u64>,
+    balance: Balance,
 }
 
 impl Reading {
@@ -58,7 +77,8 @@ impl Reading {
 
     fn fresh(&self, age: u64) -> bool {
         let time = now();
-        time < self.reset && time.saturating_sub(self.observed.unix_timestamp() as u64) < age
+        self.reset.is_none_or(|reset| time < reset)
+            && time.saturating_sub(self.observed.unix_timestamp() as u64) < age
     }
     fn labels(&self) -> [KeyValue; 4] {
         [
@@ -109,8 +129,8 @@ pub fn decode(row: &[u8]) -> Result<Vec<Reading>, &'static str> {
             window: name,
             observed,
             duration: u64::from(w.window_minutes) * 60,
-            reset: w.resets_at,
-            remaining: (100.0 - w.used_percent).max(0.0) / 100.0,
+            reset: Some(w.resets_at),
+            balance: Balance::Ratio((100.0 - w.used_percent).max(0.0) / 100.0),
         });
     }
     (!result.is_empty())
@@ -150,6 +170,7 @@ pub struct Quota {
     values: Arc<Mutex<BTreeMap<Slot, Reading>>>,
     codex: bool,
     claude: bool,
+    agy: bool,
 }
 
 pub enum Update {
@@ -163,7 +184,7 @@ impl Quota {
         match agent {
             Agent::Claude => self.claude,
             Agent::Codex => self.codex,
-            Agent::Agy => false,
+            Agent::Agy => self.agy,
         }
     }
 
@@ -171,13 +192,15 @@ impl Quota {
         let age = config.quota_ttl;
         let codex = config.codex_quota;
         let claude = config.claude_quota_dir.is_some();
-        if !codex && !claude {
+        let agy = config.agy_quota_dir.is_some();
+        if !codex && !claude && !agy {
             return None;
         }
         let store = Self {
             values: Default::default(),
             codex,
             claude,
+            agy,
         };
         // Observable gauges let a stale value disappear on both SDK readers.
         let register = |name, unit, measure: fn(&Reading, bool) -> Option<u64>| {
@@ -196,21 +219,55 @@ impl Quota {
                 })
                 .build();
         };
-        register("ai_quota_available", "1", |_, fresh| Some(u64::from(fresh)));
+        register("ai_quota_available", "1", |r, fresh| {
+            Some(u64::from(fresh && r.balance.value().is_some()))
+        });
         register(
             "ai_quota_last_observation_timestamp_seconds",
             "s",
             |r, _| Some(r.observed.unix_timestamp() as u64),
         );
         register("ai_quota_reset_timestamp_seconds", "s", |r, f| {
-            f.then_some(r.reset)
+            r.reset.filter(|_| f && r.balance.value().is_some())
         });
         register("ai_quota_window_duration_seconds", "s", |r, f| {
-            f.then_some(r.duration)
+            (f && r.balance.value().is_some()).then_some(r.duration)
         });
         register("ai_quota_exhausted", "1", |r, f| {
-            f.then_some(u64::from(r.remaining == 0.0))
+            r.balance.value().filter(|_| f).map(|n| u64::from(n == 0.0))
         });
+        if agy {
+            // Last known applicability survives expiry so disabled pools do
+            // not start firing stale quota alerts when the CLI goes idle.
+            register("ai_quota_disabled", "1", |r, _| {
+                (r.agent == Agent::Agy && r.balance != Balance::Unknown)
+                    .then_some(u64::from(r.balance == Balance::Disabled))
+            });
+            let state = store.values.clone();
+            meter
+                .f64_observable_gauge("ai_quota_remaining_units")
+                .with_unit("1")
+                .with_callback(move |observer| {
+                    if let Ok(values) = state.lock() {
+                        for v in values.values().filter(|v| v.fresh(age)) {
+                            if let Balance::Amount(n) = v.balance {
+                                let [agent, scope, bucket, window] = v.labels();
+                                observer.observe(
+                                    n,
+                                    &[
+                                        agent,
+                                        scope,
+                                        bucket,
+                                        window,
+                                        KeyValue::new("unit", "unspecified"),
+                                    ],
+                                );
+                            }
+                        }
+                    }
+                })
+                .build();
+        }
         let state = store.values.clone();
         meter
             .f64_observable_gauge("ai_quota_remaining_ratio")
@@ -218,7 +275,9 @@ impl Quota {
             .with_callback(move |observer| {
                 if let Ok(values) = state.lock() {
                     for v in values.values().filter(|v| v.fresh(age)) {
-                        observer.observe(v.remaining, &v.labels());
+                        if let Balance::Ratio(n) = v.balance {
+                            observer.observe(n, &v.labels());
+                        }
                     }
                 }
             })

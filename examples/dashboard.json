@@ -177,12 +177,30 @@
       "id": 15,
       "type": "stat",
       "title": "Quota available",
-      "description": "1 means a fresh observation. A stale snapshot is 0 and its numeric ratio disappears.",
+      "description": "1 means a fresh fraction or amount. Stale, disabled and unavailable buckets show 0.",
       "gridPos": {"x": 0, "y": 31, "w": 12, "h": 4},
       "datasource": {"type": "prometheus", "uid": "agent-prom"},
       "targets": [{"refId": "A", "expr": "ai_quota_available", "instant": true, "range": false, "legendFormat": "{{agent}} · {{bucket}}"}],
       "options": {"graphMode": "none", "textMode": "value_and_name"},
       "fieldConfig": {"defaults": {"unit": "short", "noValue": "Unknown", "decimals": 0}}
+    },
+    {
+      "id": 16, "type": "stat", "title": "Absolute quota remaining",
+      "description": "Provider amounts without a known denominator. Keep each pool separate.",
+      "gridPos": {"x": 12, "y": 31, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_quota_remaining_units", "instant": true, "range": false, "legendFormat": "{{agent}} · {{bucket}} · {{unit}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "none", "noValue": "No amounts"}}
+    },
+    {
+      "id": 17, "type": "stat", "title": "Quota bucket status",
+      "description": "Last known provider setting. A disabled bucket does not mean exhausted.",
+      "gridPos": {"x": 18, "y": 31, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_quota_disabled", "instant": true, "range": false, "legendFormat": "{{agent}} · {{bucket}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"noValue": "Unknown", "mappings": [{"type": "value", "options": {"0": {"text": "Enabled"}, "1": {"text": "Disabled"}}}]}}
     },
     {
       "id": 31,
