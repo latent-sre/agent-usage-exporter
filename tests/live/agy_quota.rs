@@ -189,3 +189,51 @@ async fn countdown_repaints_do_not_renew_or_expire_other_buckets() {
     server.expect(&[units,r#"ai_quota_available{agent="agy",bucket="gemini-5h",scope="local",window="five_hour"} 1"#,
     ]).await;
 }
+
+#[tokio::test]
+async fn elapsed_resets_withdraw_only_the_affected_balances() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("steps"), "").unwrap();
+    capture(
+        root,
+        json!({
+            "gemini-5h":{"remaining_fraction":0.7,"reset_in_seconds":3600},
+            "3p-5h":{"remaining_amount":9,"reset_time":reset()}
+        }),
+        true,
+    );
+    let args = ["--agy-headless", "steps", "--agy-quota-dir", "limits"];
+    let server = Server::start(root, &args);
+    server.expect(&[
+        r#"ai_quota_remaining_ratio{agent="agy",bucket="gemini-5h",scope="local",window="five_hour"} 0.7"#,
+        r#"ai_quota_remaining_units{agent="agy",bucket="3p-5h",scope="local",unit="unspecified",window="five_hour"} 9"#,
+    ]).await;
+    let elapsed = (OffsetDateTime::now_utc() - time::Duration::seconds(5))
+        .format(&Rfc3339)
+        .unwrap();
+    capture(
+        root,
+        json!({
+            "gemini-5h":{"remaining_fraction":0.7,"reset_in_seconds":0},
+            "3p-5h":{"remaining_amount":9,"reset_time":elapsed},
+            "gemini-weekly":{"remaining_fraction":0.6,"reset_time":reset(),"reset_in_seconds":0}
+        }),
+        true,
+    );
+    let expected = [
+        r#"ai_quota_available{agent="agy",bucket="gemini-5h",scope="local",window="five_hour"} 0"#,
+        r#"ai_quota_available{agent="agy",bucket="3p-5h",scope="local",window="five_hour"} 0"#,
+        r#"ai_quota_remaining_ratio{agent="agy",bucket="gemini-weekly",scope="local",window="weekly"} 0.6"#,
+    ];
+    let body = server.expect(&expected).await;
+    assert!(!body.contains("ai_quota_remaining_units{"));
+    assert!(!body.contains(r#"ai_quota_remaining_ratio{agent="agy",bucket="gemini-5h""#));
+    drop(server);
+    capture(
+        root,
+        json!({"gemini-5h":{"remaining_fraction":0.7,"reset_in_seconds":3600}}),
+        true,
+    );
+    Server::start(root, &args).expect(&expected).await;
+}
