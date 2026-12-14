@@ -287,3 +287,94 @@ async fn fresh_codex_root_credits_the_first_response_once() {
         ])
         .await;
 }
+
+#[tokio::test]
+async fn concurrent_quota_appends_follow_each_file_and_publish_the_newest_slot() {
+    let dir = tempdir().unwrap();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let first = dir.path().join("a.jsonl");
+    let other = dir.path().join("b.jsonl");
+    let reading = |age: i64, used| limits(now - age, "codex", used, 20, now + 900);
+    fs::write(&first, reading(30, 10)).unwrap();
+    fs::write(&other, reading(25, 15)).unwrap();
+    let server = Server::start(dir.path(), &["--codex-root", ".", "--codex-quota"]);
+    let good = r#"ai_collector_feature_up{agent="codex",feature="quota"} 1"#;
+    let bad = r#"ai_collector_feature_up{agent="codex",feature="quota"} 0"#;
+    let current = r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.64"#;
+    server
+        .expect(&[good, r#"ai_collector_files_tracked{agent="codex"} 2"#])
+        .await;
+    append(&first, &reading(5, 36));
+    server.expect(&[good, current]).await;
+
+    // B advances by 15 seconds, but A already supplied a newer observation.
+    append(&other, &reading(10, 35));
+    let body = server
+        .expect(&[
+            current,
+            r#"ai_collector_records_processed_total{agent="codex"} 4"#,
+        ])
+        .await;
+    assert!(body.contains(good));
+    assert!(!body.contains("ai_collector_quota_rejections_total{"));
+
+    // Even a superseded observation must establish B's own ordering boundary.
+    append(&other, &reading(11, 34));
+    let rejected = r#"ai_collector_quota_rejections_total{agent="codex",reason="out_of_order"} 2"#;
+    server.expect(&[bad, current, rejected]).await;
+    append(&other, &reading(8, 35));
+    server
+        .expect(&[
+            bad,
+            current,
+            rejected,
+            r#"ai_collector_records_processed_total{agent="codex"} 6"#,
+        ])
+        .await;
+    append(&other, &reading(2, 37));
+    let latest = r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.63"#;
+    server.expect(&[good, rejected, latest]).await;
+    // An equal timestamp with different primary usage still conflicts.
+    append(&first, &reading(2, 38));
+    server
+        .expect(&[
+            bad,
+            latest,
+            r#"ai_collector_quota_rejections_total{agent="codex",reason="out_of_order"} 3"#,
+        ])
+        .await;
+}
+
+#[tokio::test]
+async fn quota_order_resets_on_replacement_without_rewinding_the_account() {
+    let dir = tempdir().unwrap();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let file = dir.path().join("session.jsonl");
+    let read = |age: i64, used| limits(now - age, "codex", used, 10, now + 900);
+    fs::write(&file, read(5, 25)).unwrap();
+    let server = Server::start(dir.path(), &["--codex-root", ".", "--codex-quota"]);
+    let current = r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.75"#;
+    server.expect(&[current]).await;
+    let replacement = dir.path().join("replacement");
+    fs::write(&replacement, read(20, 5)).unwrap();
+    fs::rename(replacement, &file).unwrap();
+    server
+        .expect(&[
+            current,
+            r#"ai_collector_records_processed_total{agent="codex"} 2"#,
+        ])
+        .await;
+    append(&file, &read(10, 15));
+    // A different pool in the same file also has independent observation times.
+    append(&file, &limits(now - 30, "codex_spark", 40, 10, now + 900));
+    let spark = r#"ai_quota_remaining_ratio{agent="codex",bucket="spark_primary",scope="local",window="weekly"} 0.6"#;
+    let body = server
+        .expect(&[
+            current,
+            spark,
+            r#"ai_collector_records_processed_total{agent="codex"} 4"#,
+        ])
+        .await;
+    assert!(!body.contains("ai_collector_quota_rejections_total{"));
+    assert!(body.contains(r#"ai_collector_feature_up{agent="codex",feature="quota"} 1"#));
+}

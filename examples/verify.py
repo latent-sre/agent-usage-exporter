@@ -265,6 +265,15 @@ otelcol.exporter.otlp "input_grpc" {{
           GF_SECURITY_ADMIN_PASSWORD=secrets.token_hex(32))
     sources = [work / agent for agent in ("claude", "codex", "agy")]
 
+    codex_source = 'codex = "codex"'
+    if codex_native:
+        sessions = work / "sessions"
+        sessions.mkdir()
+        sources[1] = sessions / "a.jsonl"
+        delayed = sessions / "b.jsonl"
+        delayed.touch()
+        codex_source = '[watch]\ncodex_root = "sessions"'
+
     def append(rows):
         for path, row in zip(sources, rows, strict=True):
             with path.open("a") as out:
@@ -312,8 +321,8 @@ export_ms = 500
 {receiver}
 [sources]
 claude = ["claude"]
-codex = "codex"
 {agy_source}
+{codex_source}
 """)
     start("exporter.log", str(args.binary.resolve()), "serve", "--config", "exporter.toml")
     wait(lambda: sum(line.startswith("ai_collector_up{") and line.endswith(" 1")
@@ -322,7 +331,8 @@ codex = "codex"
     if args.native:
         native(False)
     with sources[1].open("a") as out:
-        print(json.dumps(dict(type="session_meta", payload=dict(id="demo", cli_version="0.177.3"))), file=out)
+        print(json.dumps(dict(type="session_meta", timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                              payload=dict(id="demo", cli_version="0.177.3"))), file=out)
         print(json.dumps(dict(type="turn_context", payload=dict(model="gpt-5"))), file=out)
         print(json.dumps(fixture(0, 120)[1]), file=out)
     # Warm up a previously absent Codex series, then measure the next 80.
@@ -446,7 +456,8 @@ codex = "codex"
         for _ in range(2):
             if not codex_native:
                 print(json.dumps(codex(total_tokens=1738)), file=out)
-            print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete", turn_id="demo"))), file=out)
+            print(json.dumps(dict(type="event_msg", timestamp=quota["timestamp"],
+                                  payload=dict(type="task_complete", turn_id="demo"))), file=out)
             print(json.dumps(quota), file=out)
     # File observations still supply diagnostics in native mode. The
     # warm-up duplicates the original Claude and agy observations.
@@ -472,6 +483,24 @@ codex = "codex"
     }
     dimensions = ("agent", "bucket", "scope", "window")
     check(8, "ai_quota_remaining_ratio", remaining, dimensions, gauge=True)
+    if codex_native:
+        # Append to an already tracked second file after the first has won.
+        # Wait for the delayed row at every destination before checking health.
+        earlier = datetime.datetime.fromisoformat(quota["timestamp"]) - datetime.timedelta(seconds=5)
+        late = dict(type="event_msg", timestamp=earlier.isoformat(), payload=dict(
+            type="token_count", rate_limits=dict(limit_id="codex", primary=dict(
+                used_percent=60, window_minutes=10080, resets_at=reset))))
+        with delayed.open("a") as out:
+            print(json.dumps(late), file=out)
+        check(None, "ai_collector_records_processed",
+              {("codex",): 12, ("claude",): 3, ("agy",): 3}, ("agent",))
+        features = {"claude": ["tokens", "quota"], "agy": ["tokens"],
+                    "codex": ["tokens", "quota", "sessions", "turns", "native_otlp"]}
+        check(None, "ai_collector_feature_up",
+              {(a, f): 1 for a, names in features.items() for f in names},
+              ("agent", "feature"), gauge=True)
+        check(22, "ai_collector_quota_rejections", {("codex", "unknown_bucket"): 1}, by_reason)
+        check(8, "ai_quota_remaining_ratio", remaining, dimensions, gauge=True)
     check(15, "ai_quota_available", dict.fromkeys(remaining, 1), dimensions, gauge=True)
     check(None, "ai_quota_reset_timestamp_seconds", dict.fromkeys(remaining, reset),
           dimensions, gauge=True)
