@@ -108,6 +108,14 @@ On Linux amd64 with Rust 1.100.1, separate synthetic OTLP/HTTP batches reproduce
 
 These observations show how unrelated instruments can produce the earlier rejection counts. The original private requests were not retained, so their precise split cannot be inferred retrospectively.
 
+## Passive quota checks
+
+On 2026-12-14, Linux amd64 with Rust 1.100.1, the [synthetic stack](../examples/README.md) matched Antigravity fractions, absolute amounts, disabled state, availability, exhaustion and reset times at the raw scrape, Prometheus, Grafana and separate OTLP HTTP and gRPC Collector outputs. The [process tests](../tests/live/agy_quota.rs) exercise private captures, restart, expiry and stale or malformed input. No signed-in Antigravity quota payload was used.
+
+An isolated Antigravity CLI 1.5.30 `agy usage --json` probe with an empty home and networking blocked attempted network connections and exited without a quota payload. This does not establish authenticated behavior or request cost. Use the passive feed until there is a need and separate authorization for active refresh.
+
+A prior installed Claude Code status line check observed one weekly reading through the authenticated scrape and Grafana, followed by expiry with Codex still visible. No five-hour Claude value was available in that check. Multi-window coverage remains synthetic.
+
 ## Antigravity accounting replay
 
 Synthetic JSONL on Linux x86-64 with Rust 1.100.1 produced 531 classified tokens for an interactive step. On restart the same increment during downtime produced 531 recovered and zero live. A separate headless replay produced 1,631 classified and 1,031 reported. The [stack check](../examples/README.md) matched each at the raw scrape, Prometheus, provisioned Grafana query and independent HTTP and gRPC Collector outputs. This extends the [earlier checks](#antigravity-cli-provider-check) without a new signed-in turn.

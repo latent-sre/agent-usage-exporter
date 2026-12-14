@@ -135,6 +135,9 @@ fn invalid_configuration_fails_closed_without_writing_state() {
     assert!(run(root, &["init"]).status.success());
     for extra in [
         "PRIVATE = 1",
+        "agy_quota_dir = 'limits'",
+        "agy_quota_dir = 'state'\n[watch]\nagy_root = 'logs'",
+        "agy_quota_dir = 'limits'\nclaude_quota_dir = 'limits'\n[watch]\nagy_root = 'logs'",
         "version = 999",
         "otlp_http = 9108",
         "otlp_http = 4999\nreceive_grpc = 4999",

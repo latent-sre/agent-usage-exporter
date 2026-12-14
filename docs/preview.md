@@ -38,7 +38,7 @@ Run `ai-exporter serve --help`. The listener is IPv4 loopback only. Use one priv
 | `--port 9108 --poll-ms 1000` | Default scrape port and polling interval. Up to 32 individually selected files. No parent traversal or symlinks. A failed check sets the agent down while other files continue. Parse failures and ambiguous identities have separate counters |
 | `--otlp-http 4318`, `--otlp-grpc 4317` | Optional local collectors. Use independent destinations. HTTP uses binary protobuf at /v1/metrics. Default export interval 5000 ms, adjustable with `--export-ms`. See [delivery behavior](#delivery-behavior) for retry and capacity limits |
 
-The [metrics catalog](metrics.md) defines units and labels. The [token coverage table](metrics.md#token-consumption) describes the implemented counters. Reader health, exclusions and push acknowledgments are also available. See [adapter allowlist](../src/provider.rs) for model aliases. The [activity and quota contract](metrics.md#quotas) describes the additional Codex fields. Automatic account attribution remains open.
+The [metrics catalog](metrics.md) defines units and labels. The [token coverage table](metrics.md#token-consumption) describes the implemented counters. Reader health, exclusions and push acknowledgments are also available. See [adapter allowlist](../src/provider.rs) for model aliases. The [activity and quota contract](metrics.md#quotas) covers all three providers. Automatic account attribution remains open.
 
 ## Private configuration and diagnostics
 
@@ -119,6 +119,38 @@ tee -p >("$HOME/.local/bin/ai-exporter" claude-quota --directory "$HOME/.config/
 Only select the wrapper as the Claude Code status line command if you control that setting. The exporter changes no provider files. The helper reads up to 1 MiB and atomically replaces a private 0600 `claude-quota.json` containing only the two optional percentages, resets and local observation times. Missing windows leave previous observations alone. Invalid input or a busy directory fails the helper without replacing the snapshot. The daemon reads at most 1 KiB per discovery pass. A malformed file needs removal or repair before capture can resume.
 
 To disable, restore the previous status line command, remove the exporter setting and restart the exporter. Remove the dedicated snapshot when retiring or switching accounts.
+
+### Antigravity CLI quota
+
+To see quota without making additional provider requests, select one Antigravity token source and opt in to the [status line feed](https://antigravity.google/docs/cli/statusline/). Use one trusted account per profile and a separate directory from Claude quota and exporter state. The exporter never runs `agy usage` or changes CLI settings. Only the interactive CLI supplies this feed, even when the token source is a headless result.
+
+Try the following in an empty private test directory with the release binary on PATH. This uses synthetic data.
+
+```sh
+umask 077
+touch transcript.jsonl
+printf '{"quota":{"gemini-weekly":{"remaining_fraction":0.35,"reset_in_seconds":3600}}}\n' |
+  ai-exporter agy-quota --directory agy-quota
+ai-exporter serve --agy transcript.jsonl --conversation demo --agy-quota-dir agy-quota
+```
+
+Expect `ai_quota_remaining_ratio{agent="agy",bucket="gemini-weekly",scope="local",window="weekly"} 0.35` and 35% in **Local quota remaining**. See [bucket and expiry rules](metrics.md#antigravity-quota). Do not point a live profile at the test directory.
+
+For an existing installation, add `agy_quota_dir = "agy-quota"` before any tables in the exporter TOML. This resolves beside the config file. For a config under `~/.config/ai-exporter`, a matching Antigravity settings fragment follows. Adapt the absolute binary location and use only if you control this setting. Keep other settings intact.
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "\"$HOME/.local/bin/ai-exporter\" agy-quota --directory \"$HOME/.config/ai-exporter/agy-quota\"",
+    "stack_with_default": true
+  }
+}
+```
+
+`stack_with_default` preserves the built-in line. If you already use a custom renderer, keep it and split its stdin as in the [Claude wrapper](#claude-code-quota), substituting `agy-quota` and the dedicated directory. Keep the raw JSON out of arguments, files and logs. Capture is silent on success. The helper reads up to 1 MiB, writing only normalized values, reset times and local observation times to an atomic 0600 `agy-quota.json` in a 0700 directory. Both processes need the same OS user. A sandboxed service needs read access to that directory.
+
+Restart the exporter after configuration. Before the first supported payload, `doctor` reports the missing snapshot and token collection continues. Malformed input or a busy directory fails capture without replacing the last good file. Verify the feed with `doctor` and `ai_collector_feature_up{agent="agy",feature="quota"}`. For rollback, restore the previous status line, remove the profile key, restart the exporter and retire the dedicated snapshot. Use a new directory when switching accounts.
 
 ## Delivery behavior
 
