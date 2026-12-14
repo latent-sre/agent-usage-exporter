@@ -98,6 +98,9 @@ pub struct Serve {
     /// This profile represents one local Codex account. Read its quota snapshots.
     #[arg(long)]
     pub codex_quota: bool,
+    /// Private snapshot directory for one Claude Code subscription.
+    #[arg(long)]
+    pub claude_quota_dir: Option<PathBuf>,
     /// Quota freshness in seconds. Readings also expire at their reset.
     #[arg(long, default_value_t = 300)]
     #[schemars(range(min = 1, max = 86400))]
@@ -130,6 +133,7 @@ impl Default for Serve {
             export_ms: 5000,
             queue_points: 1024,
             codex_quota: false,
+            claude_quota_dir: None,
             quota_ttl: 300,
             otlp_http: None,
             otlp_grpc: None,
@@ -195,6 +199,7 @@ fn resolve(path: &Path, contents: &str) -> Check<Serve> {
         .chain(&mut s.watch.claude_root)
         .chain(&mut s.watch.codex_root)
         .chain(&mut s.watch.agy_root)
+        .chain(&mut s.claude_quota_dir)
         .chain(&mut s.prices)
         .chain(&mut s.receiver_token_file)
         .chain(&mut s.scrape_token_file)
@@ -225,6 +230,16 @@ impl Serve {
             || (!native && self.native_mapping.is_some())
         {
             return Err("Select receiver ports and a private receiver token together.");
+        }
+        if self.claude_quota_dir.as_ref() == Some(&self.state_dir) {
+            return Err("Use separate state and Claude quota directories.");
+        }
+        if self.claude_quota_dir.is_some()
+            && self.inputs.claude.is_empty()
+            && self.watch.claude_root.is_none()
+            && !(native && self.native_mapping.unwrap_or_default().agent() == Agent::Claude)
+        {
+            return Err("Select a Claude source before enabling local quota.");
         }
         let mut used = vec![self.port];
         for p in [
@@ -303,6 +318,11 @@ impl Serve {
             }
         };
         println!("state={state}");
+        if let Some(dir) = &self.claude_quota_dir {
+            let valid = crate::quota::claude::check(dir);
+            println!("claude quota readable={valid}");
+            ok &= valid;
+        }
         for (agent, path) in self.watch.selected() {
             match crate::watch::enumerate(agent, path) {
                 Ok(files) => {
