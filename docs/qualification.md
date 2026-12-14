@@ -120,6 +120,12 @@ An isolated Antigravity CLI 1.5.30 `agy usage --json` probe with an empty home a
 
 A prior installed Claude Code status line check observed one weekly reading through the authenticated scrape and Grafana, followed by expiry with Codex still visible. No five-hour Claude value was available in that check. Multi-window coverage remains synthetic.
 
+## Installed watch
+
+On 2026-12-14, a private Linux amd64 installation of `bc34db5` received four Antigravity fractions and three reset times on interactive startup without a prompt. The authenticated scrape and Prometheus agreed on all 27 Antigravity quota samples. The six provisioned Grafana quota queries matched the expected values. After five minutes without a new observation, availability fell to zero for all four pools. Fractions and reset times disappeared while the historical graph retained earlier values.
+
+During a separate logout on the same boot, the operator user manager stayed stopped for 9 minutes 14 seconds with lingering disabled. Raw Prometheus samples showed 19 consecutive successful scrapes with an unchanged exporter start time. All three reader and token checks stayed healthy and each provider’s scan timestamp advanced on every scrape. Live and recovered token counters, parse errors and accounting discrepancies stayed at their pre-logout values. The authenticated scrape and Grafana health panels passed after login. This tests continuity during an idle interval. It does not establish that a signed-out CLI produces new records.
+
 ## Private v0.1 review
 
 The 2026-12-14 Linux amd64 review after the elapsed reset fix used Rust 1.100.1. All 100 regular tests and 16 disposable PostgreSQL tests passed. The [stack checks](../examples/README.md) exercised native Claude and Codex via Alloy and both Antigravity file formats. Repeating downtime records recovered 1,105 Claude, 37 Codex and 531 interactive Antigravity tokens once, with zero live usage across the scrape, Prometheus, Grafana queries and both Collector outputs. Changing an absolute balance to a fraction removed its old gauge after restart.
