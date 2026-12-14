@@ -302,6 +302,7 @@ otelcol.exporter.otlp "input_grpc" {{
 state_dir = "state"
 prices = "prices.toml"
 codex_quota = true
+claude_quota_dir = "quota"
 port = {scrape}
 scrape_token_file = "scrape-token"
 otlp_http = {http}
@@ -431,6 +432,12 @@ codex = "codex"
     append(fixture(1, 200 if codex_native else 201))
     append(fixture(1, 200 if codex_native else 201))
     reset = int(time.time()) + 3600
+    status = dict(session_id="PRIVATE", rate_limits=dict(
+        five_hour=dict(used_percentage=23.5, resets_at=reset),
+        seven_day=dict(used_percentage=75, resets_at=reset),
+        spend_limit=dict(period="PRIVATE")))
+    subprocess.run([args.binary.resolve(), "claude-quota", "--directory", work / "quota"],
+                   input=json.dumps(status).encode(), check=True, cwd=work)
     quota = dict(type="event_msg", timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                  payload=dict(type="token_count", rate_limits=dict(
                      limit_id="codex", primary=dict(used_percent=65, window_minutes=10080, resets_at=reset),
@@ -457,10 +464,19 @@ codex = "codex"
     else:
         usage([400, 600, 25, 80, 400, 600, 51, 30], live=True)
         totals(1118, 37, live=True)
-    check(8, "ai_quota_remaining_ratio", {
+    remaining = {
         ("codex", "primary", "local", "weekly"): 0.35,
         ("codex", "secondary", "local", "five_hour"): 0.75,
-    }, ("agent", "bucket", "scope", "window"), gauge=True)
+        ("claude", "five_hour", "local", "five_hour"): 0.765,
+        ("claude", "seven_day", "local", "weekly"): 0.25,
+    }
+    dimensions = ("agent", "bucket", "scope", "window")
+    check(8, "ai_quota_remaining_ratio", remaining, dimensions, gauge=True)
+    check(15, "ai_quota_available", dict.fromkeys(remaining, 1), dimensions, gauge=True)
+    check(None, "ai_quota_reset_timestamp_seconds", dict.fromkeys(remaining, reset),
+          dimensions, gauge=True)
+    check(None, "ai_quota_window_duration_seconds",
+          {k: 18000 if k[-1] == "five_hour" else 604800 for k in remaining}, dimensions, gauge=True)
     def by_agent(panel):
         return {f["schema"]["fields"][-1]["labels"]["agent"]: f["data"]["values"][-1][-1]
                 for f in frames(queries[panel]) if f["data"]["values"] and f["data"]["values"][-1]}

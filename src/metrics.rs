@@ -65,7 +65,7 @@ pub struct Metrics {
     snapshot_points: Gauge<u64>,
 }
 impl Metrics {
-    pub fn new(m: &Meter, quota_ttl: Option<u64>, prices: Option<crate::prices::Book>) -> Self {
+    pub fn new(m: &Meter, quota: Option<Quota>, prices: Option<crate::prices::Book>) -> Self {
         let counter = |name, unit| m.u64_counter(name).with_unit(unit).build();
         let gauge = |name, unit| m.u64_gauge(name).with_unit(unit).build();
         gauge("ai_exporter_start_time_seconds", "s").record(now(), &[]);
@@ -73,7 +73,7 @@ impl Metrics {
             .record(1, &[KeyValue::new("version", env!("CARGO_PKG_VERSION"))]);
         Self {
             codex: std::sync::Mutex::default(),
-            quota: quota_ttl.map(|ttl| Quota::register(m, ttl)),
+            quota,
             quota_rejections: counter("ai_collector_quota_rejections", "{observation}"),
             enabled: gauge("ai_collector_feature_enabled", "1"),
             capability: gauge("ai_collector_capability", "1"),
@@ -139,7 +139,10 @@ impl Metrics {
         }
         enabled("tokens", true);
         enabled("account_attribution", false);
-        enabled("quota", agent == Agent::Codex && self.quota.is_some());
+        enabled(
+            "quota",
+            self.quota.as_ref().is_some_and(|q| q.enabled(agent)),
+        );
         enabled("sessions", file && agent == Agent::Codex);
         enabled("turns", file && agent == Agent::Codex);
         enabled("native_otlp", native);
@@ -148,11 +151,11 @@ impl Metrics {
             self.turns.add(0, &labels);
         }
     }
-    pub fn quota_rejected(&self, reason: &'static str) {
+    pub fn quota_rejected(&self, agent: Agent, reason: &'static str) {
         self.quota_rejections.add(
             1,
             &[
-                KeyValue::new("agent", "codex"),
+                KeyValue::new("agent", agent.name()),
                 KeyValue::new("reason", reason),
             ],
         );

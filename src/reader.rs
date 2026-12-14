@@ -408,7 +408,10 @@ impl Source {
             self.read(
                 &state.secret,
                 ReadMode::Live {
-                    quota: metrics.quota.is_some(),
+                    quota: metrics
+                        .quota
+                        .as_ref()
+                        .is_some_and(|q| q.enabled(Agent::Codex)),
                 },
             )
         })?;
@@ -529,7 +532,7 @@ impl Source {
                 }
             }
             for &(reason, historical) in &batch.quota_invalid {
-                metrics.quota_rejected(reason);
+                metrics.quota_rejected(self.agent, reason);
                 if checks_health(historical) {
                     check = Some(false);
                 }
