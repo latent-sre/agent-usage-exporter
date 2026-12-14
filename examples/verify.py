@@ -378,7 +378,8 @@ claude = ["claude"]
 
         def panel():
             return {labels(f["schema"]["fields"][-1]["labels"]):
-                    f["data"]["values"][-1][-1] for f in frames(query)} == expected
+                    f["data"]["values"][-1][-1] for f in frames(query)
+                    if f["data"]["values"] and f["data"]["values"][-1]} == expected
 
         def collector(transport):
             lines = (work / (transport + ".jsonl")).read_text().splitlines()
@@ -518,8 +519,9 @@ claude = ["claude"]
     available[("agy", "3p-weekly", "local", "weekly")] = 1
     disabled = ("agy", "3p-5h", "local", "five_hour")
     check(15, "ai_quota_available", {**available, disabled: 0}, dimensions, gauge=True)
-    check(16, "ai_quota_remaining_units", {("agy", "3p-weekly", "local", "unspecified", "weekly"): 12.5},
-          ("agent", "bucket", "scope", "unit", "window"), gauge=True)
+    unit_dimensions = ("agent", "bucket", "scope", "unit", "window")
+    amounts = {("agy", "3p-weekly", "local", "unspecified", "weekly"): 12.5}
+    check(16, "ai_quota_remaining_units", amounts, unit_dimensions, gauge=True)
     check(17, "ai_quota_disabled", {**{k: 0 for k in available if k[0] == "agy"}, disabled: 1},
           dimensions, gauge=True)
     check(None, "ai_quota_exhausted", {k: int(remaining.get(k) == 0) for k in available},
@@ -621,6 +623,18 @@ claude = ["claude"]
         usage([0]*4, recovery=True)
         totals(0, 0)
         print("Verified recovery of 1105, 37 and 531 with zero live usage.", flush=True)
+
+        # The status line snapshots survive restart. When the last absolute
+        # balance becomes a fraction, Grafana returns an empty data frame.
+        check(16, "ai_quota_remaining_units", amounts, unit_dimensions, gauge=True)
+        update = {"quota": {"3p-weekly": dict(remaining_fraction=0.2, reset_time=deadline),
+                            "gemini-5h": dict(disabled=True)}}
+        subprocess.run([args.binary.resolve(), "agy-quota", "--directory", work / "agy-quota"],
+                       input=json.dumps(update).encode(), check=True, cwd=work)
+        restored = {k: v for k, v in remaining.items() if k[0] != "codex" and k[1] != "gemini-5h"}
+        restored[("agy", "3p-weekly", "local", "weekly")] = 0.2
+        check(8, "ai_quota_remaining_ratio", restored, dimensions, gauge=True)
+        check(16, "ai_quota_remaining_units", {}, unit_dimensions, gauge=True)
     if args.hold:
         input("Press Enter to stop the temporary stack. ")
 
