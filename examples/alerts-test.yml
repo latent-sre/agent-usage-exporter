@@ -9,6 +9,10 @@ tests:
         values: '1 0 0 0 1+0x5'
       - series: 'ai_quota_available{agent="codex",bucket="primary"}'
         values: '1 0 0 0 0 0 0 1 1 1'
+      - series: 'ai_quota_available{agent="agy",bucket="3p-5h"}'
+        values: '0x9'
+      - series: 'ai_quota_disabled{agent="agy",bucket="3p-5h"}'
+        values: '1x9'
       - series: 'ai_exporter_metrics_dropped_total{destination="grpc",reason="queue_full"}'
         values: '0 0 1+0x7'
     alert_rule_test:

@@ -108,6 +108,26 @@ On Linux amd64 with Rust 1.100.1, separate synthetic OTLP/HTTP batches reproduce
 
 These observations show how unrelated instruments can produce the earlier rejection counts. The original private requests were not retained, so their precise split cannot be inferred retrospectively.
 
+## Passive quota checks
+
+On 2026-12-14, Linux amd64 with Rust 1.100.1, the [synthetic stack](../examples/README.md) matched Antigravity fractions, absolute amounts, disabled state, availability, exhaustion and reset times at the raw scrape, Prometheus, Grafana and separate OTLP HTTP and gRPC Collector outputs. The [process tests](../tests/live/agy_quota.rs) exercise private captures, restart, expiry and stale or malformed input. That run used only invented inputs.
+
+In a separate signed-in check at `d19ed63`, Antigravity CLI 1.5.30 supplied all four [recognized buckets](metrics.md#antigravity-quota) at startup with a temporary status line override. No prompt was sent. Four fractions and three reset times matched at the raw scrape, Prometheus via Alloy, provisioned Grafana queries and independently decoded OTLP/HTTP and gRPC outputs in an isolated stack. The fourth fraction appeared without a reset gauge. This verifies one client and account configuration. Absolute amounts, disabled pools and reset transitions were tested synthetically.
+
+A subsequent synthetic replay exposed a boundary case at `d19ed63`. An elapsed absolute reset rejected the entire capture, blocking a fresh weekly fraction. An explicit zero countdown could also leave a previously usable balance visible. The [regression](../tests/live/agy_quota.rs) now requires both expired balances to disappear, the weekly fraction to remain at 60% and an unchanged countdown repaint to stay expired across restart.
+
+An isolated Antigravity CLI 1.5.30 `agy usage --json` probe with an empty home and networking blocked attempted network connections and exited without a quota payload. This does not establish authenticated behavior or request cost. Use the passive feed until there is a need and separate authorization for active refresh.
+
+A prior installed Claude Code status line check observed one weekly reading through the authenticated scrape and Grafana, followed by expiry with Codex still visible. No five-hour Claude value was available in that check. Multi-window coverage remains synthetic.
+
+## Private v0.1 review
+
+The 2026-12-14 Linux amd64 review after the elapsed reset fix used Rust 1.100.1. All 100 regular tests and 16 disposable PostgreSQL tests passed. The [stack checks](../examples/README.md) exercised native Claude and Codex via Alloy and both Antigravity file formats. Repeating downtime records recovered 1,105 Claude, 37 Codex and 531 interactive Antigravity tokens once, with zero live usage across the scrape, Prometheus, Grafana queries and both Collector outputs. Changing an absolute balance to a fraction removed its old gauge after restart.
+
+The [offline checks](../examples/offline.py) found no provider filesystem access or outbound connections during the demo. Disk pressure and retry yielded one 80-token increment with no synthetic marker in state, diagnostics or scrape. The release executable passed the [build path check](../ci/check-paths). Earlier [scale measurements](#one-synthetic-year) cover the ingestion path. They do not measure status line overhead.
+
+For installation, follow the [quota rollout and rollback checks](preview.md#antigravity-cli-quota). Verify the installed build and retained checkpoints before enabling the hook. The [operational and publication checklist](roadmap.md#6-package-benchmark-and-qualify-upgrades) tracks the remaining gates separately from the isolated tests.
+
 ## Antigravity accounting replay
 
 Synthetic JSONL on Linux x86-64 with Rust 1.100.1 produced 531 classified tokens for an interactive step. On restart the same increment during downtime produced 531 recovered and zero live. A separate headless replay produced 1,631 classified and 1,031 reported. The [stack check](../examples/README.md) matched each at the raw scrape, Prometheus, provisioned Grafana query and independent HTTP and gRPC Collector outputs. This extends the [earlier checks](#antigravity-cli-provider-check) without a new signed-in turn.
