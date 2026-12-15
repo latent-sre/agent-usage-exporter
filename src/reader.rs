@@ -275,7 +275,7 @@ impl Source {
             c.offset += line.len() as u64;
             consumed += line.len();
             if !c.skip && line.len() > LIMIT {
-                c.skip_content = crate::provider::oversized_content(self.agent, line);
+                c.skip_content = c.context.oversized_content(self.agent, line);
             }
             if !complete {
                 c.skip = true;
