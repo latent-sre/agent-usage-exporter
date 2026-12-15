@@ -134,6 +134,10 @@ The packaged amd64 build passed the [synthetic stack](../examples/README.md) wit
 
 A temporary Ed25519 key signed the [release manifest](release.md) for these local builds. Verification passed, including an all-platform OCI copy between local layouts with the digest preserved. The signing tests reject a different key or modified manifest. A local rehearsal using simulated GitHub responses verified all 13 assets and the draft, image and prerelease sequence. No release key, real tag, remote registry write or GitHub release was used.
 
+### Signing deferred until v0.2.0 RC1
+
+The signing rehearsal above predates the [candidate signing policy](release.md). On 2026-12-15 UTC, local preparation used both Linux archives from the [verified main build](https://github.com/latent-sre/agent-usage-exporter/actions/runs/49475055149) at `54bea0d` with simulated tag metadata in disposable copies. All 12 unsigned assets passed verification, including the digest of the two-platform OCI index. The [release tests](../packaging/test_prerelease.py) checked unsigned v0.1.0 RC1 and RC2, required signing for v0.2.0 RC1 and RC10, and rejected a damaged unsigned asset before publication. The signed test cases used disposable keys. No tag or release was created.
+
 ## RC1 accounting review
 
 On 2026-12-15 UTC, synthetic cases against `6b98de7` exposed double credit for incomplete Codex forks, contradictory cache and reasoning breakdowns, an oversized replacement header, truncated import bounds, stale explicit-file appends and stale Antigravity reset times. The prerelease guard test also failed in a scratch checkout with version `0.1.0`. The [guard tests](../packaging/test_prerelease.py) now use a fixed candidate and independently reject stable and development versions.
