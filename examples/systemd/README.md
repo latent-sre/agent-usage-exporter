@@ -27,7 +27,7 @@ The template expects a local non-root account with a conventional name, home at 
 
 [Systemd filesystem isolation](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#ProtectHome=) hides homes and user runtime directories, then exposes the config read-only and the state directory writable. Select only existing session directories. Bind the directories at their original absolute paths so the exporter retains its checkpoint identities. Check that the account owns the state directory, all mount paths resolve without symlinks and the selected directories contain no sign-in stores. Avoid binding an entire home or provider configuration tree. If a bound directory is replaced, restart to bind the new directory.
 
-Use a verified, root-owned executable at `/usr/local/bin/ai-exporter` matching the current version. From the repository root, as the source owner, check the profile and stage the template. Review any existing installation before replacing files.
+The existing units use the compatibility name. Install the verified, root-owned `agent-usage-exporter` and its relative `ai-exporter` link together in `/usr/local/bin`, or install the executable there as `ai-exporter`. From the repository root, as the source owner, check the profile and stage the template. Review any existing installation before replacing files.
 
 ```sh
 account=$(id -un)

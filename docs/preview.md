@@ -4,14 +4,14 @@ This development build targets Linux and an isolated single-user environment. It
 
 ## Try one increment
 
-From the repository root with rustup and a C toolchain, build with `cargo build --release --locked` and run `./ci/check-paths target/release/ai-exporter` for [build path privacy](../SECURITY.md#build-path-privacy). Run this in a shell and keep the printed temporary directory for the next step.
+From the repository root with rustup and a C toolchain, build with `cargo build --release --locked` and run `./ci/check-paths target/release/agent-usage-exporter` for [build path privacy](../SECURITY.md#build-path-privacy). Run this in a shell and keep the printed temporary directory for the next step.
 
 ```sh
 work=$(mktemp -d)
 echo "$work"
 echo '{"type":"assistant","requestId":"old","message":{"id":"old","model":"demo","usage":{"output_tokens":500}}}' > "$work/session.jsonl"
-target/release/ai-exporter discover --claude "$work/session.jsonl"
-target/release/ai-exporter serve --state-dir "$work/state" --claude "$work/session.jsonl"
+target/release/agent-usage-exporter discover --claude "$work/session.jsonl"
+target/release/agent-usage-exporter serve --state-dir "$work/state" --claude "$work/session.jsonl"
 ```
 
 In another shell set `work` to that directory. Wait until `ai_collector_up` is 1 and `ai_tokens_total` is 0. Append one new request and wait one poll.
@@ -27,7 +27,7 @@ Expect `ai_tokens_total{agent="claude",model="demo",type="output"} 80`. Repeatin
 
 ## Configuration and coverage
 
-Run `ai-exporter serve --help`. The listener is IPv4 loopback only. Use one private state directory per profile on a trusted local filesystem. The process creates the final directory, requires mode 0700 and takes an exclusive lock. Keep its parent private. Local users who can reach the scrape port can read the metrics. Do not share the host network namespace with untrusted users.
+Run `agent-usage-exporter serve --help`. The listener is IPv4 loopback only. Use one private state directory per profile on a trusted local filesystem. The process creates the final directory, requires mode 0700 and takes an exclusive lock. Keep its parent private. Local users who can reach the scrape port can read the metrics. Do not share the host network namespace with untrusted users.
 
 | Option | Coverage |
 | --- | --- |
@@ -43,10 +43,10 @@ The [metrics catalog](metrics.md) defines units and labels. The [token coverage 
 ## Private configuration and diagnostics
 
 ```sh
-ai-exporter init --config exporter.toml --claude session.jsonl
-ai-exporter config-schema
-ai-exporter doctor --config exporter.toml
-ai-exporter serve --config exporter.toml
+agent-usage-exporter init --config exporter.toml --claude session.jsonl
+agent-usage-exporter config-schema
+agent-usage-exporter doctor --config exporter.toml
+agent-usage-exporter serve --config exporter.toml
 ```
 
 `init` creates a new owner-only TOML file and refuses to overwrite an existing one. Edit the file in a private directory. Use either `--config` or individual serve flags. Relative paths resolve from the config directory. The 64 KiB config limit, owner-only permissions, strict keys, version, timeouts and port checks apply before opening state. The JSON Schema describes field types and ranges. Use doctor to check cross-field constraints, file access and the existing live schema read-only. An incompatible or unrecovered database needs operator review before a version change.
@@ -102,9 +102,9 @@ This optional input works alongside a Claude file, watch root or native token re
 ```sh
 reset=$(( $(date +%s) + 3600 ))
 printf '{"rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":%s}}}\n' "$reset" |
-  ai-exporter claude-quota --directory quota
-ai-exporter doctor --config exporter.toml
-ai-exporter serve --config exporter.toml
+  agent-usage-exporter claude-quota --directory quota
+agent-usage-exporter doctor --config exporter.toml
+agent-usage-exporter serve --config exporter.toml
 ```
 
 3. Check the Grafana **Local quota remaining** panel for 76.5% or scrape `ai_quota_remaining_ratio{agent="claude",bucket="five_hour",scope="local",window="five_hour"} 0.765`. See [window freshness](metrics.md#quotas). Before a snapshot exists, doctor reports the missing input and serve continues collecting tokens.
@@ -112,7 +112,7 @@ ai-exporter serve --config exporter.toml
 
 ```bash
 #!/usr/bin/env bash
-tee -p >("$HOME/.local/bin/ai-exporter" claude-quota --directory "$HOME/.config/ai-exporter/quota" >/dev/null 2>&1) |
+tee -p >("$HOME/.local/bin/agent-usage-exporter" claude-quota --directory "$HOME/.config/ai-exporter/quota" >/dev/null 2>&1) |
   "$HOME/.local/bin/current-status-line"
 ```
 
@@ -130,8 +130,8 @@ Try the following in an empty private test directory with the release binary on 
 umask 077
 touch transcript.jsonl
 printf '{"quota":{"gemini-weekly":{"remaining_fraction":0.35,"reset_in_seconds":3600}}}\n' |
-  ai-exporter agy-quota --directory agy-quota
-ai-exporter serve --agy transcript.jsonl --conversation demo --agy-quota-dir agy-quota
+  agent-usage-exporter agy-quota --directory agy-quota
+agent-usage-exporter serve --agy transcript.jsonl --conversation demo --agy-quota-dir agy-quota
 ```
 
 Expect `ai_quota_remaining_ratio{agent="agy",bucket="gemini-weekly",scope="local",window="weekly"} 0.35` and 35% in **Local quota remaining**. See [bucket and expiry rules](metrics.md#antigravity-quota). Do not point a live profile at the test directory.
@@ -142,7 +142,7 @@ For an existing installation, add `agy_quota_dir = "agy-quota"` before any table
 {
   "statusLine": {
     "type": "command",
-    "command": "\"$HOME/.local/bin/ai-exporter\" agy-quota --directory \"$HOME/.config/ai-exporter/agy-quota\"",
+    "command": "\"$HOME/.local/bin/agent-usage-exporter\" agy-quota --directory \"$HOME/.config/ai-exporter/agy-quota\"",
     "stack_with_default": true
   }
 }
@@ -195,18 +195,17 @@ The direct dependency versions matched crates.io stable releases on 2026-12-12. 
 
 ## Build a minimal image
 
-Use a static musl build on Linux amd64 with rustup and musl-gcc available. Copy only the release artifact and build instructions into the context. Keep image and native checksums together.
+From the repository root, build the [native package](../CONTRIBUTING.md#verification-and-private-delivery) on Linux amd64. The Dockerfile expands the same archive as the native install, including its license notices and compatibility link. Use a fresh context and Docker BuildKit.
 
 ```sh
-rustup target add x86_64-unknown-linux-musl
-cargo build --locked --release --target x86_64-unknown-linux-musl
-./ci/check-paths target/x86_64-unknown-linux-musl/release/ai-exporter
-mkdir -p target/image
-cp Dockerfile .dockerignore target/x86_64-unknown-linux-musl/release/ai-exporter target/image/
-docker build --network=none -t ai-exporter:dev target/image
+./ci/package-linux
+context=$(mktemp -d)
+cp Dockerfile .dockerignore target/delivery/amd64/ai-exporter-linux-amd64.tar.gz "$context/"
+docker build --network=none --platform linux/amd64 -t agent-usage-exporter:dev "$context"
+docker run --rm --network none --read-only agent-usage-exporter:dev --version
 ```
 
-The [image](../Dockerfile) uses a numeric unprivileged user and a static binary. Use a dedicated read-only source mount and a separate private writable state directory owned by the selected UID. A neighboring collector must share the same isolated network namespace for loopback access. Publishing a port alone will not reach it. The container has no CLI tools, shell or provider credentials. See [packaging constraints](decisions.md) before testing. Docker runtime and arm64 qualification are still pending.
+The [image](../Dockerfile) uses a numeric unprivileged user and a static binary. Use a dedicated read-only source mount and a separate private writable state directory owned by the selected UID. A neighboring collector must share the same isolated network namespace for loopback access. Publishing a port alone will not reach it. The container has no CLI tools, shell or provider credentials. See [packaging constraints](decisions.md) before testing. CI tests the packaged archives on native Linux amd64 and arm64 runners.
 
 ## Restart recovery
 
@@ -226,13 +225,13 @@ For a private upgrade, compare `REVISION` and verify the checksums in the [artif
 
 ## Preview and roll back a passive integration
 
-Run `ai-exporter init` in a private directory and prepare an explicit synthetic source. The following commands select an input in the exporter's configuration only. Provider settings, managed policy, sign-in files and status lines stay untouched.
+Run `agent-usage-exporter init` in a private directory and prepare an explicit synthetic source. The following commands select an input in the exporter's configuration only. Provider settings, managed policy, sign-in files and status lines stay untouched.
 
 ```sh
-ai-exporter configure claude --source session.jsonl --dry-run
-ai-exporter configure claude --source session.jsonl --apply
-ai-exporter doctor
-ai-exporter configure claude --rollback --apply
+agent-usage-exporter configure claude --source session.jsonl --dry-run
+agent-usage-exporter configure claude --source session.jsonl --apply
+agent-usage-exporter doctor
+agent-usage-exporter configure claude --rollback --apply
 ```
 
 Source paths are relative to the config directory. Claude appends one selection, Codex replaces the selected file and interactive agy also needs `--conversation`. A native writer for the same provider blocks passive selection. Preview is the default. Application rewrites the typed TOML, which reformats it and removes comments. Keep the private `.rollback` file for one pending change. It preserves the exact original bytes. Rollback refuses to replace any subsequent edit. To keep a verified change, archive the rollback file privately before another change. Restart the service to pick up new settings.

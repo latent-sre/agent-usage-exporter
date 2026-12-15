@@ -15,36 +15,53 @@ if [[ $target == "$host"-* ]]; then
 elif [[ $arch == arm64 && $host == x86_64 ]]; then
     # Cross-builds require an external musl C compiler. CI runs native tests.
     cargo build --locked --release --target "$target"
-    qemu-aarch64 "$CARGO_TARGET_DIR/$target/release/ai-exporter" --version
+    qemu-aarch64 "$CARGO_TARGET_DIR/$target/release/agent-usage-exporter" --version
 else
     exit 1
 fi
 
 revision=$(git rev-parse --verify HEAD)
-binary="$CARGO_TARGET_DIR/$target/release/ai-exporter"
+binary="$CARGO_TARGET_DIR/$target/release/agent-usage-exporter"
 ./ci/check-paths "$binary"
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
 out="$CARGO_TARGET_DIR/delivery/$arch"
 mkdir -p "$out"
 
-# Use a single-file layer, no build daemon, host socket or registry.
-install -m 755 "$binary" "$work/ai-exporter"
-tar --owner=0 --group=0 --mtime=@0 -cf "$work/layer.tar" -C "$work" ai-exporter
+# Ship one executable, a relative compatibility link and the same notices in both formats.
+version=$(python3 -c 'import tomllib;print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+install -m 755 "$binary" "$work/agent-usage-exporter"
+ln -s agent-usage-exporter "$work/ai-exporter"
+install -m 644 LICENSE packaging/MUSL-COPYRIGHT "$work/"
+install -m 644 "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$work/RUST-COPYRIGHT.html"
+python3 packaging/notices.py "$target" >"$work/THIRD-PARTY-NOTICES.txt"
+chmod 644 "$work/THIRD-PARTY-NOTICES.txt"
+tar --owner=0 --group=0 --mtime=@0 -cf "$work/layer.tar" -C "$work" \
+    agent-usage-exporter ai-exporter LICENSE THIRD-PARTY-NOTICES.txt MUSL-COPYRIGHT RUST-COPYRIGHT.html
 gzip -n -c "$work/layer.tar" > "$out/ai-exporter-linux-$arch.tar.gz"
-tar -xOzf "$out/ai-exporter-linux-$arch.tar.gz" ai-exporter | cmp - "$binary"
+mkdir "$work/unpacked"
+tar -xzf "$out/ai-exporter-linux-$arch.tar.gz" -C "$work/unpacked"
+cmp "$work/unpacked/agent-usage-exporter" "$binary"
+if [[ $target == "$host"-* ]]; then
+    for command in agent-usage-exporter ai-exporter; do
+        test "$("$work/unpacked/$command" --version)" = "agent-usage-exporter $version"
+    done
+    (cd "$work/unpacked" && ./agent-usage-exporter demo)
+fi
 image="$work/oci:preview"
 umoci init --layout "$work/oci"
 umoci new --image "$image"
 umoci raw add-layer --image "$image" "$work/layer.tar"
 umoci config --image "$image" --architecture "$arch" --os linux \
-  --config.user 65532:65532 --config.entrypoint /ai-exporter --config.cmd=--help \
-  --config.label "org.opencontainers.image.revision=$revision"
+  --config.user 65532:65532 --config.entrypoint /agent-usage-exporter --config.cmd=--help \
+  --config.label "org.opencontainers.image.revision=$revision" \
+  --config.label "org.opencontainers.image.version=$version" \
+  --config.label "org.opencontainers.image.licenses=Apache-2.0"
 archive=ai-exporter-linux-$arch.docker.tar
 skopeo copy "oci:$image" "docker-archive:$work/$archive:localhost/ai-exporter:${revision:0:12}"
 
 # Read back the final image, including its default command and user.
-python3 - "$work/$archive" "$binary" "$revision" "$arch" <<'PY'
+python3 - "$work/$archive" "$work" "$revision" "$arch" <<'PY'
 import json
 import sys
 import tarfile
@@ -57,15 +74,25 @@ with tarfile.open(sys.argv[1]) as image:
     if (config["os"], config["architecture"]) != ("linux", sys.argv[4]):
         raise SystemExit("Unexpected target platform")
     if (runtime["User"], runtime["Entrypoint"], runtime["Cmd"]) != (
-        "65532:65532", ["/ai-exporter"], ["--help"]
+        "65532:65532", ["/agent-usage-exporter"], ["--help"]
     ) or runtime["Labels"]["org.opencontainers.image.revision"] != sys.argv[3]:
         raise SystemExit("Unexpected image configuration")
     layer, = manifest["Layers"]
     with tarfile.open(fileobj=image.extractfile(layer)) as root:
-        member, = root.getmembers()
-        if (member.name != "ai-exporter" or not member.isfile() or not member.mode & 1
-                or root.extractfile(member).read() != Path(sys.argv[2]).read_bytes()):
-            raise SystemExit("Image must contain only the tested executable")
+        expected = {"agent-usage-exporter", "ai-exporter", "LICENSE", "THIRD-PARTY-NOTICES.txt",
+                    "MUSL-COPYRIGHT", "RUST-COPYRIGHT.html"}
+        for member in root.getmembers():
+            expected.remove(member.name)
+            if member.name == "ai-exporter":
+                if not member.issym() or member.linkname != "agent-usage-exporter":
+                    raise SystemExit("Invalid compatibility link")
+                continue
+            mode = 0o755 if member.name == "agent-usage-exporter" else 0o644
+            if (not member.isfile() or member.mode != mode or
+                    root.extractfile(member).read() != (Path(sys.argv[2]) / member.name).read_bytes()):
+                raise SystemExit("Unexpected packaged file or permissions")
+        if expected:
+            raise SystemExit("Incomplete image")
 PY
 
 mv "$work/$archive" "$out/$archive"

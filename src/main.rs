@@ -134,7 +134,7 @@ async fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(_) => {
-            eprintln!("Invalid arguments. See ai-exporter --help.");
+            eprintln!("Invalid arguments. See agent-usage-exporter --help.");
             return ExitCode::FAILURE;
         }
     };

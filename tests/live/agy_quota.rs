@@ -6,7 +6,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 fn capture(root: &Path, quota: Value, success: bool) {
     let input = json!({"session_id":"PRIVATE","cwd":"PRIVATE","model":{"id":"PRIVATE"},
         "context_window":{"remaining_percentage":88},"quota":quota});
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
         .args(["agy-quota", "--directory", "limits"])
         .current_dir(root)
         .stdin(Stdio::piped())
