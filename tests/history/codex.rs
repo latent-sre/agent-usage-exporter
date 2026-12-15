@@ -1251,3 +1251,109 @@ fn weak_suppression_keeps_the_receivers_stronger_boundary() {
         assert_eq!(verified["conflicts"], 1);
     }
 }
+
+#[test]
+fn merged_component_growth_is_bounded_even_when_other_component_is_missing() {
+    for end in [100, 90] {
+        for order in [["start", "end"], ["end", "start"]] {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            for (i, name) in order.into_iter().enumerate() {
+                let mut a = point(1, 100);
+                let mut b = point(2, 110);
+                for r in [&mut a, &mut b] {
+                    r["payload"]["info"]["total_token_usage"]["output_tokens"] = Value::Null;
+                }
+                if name == "start" {
+                    a["payload"]["info"]["total_token_usage"]["input_tokens"] = json!(80);
+                } else {
+                    b["payload"]["info"]["total_token_usage"]["input_tokens"] = json!(end);
+                }
+                segment(root, name, &[a, b]);
+                run(
+                    root,
+                    &[],
+                    &[
+                        "import",
+                        "--codex",
+                        name,
+                        "--since",
+                        &format!("2025-01-0{}", i + 1),
+                    ],
+                );
+            }
+            let verified = run(root, &[], &["verify"]);
+            assert_eq!(verified["tokens"], if end == 100 { 0 } else { 10 });
+            assert_eq!(verified["conflicts"], u64::from(end == 100));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL"]
+fn suppression_cannot_reserve_a_conflicting_tail_on_an_enriched_peer() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    for (retain, existing) in [(false, false), (true, false), (false, true), (true, true)] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fixture(root);
+        replay_evidence(root, 21);
+        let tail = replica(&uri, "c", "c");
+        for (machine, name) in [("a", "sparse"), ("b", "rich"), ("c", "tail")] {
+            if existing && machine == "c" {
+                // Both peers report identical inclusive deltas. Only the
+                // later one supplies the contradictory starting count.
+                let mut rows = fs::read_to_string(root.join("tail"))
+                    .unwrap()
+                    .lines()
+                    .skip(1)
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .collect::<Vec<_>>();
+                rows[1]["payload"]["info"]["total_token_usage"]["cached_input_tokens"] =
+                    Value::Null;
+                segment(root, "tail", &rows);
+                rows[0]["payload"]["info"]["total_token_usage"]["cached_input_tokens"] =
+                    Value::Null;
+                segment(root, "weak-tail", &rows);
+                let peer = replica(&uri, "d", "d");
+                run(root, &peer, &["import", "--codex", "weak-tail"]);
+                run(root, &peer, &["sync"]);
+            }
+            let peer = replica(&uri, machine, machine);
+            run(root, &peer, &["import", "--codex", name]);
+            run(root, &peer, &["sync"]);
+        }
+        let before = run(root, &tail[..8], &["verify"]);
+        assert_eq!(before["tokens"], 80);
+        assert_eq!(before["conflicts"], 1);
+        if retain {
+            run(
+                root,
+                &tail,
+                &["retention", "--before", "2026-01-02", "--apply"],
+            );
+        } else {
+            let view = run(root, &tail, &["explain"]);
+            let id = view["sample"][0]["event"].as_str().unwrap();
+            run(
+                root,
+                &tail,
+                &[
+                    "correct",
+                    "--event",
+                    id,
+                    "--revision",
+                    "1",
+                    "--delete",
+                    "--apply",
+                ],
+            );
+        }
+        for _ in 0..2 {
+            let result = command(root, &tail, &["sync"]);
+            assert_eq!(run(root, &tail[..8], &["verify"]), before);
+            assert!(!result.status.success());
+            assert_eq!(run(root, &tail, &["verify"])["pending"], 1);
+        }
+    }
+}

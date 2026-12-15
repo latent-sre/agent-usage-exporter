@@ -49,7 +49,18 @@ pub(super) enum Check {
     Verification,
 }
 
-pub(super) async fn cross_basis_overlap(
+pub(super) async fn conflicts(
+    db: &mut AnyConnection,
+    scope: &str,
+    id: &str,
+    span: &Span,
+    check: Check,
+) -> Result<bool> {
+    Ok(adjacent_conflict(db, scope, id, span, check).await?
+        || cross_basis_overlap(db, scope, id, span, check).await?)
+}
+
+async fn cross_basis_overlap(
     db: &mut AnyConnection,
     scope: &str,
     id: &str,
@@ -202,20 +213,20 @@ pub(super) fn merge_span(a: &Span, b: &Span) -> Option<Span> {
     let fields = bounds(&span);
     // Validate both combined snapshots and the increment. Two sparse
     // observations can each fit the total while their union exceeds it.
-    let remainder = |total: i64, input: i64, output: i64| {
-        if total < 0 {
-            return Some(-1);
-        }
-        let rest = total
-            .checked_sub(input.max(0))?
-            .checked_sub(output.max(0))?;
-        (rest >= 0).then_some(if input >= 0 && output >= 0 { rest } else { -1 })
-    };
-    let (total, output, input) = (fields[0], fields[1], fields[2]);
-    if exceeds(
-        remainder(total.0, input.0, output.0)?,
-        remainder(total.1, input.1, output.1)?,
-    ) {
+    let fits =
+        |total: i64, input: i64, output: i64| total < 0 || input.max(0) <= total - output.max(0);
+    let delta = |(a, b): (i64, i64)| if a < 0 || b < 0 { -1 } else { b - a };
+    let (total, output, input, cached, reasoning) =
+        (fields[0], fields[1], fields[2], fields[3], fields[5]);
+    // A known subtotal supplies a lower bound even when its parent is missing.
+    if !fits(total.0, input.0.max(cached.0), output.0.max(reasoning.0))
+        || !fits(total.1, input.1.max(cached.1), output.1.max(reasoning.1))
+        || !fits(
+            delta(total),
+            delta(input).max(delta(cached)),
+            delta(output).max(delta(reasoning)),
+        )
+    {
         return None;
     }
     for (parent, part) in [(2, 3), (1, 5)] {
@@ -234,7 +245,7 @@ pub(super) fn merge_span(a: &Span, b: &Span) -> Option<Span> {
 // Independent import windows and offline writers have separate checkpoints.
 // Their first shared view of a boundary can be the reservation transaction.
 // Guards are disjoint and indexed by finish, so at most two rows can touch.
-pub(super) async fn adjacent_conflict(
+async fn adjacent_conflict(
     db: &mut AnyConnection,
     scope: &str,
     id: &str,
