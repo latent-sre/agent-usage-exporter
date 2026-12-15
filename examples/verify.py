@@ -325,7 +325,8 @@ claude = ["claude"]
 {agy_source}
 {codex_source}
 """)
-    start("exporter.log", str(args.binary.resolve()), "serve", "--config", "exporter.toml")
+    initial = (args.upgrade_from or args.binary).resolve()
+    start("exporter.log", str(initial), "serve", "--config", "exporter.toml")
     wait(lambda: sum(line.startswith("ai_collector_up{") and line.endswith(" 1")
                      for line in read(metrics, token=scrape_token).splitlines()) == 3, "sources")
     origin = time.time_ns()
@@ -448,7 +449,7 @@ claude = ["claude"]
         five_hour=dict(used_percentage=23.5, resets_at=reset),
         seven_day=dict(used_percentage=75, resets_at=reset),
         spend_limit=dict(period="PRIVATE")))
-    subprocess.run([args.binary.resolve(), "claude-quota", "--directory", work / "quota"],
+    subprocess.run([initial, "claude-quota", "--directory", work / "quota"],
                    input=json.dumps(status).encode(), check=True, cwd=work)
     deadline = datetime.datetime.fromtimestamp(reset, datetime.timezone.utc).isoformat()
     agy_status = dict(session_id="PRIVATE", quota={
@@ -458,7 +459,7 @@ claude = ["claude"]
         "3p-weekly": dict(remaining_amount=12.5, reset_time=deadline),
         "PRIVATE": dict(remaining_fraction=0.8),
     })
-    subprocess.run([args.binary.resolve(), "agy-quota", "--directory", work / "agy-quota"],
+    subprocess.run([initial, "agy-quota", "--directory", work / "agy-quota"],
                    input=json.dumps(agy_status).encode(), check=True, cwd=work)
     quota = dict(type="event_msg", timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                  payload=dict(type="token_count", rate_limits=dict(
@@ -612,6 +613,9 @@ claude = ["claude"]
                 row = fixture(idx, 0)[0]
                 row["timestamp"] = stamp
                 print(json.dumps(row), file=out)
+        if args.upgrade_from:
+            subprocess.run([args.binary.resolve(), "doctor", "--config", "exporter.toml"],
+                           check=True, cwd=work)
         start("resumed.log", str(args.binary.resolve()), "serve", "--config", "exporter.toml")
         start_time = time.monotonic()
         check(31, "ai_recovered_tokens", {("claude",): 1105, ("codex",): 37, ("agy",): 531},
@@ -678,6 +682,14 @@ claude = ["claude"]
               by_reason)
         totals(0, 0)
         check(8, "ai_quota_remaining_ratio", restored, dimensions, gauge=True)
+
+        # Confirm that the upgraded writer still counts fresh usage exactly once.
+        fresh = fixture(6, 0)[0]
+        with sources[0].open("a") as out:
+            for _ in range(2):
+                print(json.dumps(fresh), file=out)
+        usage([400, 600, 25, 80], recovery=True)
+        print("Verified one fresh Claude increment of 1105 after restart.", flush=True)
     if args.hold:
         input("Press Enter to stop the temporary stack. ")
 
@@ -692,7 +704,11 @@ if __name__ == "__main__":
     parser.add_argument("--hold", action="store_true")
     parser.add_argument("--recovery", action="store_true",
                         help="restart the file exporter and verify recovery separately from live usage")
+    parser.add_argument("--upgrade-from", type=Path,
+                        help="start recovery test with a previous executable before switching to --binary")
     args = parser.parse_args()
+    if args.upgrade_from and not args.recovery:
+        parser.error("--upgrade-from requires --recovery")
     if args.recovery and (args.native or args.headless or args.hold):
         parser.error("--recovery requires the automated file test")
     with tempfile.TemporaryDirectory() as directory:
