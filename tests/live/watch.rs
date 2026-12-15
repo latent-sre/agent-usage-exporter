@@ -378,3 +378,56 @@ async fn quota_order_resets_on_replacement_without_rewinding_the_account() {
     assert!(!body.contains("ai_collector_quota_rejections_total{"));
     assert!(body.contains(r#"ai_collector_feature_up{agent="codex",feature="quota"} 1"#));
 }
+
+#[tokio::test]
+async fn incomplete_fork_blocks_usage_activity_and_quota_across_restart() {
+    use serde_json::json;
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("child");
+    fs::write(&file, "").unwrap();
+    let args = ["--codex", "child", "--codex-quota"];
+    let up = r#"ai_collector_up{agent="codex"} 1"#;
+    let server = Server::start(dir.path(), &args);
+    server.expect(&[up]).await;
+    let header = json!({"type":"session_meta","ordinal":30,"payload":{"id":"child",
+        "history_mode":"paginated","forked_from_ordinal_exclusive":30,
+        "history_base":{"thread_id":"parent","end_ordinal_exclusive":30}}});
+    let point = |ordinal, total| {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let mut p: serde_json::Value =
+            serde_json::from_str(&limits(now, "codex", 75, 50, now + 600)).unwrap();
+        p["ordinal"] = json!(ordinal);
+        p["timestamp"] = json!(OffsetDateTime::now_utc().format(&Rfc3339).unwrap());
+        p["payload"]["info"] = json!({"total_token_usage":{"total_tokens":total}});
+        p
+    };
+    let turn = json!({"type":"event_msg","ordinal":19,"payload":{"type":"turn_complete","turn_id":"PRIVATE"}});
+    append(
+        &file,
+        &format!("{header}\n{}\n{}\n{turn}\n", point(16, 80), point(17, 100)),
+    );
+    let check = |body: String| {
+        for name in [
+            "ai_reported_tokens_total{",
+            "ai_quota_remaining_ratio{",
+            r#"ai_sessions_started_total{agent="codex"} 1"#,
+            r#"ai_turns_total{agent="codex"} 1"#,
+        ] {
+            assert!(!body.contains(name), "inherited {name}");
+        }
+    };
+    check(
+        server
+            .expect(&[r#"ai_collector_records_processed_total{agent="codex"} 4"#])
+            .await,
+    );
+    drop(server);
+    let server = Server::start(dir.path(), &args);
+    server.expect(&[up]).await;
+    append(&file, &format!("{}\n", point(20, 115)));
+    check(
+        server
+            .expect(&[r#"ai_collector_records_processed_total{agent="codex"} 1"#])
+            .await,
+    );
+}

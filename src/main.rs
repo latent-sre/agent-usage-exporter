@@ -197,13 +197,13 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             });
         }
         Command::Import(args) => return args.run(false).await.map_err(
-            |_| "Import stopped. Check source access, protected history, queue capacity, credentials and schema.",
+            |_| "Import stopped. Check whole-second time bounds, source access, protected history, queue capacity, credentials and schema.",
         ),
         Command::Scan(args) => {
             return args
                 .run(true)
                 .await
-                .map_err(|_| "Check source selection and access.");
+                .map_err(|_| "Check whole-second time bounds, source selection and access.");
         }
         Command::Report(args) => {
             return args

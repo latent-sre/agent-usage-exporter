@@ -1657,3 +1657,45 @@ fn agy_transcript_distinguishes_missing_zero_and_conflicting_cache() {
     write("bad", &row);
     assert_eq!(import("bad")["invalid"], 1);
 }
+
+#[test]
+fn fractional_attribution_bounds_fail_before_opening_history() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("events"),
+        row("a", "2026-01-01T00:00:01.100Z", 80),
+    )
+    .unwrap();
+    for flag in ["--since", "--until"] {
+        for action in ["import", "scan"] {
+            let output = command(
+                root,
+                &[],
+                &[
+                    action,
+                    "--claude",
+                    "events",
+                    flag,
+                    "2026-01-01T00:00:01.500Z",
+                ],
+            );
+            assert!(!output.status.success(), "{action} {flag}");
+            assert!(!root.join("history").exists());
+        }
+    }
+    let result = run(
+        root,
+        &[],
+        &[
+            "import",
+            "--claude",
+            "events",
+            "--since",
+            "2026-01-01T00:00:01.000Z",
+            "--until",
+            "2026-01-01T00:00:02Z",
+        ],
+    );
+    assert_eq!(result["accepted"], 1);
+}

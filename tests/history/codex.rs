@@ -550,10 +550,10 @@ fn invalid_second_header_cancels_the_pending_root() {
         fs::write(tmp.path().join("source"), format!("{h}\n{bad}\n{e}\n")).unwrap();
         let summary = run(tmp.path(), &[], &["import", "--codex", "source"]);
         assert_eq!(summary["accepted"], 0, "{bad}: {summary}");
-        assert_eq!(summary["baselines"], 1);
+        assert_eq!(summary["baselines"], 0);
         assert_eq!(
             summary["invalid"].as_u64().unwrap() + summary["ambiguous"].as_u64().unwrap(),
-            1
+            2
         );
     }
 }
@@ -569,4 +569,201 @@ fn pending_root_rejects_older_model_context() {
     assert_eq!(report["groups"][0]["model"], "unknown");
     assert_eq!(summary["ambiguous"], 1);
     assert_eq!(report["total"]["tokens"], 80);
+}
+
+#[test]
+fn incomplete_fork_never_recredits_parent_intervals() {
+    let base = json!({"thread_id":"parent","end_ordinal_exclusive":30});
+    for evidence in [
+        json!({"history_base":base,"forked_from_ordinal_exclusive":30}),
+        json!({"history_base":base}),
+        json!({"forked_from_ordinal_exclusive":30}),
+    ] {
+        for order in [["parent", "child"], ["child", "parent"]] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path();
+            let mut child = json!({"id":"child","history_mode":"paginated"});
+            child
+                .as_object_mut()
+                .unwrap()
+                .extend(evidence.as_object().unwrap().clone());
+            let mut a = point(1, 80);
+            let mut b = point(2, 100);
+            a["ordinal"] = json!(16);
+            b["ordinal"] = json!(17);
+            for (name, ordinal, payload) in
+                [("parent", 0, json!({"id":"parent"})), ("child", 30, child)]
+            {
+                let header = json!({"type":"session_meta","ordinal":ordinal,"payload":payload});
+                fs::write(root.join(name), format!("{header}\n{a}\n{b}\n")).unwrap();
+            }
+            for name in order {
+                run(root, &[], &["import", "--codex", name]);
+            }
+            let report = run(root, &[], &["report"]);
+            assert_eq!(report["total"]["tokens"], 20, "{order:?} {evidence}");
+            assert_eq!(report["coverage"], "partial");
+            assert_eq!(run(root, &[], &["verify"])["tokens"], 20);
+        }
+    }
+}
+
+#[test]
+fn recovered_prefix_compares_subtotals_even_when_unchanged_or_missing_later() {
+    let stamp = "2026-01-01T00:00:01Z";
+    for (field, value) in [
+        ("cached_input_tokens", 21),
+        ("reasoning_output_tokens", 4),
+        ("cache_write_input_tokens", 1),
+    ] {
+        for order in [["tail", "root"], ["root", "tail"]] {
+            for last in [Some(value), None] {
+                let tmp = tempdir().unwrap();
+                let root = tmp.path();
+                let [h, e] = fixture::first_turn("shared", stamp);
+                fs::write(root.join("root"), format!("{h}\n{e}\n")).unwrap();
+                let mut start = e.clone();
+                start["payload"]["info"]["total_token_usage"][field] = json!(value);
+                let mut end = e;
+                end["timestamp"] = json!("2026-01-01T00:00:02Z");
+                let snapshot = &mut end["payload"]["info"]["total_token_usage"];
+                snapshot["input_tokens"] = json!(75);
+                snapshot["output_tokens"] = json!(25);
+                snapshot["total_tokens"] = json!(100);
+                snapshot[field] = json!(last);
+                segment(root, "tail", &[start, end]);
+                for name in order {
+                    run(root, &[], &["import", "--codex", name]);
+                }
+                let report = run(root, &[], &["report"]);
+                assert_eq!(report["coverage"], "partial", "{field} {order:?} {last:?}");
+                let expected = if order[0] == "tail" { 20 } else { 100 };
+                assert_eq!(
+                    report["total"]["tokens"], expected,
+                    "{field} {order:?} {last:?}"
+                );
+                assert_eq!(run(root, &[], &["verify"])["tokens"], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn oversized_header_cancels_root_but_known_content_preserves_it() {
+    let [h, e] = fixture::first_turn("shared", "2026-01-01T00:00:01Z");
+    let pad = "x".repeat(1024 * 1024);
+    for (prefix, expected) in [
+        (
+            r#"{"type":"response_item","payload":{"type":"message","text":""#,
+            80,
+        ),
+        (
+            r#"{"type":"session_meta","payload":{"id":"shared","forked_from_id":"parent","text":""#,
+            0,
+        ),
+    ] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("session"),
+            format!("{h}\n{prefix}{pad}\"}}}}\n{e}\n"),
+        )
+        .unwrap();
+        let result = run(root, &[], &["import", "--codex", "session"]);
+        assert_eq!(result["invalid"], u64::from(expected == 0));
+        assert_eq!(run(root, &[], &["verify"])["tokens"], expected);
+    }
+}
+
+fn conflicting_copies(root: &Path) {
+    let [header, e] = fixture::first_turn("shared", "2026-01-01T00:00:01Z");
+    fs::write(root.join("root"), format!("{header}\n{e}\n")).unwrap();
+    let mut start = e.clone();
+    let counts = &mut start["payload"]["info"]["total_token_usage"];
+    counts["cached_input_tokens"] = json!(21);
+    counts["reasoning_output_tokens"] = json!(2);
+    let mut end = e;
+    end["timestamp"] = json!("2026-01-01T00:00:02Z");
+    let counts = &mut end["payload"]["info"]["total_token_usage"];
+    counts["input_tokens"] = json!(75);
+    counts["output_tokens"] = json!(25);
+    counts["cached_input_tokens"] = json!(25);
+    counts["reasoning_output_tokens"] = json!(5);
+    counts["total_tokens"] = json!(100);
+    segment(root, "tail", &[start, end]);
+}
+
+#[test]
+fn contradictory_subtotals_cannot_be_combined_across_import_windows() {
+    for first in ["root", "tail"] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        conflicting_copies(root);
+        run(root, &[], &["import", "--codex", first]);
+        let second = if first == "root" { "tail" } else { "root" };
+        run(
+            root,
+            &[],
+            &["import", "--codex", second, "--since", "2026-01-01"],
+        );
+        let report = run(root, &[], &["report"]);
+        let expected = if first == "root" { 80 } else { 20 };
+        assert_eq!(report["total"]["tokens"], expected);
+        assert_eq!(report["coverage"], "partial");
+        assert_eq!(run(root, &[], &["verify"])["tokens"], expected);
+    }
+}
+
+#[test]
+#[ignore = "requires AUE_TEST_POSTGRES_FILE pointing to a disposable PostgreSQL database"]
+fn hybrid_replicas_check_the_shared_subtotal_boundary_in_both_orders() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    for order in [["root", "tail"], ["tail", "root"]] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fixture(root);
+        conflicting_copies(root);
+        for machine in order {
+            let store = [
+                "--postgres-file",
+                &uri,
+                "--account",
+                order[0],
+                "--key-file",
+                "key",
+                "--installation",
+                machine,
+                "--history-dir",
+                &format!("state-{machine}"),
+                "--hybrid",
+            ];
+            run(root, &store, &["import", "--codex", machine]);
+            assert_eq!(run(root, &store, &["sync"])["acknowledged"], 1);
+            assert_eq!(run(root, &store, &["sync"])["acknowledged"], 0);
+            let expected = if order[0] == "root" { 80 } else { 20 };
+            let report = run(root, &store, &["report", "--fleet"]);
+            assert_eq!(report["total"]["tokens"], expected);
+            assert_eq!(report["conflicts"], u64::from(machine != order[0]));
+            assert_eq!(run(root, &store[..8], &["verify"])["tokens"], expected);
+        }
+    }
+}
+
+#[test]
+fn malformed_fork_declaration_does_not_reuse_a_previous_session() {
+    for bad in [
+        json!({"type":"session_meta","payload":{"forked_from_id":"parent"}}),
+        json!({"type":"session_meta","payload":{"id":"shared","history_base":{}}}),
+        json!({"type":"session_meta","timestamp":"invalid","payload":{"id":"shared","forked_from_ordinal_exclusive":30}}),
+    ] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        segment(
+            root,
+            "session",
+            &[point(1, 80), bad, point(2, 100), point(3, 115)],
+        );
+        run(root, &[], &["import", "--codex", "session"]);
+        assert_eq!(run(root, &[], &["verify"])["tokens"], 0);
+    }
 }
