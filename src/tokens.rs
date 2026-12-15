@@ -256,7 +256,7 @@ fn split(whole: Option<u64>, part: Option<u64>) -> Result<Split, Failure> {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Span {
     pub session: Key,
     pub basis: i64,
@@ -301,11 +301,38 @@ impl Totals {
 
     // Only recover earlier segments on the same cumulative basis. A
     // missing breakdown must not turn an equal total into an earlier one.
-    pub fn basis(self) -> Option<(i64, u64)> {
+    fn basis(self) -> Option<(i64, u64)> {
         self.total_tokens
             .map(|v| (0, v))
             .or_else(|| self.output_tokens.map(|v| (1, v)))
             .or_else(|| self.input_tokens.map(|v| (2, v)))
+    }
+
+    pub fn position_against(self, other: Self) -> Option<std::cmp::Ordering> {
+        let (basis, n) = self.basis()?;
+        let (other_basis, m) = other.basis()?;
+        if basis != other_basis {
+            return None;
+        }
+        // Without a total, two readings can have equal output but distinct
+        // input. Keep the older segment separate from the shared checkpoint.
+        if basis == 1
+            && n == m
+            && let Some((a, b)) = self.input_tokens.zip(other.input_tokens)
+        {
+            return Some(a.cmp(&b));
+        }
+        Some(n.cmp(&m))
+    }
+
+    pub fn supports_recovery(self, old: Self, basis: i64) -> bool {
+        self.basis().is_some_and(|(primary, _)| {
+            primary == basis
+                || (primary == 1
+                    && basis == 2
+                    && old.total_tokens.is_none()
+                    && old.output_tokens == self.output_tokens)
+        })
     }
 
     pub fn span(self, old: Self, session: Key) -> Option<Span> {

@@ -659,6 +659,25 @@ claude = ["claude"]
               by_reason)
         totals(0, 0)
         check(8, "ai_quota_remaining_ratio", restored, dimensions, gauge=True)
+
+        # A newline ends an unreadable header. The previous owner cannot
+        # claim either the next two token deltas or the child's quota.
+        owner = dict(type="session_meta", payload=dict(id="parent"))
+        replacement.write_text(json.dumps(owner) + "\n" + json.dumps(codex(total_tokens=80)) + "\n")
+        replacement.replace(sources[1])
+        wait(lambda: 'ai_collector_records_processed_total{agent="codex"} 7\n'
+             in read(metrics, token=scrape_token), "parent baseline")
+        with sources[1].open("a") as out:
+            print('{"type":"session_meta","payload":{"forked_from_id":"parent",', file=out)
+            for n in (100, 115):
+                row = codex(total_tokens=n)
+                row["timestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                row["payload"]["rate_limits"] = quota["payload"]["rate_limits"]
+                print(json.dumps(row), file=out)
+        check(21, "ai_collector_accounting_exclusions", {("codex", "ambiguous_inheritance"): 4},
+              by_reason)
+        totals(0, 0)
+        check(8, "ai_quota_remaining_ratio", restored, dimensions, gauge=True)
     if args.hold:
         input("Press Enter to stop the temporary stack. ")
 
