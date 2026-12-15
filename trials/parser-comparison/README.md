@@ -64,3 +64,28 @@ The [shared wire check](../common/mod.rs) serves the Prometheus scrape and recei
 Run `cargo run --locked --all-features --example live-inputs` here. On Linux x86-64 with Rust 1.100.1 and the same pinned MIT-licensed Tokscale, the [probe](examples/live-inputs.rs) returned one Codex row totaling 120, then two totaling 200 after a repeated 200 snapshot. A separate child file with fork metadata and the same two totals also returned 200. The difference for the parent is the expected 80. Adding the per-file results would credit the inherited 200 again. This tests the per-file entry point in isolation, not the unified history implementation.
 
 The agy database entry point returned zero rows for a JSONL transcript containing 31 output tokens. Its earlier successful SQLite generation and WAL tests above still make it useful for a future database adapter. Keep it outside the live dependency graph until that coverage is needed and it passes incremental, privacy and recovery tests. The native live reader accepts the transcript, requires a configured conversation scope and does not infer visible versus reasoning tokens.
+
+## OpenCode fork and provider trial
+
+Run `cargo run --locked --all-features --example opencode` here. The [probe](examples/opencode.rs) creates a temporary SQLite database and keeps the WAL writer open during both reads. The default run needs no CLI or credentials. It uses a subset of OpenCode 2.5.1's [session tables](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/session/sql.ts#L28-L105) and [assistant fields](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/schema/src/session-message.ts#L224-L253).
+
+For the independent CLI check, pass the absolute path to a verified [OpenCode 2.5.1 Linux x64 executable](https://github.com/anomalyco/opencode/releases/tag/v2.5.1). The tested `opencode-linux-x64.tar.gz` had SHA-256 `44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def`. This mode requires Bubblewrap. It runs `opencode stats --standalone --year 2026 --models --cost --json` with a temporary home and isolated network, first to create the real schema and again after inserting the synthetic rows.
+
+```sh
+cargo run --locked --all-features --example opencode -- /absolute/path/to/opencode
+```
+
+OpenCode [copies settled messages into forks](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/session/projector.ts#L219-L255) with new IDs and the old creation times. Its [statistics query](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/session/stats.ts#L123-L145) excludes messages created before a fork began. This matters when the original parent is absent and no matching ID exists to suppress a copy.
+
+The synthetic child contains one inherited step and one new step. A separate session uses the same model with the same timestamp and counts through a different provider. Each new step contributes 400 input + 600 cache reads + 0 cache writes + 50 output + 30 reasoning = 1,080 tokens under the [upstream token definition](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/schema/src/token-usage.ts#L5-L16).
+
+| Linux x86-64, Rust 1.100.1, 2026-12-15 UTC | Rows | Tokens |
+| --- | ---: | ---: |
+| OpenCode 2.5.1 CLI statistics | 2 | 2,160 |
+| Read-only SQL following the OpenCode fork rule | 2 | 2,160 |
+| [Tokscale 4.25.0 SQLite parser](https://github.com/junhoyeo/tokscale/blob/292f84c4881560a3a77c492b2409b45fa56ac4a1/crates/tokscale-core/src/sessions/opencode.rs#L27-L49) before filtering | 3 | 3,240 |
+| Tokscale rows matched to eligible SQL message IDs | 2 | 2,160 |
+
+Both eligible rows retained their separate provider and model fields. SQL distinguished an explicit zero cost from an absent cost. The CLI returned zero for both provider groups. Neither establishes the payment method. The additional Tokscale row was the pre-fork copy. The probe reports any such extra row so an upstream improvement can change the comparison.
+
+Start with a native read-only query for [OpenCode](../../docs/v0.2.md#opencode). The standalone Tokscale function would still require independent fork filtering. This trial covers a static synthetic snapshot only. It does not exercise Tokscale's unified history or internal incremental scan, a real inference request, provider billing, concurrent updates or exporter delivery.

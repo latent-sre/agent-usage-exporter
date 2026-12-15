@@ -36,9 +36,26 @@ Assign one active source to each live measure per producer and interval. Record 
 | Claude Code | Recursive `~/.claude/projects/**/*.jsonl`, native OTel, optional [status line](https://code.claude.com/docs/en/statusline) integration | Nested subagents, repeated message fragments, missing identifiers and revised counts. Context occupancy is a snapshot |
 | Codex | Both `~/.codex/sessions/` and `~/.codex/archived_sessions/`, native OTel and supported [app-server](https://developers.openai.com/codex/app-server/) quota readings | Running totals, restored history, forks, cache and reasoning subtotals, simultaneous sessions |
 | Antigravity CLI | `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`, optional read-only conversation databases, [quota command](https://antigravity.google/docs/cli/reference/) and [status line](https://antigravity.google/docs/cli/statusline/) | Step identity is local to a conversation. Validate cache semantics, model changes, child steps and quota bucket units |
+| [OpenCode](v0.2.md#opencode) (v0.2 target) | Explicitly selected read-only SQLite database | A fork can copy messages under new IDs. One model can be served through different providers. Keep incomplete usage, missing cost and unknown payer distinct |
 | Generic OpenTelemetry | Explicit mappings of [GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai) and versioned vendor metrics | Histogram counts, sums and units differ. Preserve unknown versions as unsupported diagnostics |
 
 Treat paths and formats as detection hints. Respect explicit roots and supported provider overrides. Select one reader for each overlapping source, including headless results and transcripts. Detect capability per installed version. Do not decrypt credentials or automate sign-in.
+
+## Usage attribution
+
+**v0.2 decision.** Describe each accepted usage event along five independent dimensions. Adapters supply evidence to the shared accounting path. Each view groups the same reconciled events. Of these five, only agent and model appear on the existing [token series](metrics.md#token-consumption).
+
+| Dimension | Source and boundary |
+| --- | --- |
+| Agent | The originating client selected by the adapter, such as `opencode` or `codex`. OpenCode's internal `agent` field can describe a role such as `build` |
+| Provider | The service or route the client reports for this request. Normalize recognized IDs. Keep unknown custom endpoints private. The route may differ from the model publisher or the ultimate inference host |
+| Model | The observed model ID mapped through the bounded model catalog. A model name alone cannot establish the provider or price |
+| Billing method | Subscription, API billing, credits, local or unknown. Require event-specific evidence or a configured association valid at the event time. Missing or zero cost cannot distinguish these cases |
+| Account | Optional operator-defined alias for an opaque account reference. Apply the [evidence rules](#account-attribution) and keep it in authorized reports only |
+
+When evidence is absent or contradictory, leave the affected dimension unknown and report the gap. Keep otherwise valid local usage. A later association can change a grouping without creating another request, changing the token total or replaying live counters. Keep provider-specific prices and shared quota out of the result until the required associations are established.
+
+**Acceptance example.** The [synthetic OpenCode trial](../trials/parser-comparison/README.md#opencode-fork-and-provider-trial) has two eligible 1,080-token requests for the same model, one through OpenAI and one through OpenRouter. Add a distinct 80-token Codex request for the same model with explicit OpenAI evidence. By agent, expect 2,160 for OpenCode and 80 for Codex. By provider, expect 1,160 for OpenAI and 1,080 for OpenRouter. The model total stays 2,240. Reassigning an account alias must preserve these totals across the same set of events. The cross-agent example is a target for the adapter tests.
 
 ## Account attribution
 

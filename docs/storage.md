@@ -2,7 +2,7 @@
 
 The [private history preview](history.md) documents implemented commands, tests and limitations. The remaining sections describe the target contracts.
 
-All three modes share one reporting contract and one set of accounting tests. Run a single Rust binary. Provider adapters emit observations through a common interface. They have no access to database-specific SQL.
+All three modes share one reporting contract and one set of accounting tests. Run a single Rust binary. Provider adapters emit observations through a common interface. Keep SQL for the exporter’s own stores in the storage layer. For a database input such as [OpenCode](v0.2.md#opencode), isolate read-only queries in the source reader. The same observations must work with every destination.
 
 ## First exporter and later deployment choices
 
