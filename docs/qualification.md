@@ -126,6 +126,14 @@ On 2026-12-14, a private Linux amd64 installation of `bc34db5` received four Ant
 
 During a separate logout on the same boot, the operator user manager stayed stopped for 9 minutes 14 seconds with lingering disabled. Raw Prometheus samples showed 19 consecutive successful scrapes with an unchanged exporter start time. All three reader and token checks stayed healthy and each provider’s scan timestamp advanced on every scrape. Live and recovered token counters, parse errors and accounting discrepancies stayed at their pre-logout values. The authenticated scrape and Grafana health panels passed after login. This tests continuity during an idle interval. It does not establish that a signed-out CLI produces new records.
 
+## RC1 package rehearsal
+
+On 2026-12-15 UTC, the Linux build at `e97a71e` used Rust 1.100.1. All 100 regular tests and 16 disposable PostgreSQL 18.7 tests passed. Cargo Audit, dependency licenses, sources and build path checks passed. Clean native archive extractions on amd64 and emulated arm64 produced 32 events and 33,511 tokens. The compatibility link reported `0.1.0-rc.1`. Each Docker archive contained the tested bytes and notices. Local arm64 used Zig 0.17.1 and QEMU 10.2.1.
+
+The packaged amd64 build passed the [synthetic stack](../examples/README.md) with Prometheus 3.17.0, Grafana 13.4.0, Alloy and Collector 0.167.0. Native Claude and Codex input and interactive and headless Antigravity fixtures matched the scrape, Prometheus, provisioned Grafana queries and decoded OTLP/HTTP and gRPC. Repeating downtime records recovered 1,105 Claude, 37 Codex and 531 Antigravity tokens once with zero live replay. The [service exercise](../examples/systemd/README.md) passed a five-second source outage, one +80, a zero restart baseline and a +20,480 burst.
+
+A temporary Ed25519 key signed the [release manifest](release.md) for these local builds. Verification passed, including an all-platform OCI copy between local layouts with the digest preserved. The signing tests reject a different key or modified manifest. A local rehearsal using simulated GitHub responses verified all 13 assets and the draft, image and prerelease sequence. No release key, real tag, remote registry write or GitHub release was used.
+
 ## Private v0.1 review
 
 The 2026-12-14 Linux amd64 review after the elapsed reset fix used Rust 1.100.1. All 100 regular tests and 16 disposable PostgreSQL tests passed. The [stack checks](../examples/README.md) exercised native Claude and Codex via Alloy and both Antigravity file formats. Repeating downtime records recovered 1,105 Claude, 37 Codex and 531 interactive Antigravity tokens once, with zero live usage across the scrape, Prometheus, Grafana queries and both Collector outputs. Changing an absolute balance to a fraction removed its old gauge after restart.

@@ -6,6 +6,8 @@ A local-first Rust application for understanding what AI coding agents consume, 
 
 Build from source with `cargo build --locked --release`. Run `target/release/agent-usage-exporter demo` for a login-free first run. Private Linux packages also provide `ai-exporter` as a relative link to the same executable. Keep both names together for existing service definitions and status lines. The [synthetic month](examples/README.md#try-the-synthetic-month) also supports a retained private dataset for reports and a live dashboard.
 
+See [private release verification and installation](docs/release.md) for signed Linux archives, Docker images, SBOMs and upgrade guidance.
+
 ## First milestone — see real usage in Grafana
 
 Start with one machine and one new turn in each of Claude Code, Codex and Antigravity CLI (`agy`). Verify the token deltas at the source, the exporter and the backend. Show the results by agent and model alongside collection freshness. An operator should be able to tell when a CLI is idle, unavailable or sending data we cannot interpret.
