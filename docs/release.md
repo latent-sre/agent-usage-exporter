@@ -49,7 +49,7 @@ candidate/agent-usage-exporter --version
 candidate/agent-usage-exporter demo
 ```
 
-Expect the candidate version and 32 events totaling 33,511 synthetic tokens. Keep the directory together for the license notices and `ai-exporter` compatibility link. Use the [upgrade checks](preview.md#service-and-upgrade-checks) before switching an installed watch.
+Expect the candidate version and 32 events totaling 33,511 synthetic tokens. Keep the directory together for the license notices and `ai-exporter` compatibility link. For a new profile, [preview and select session directories](preview.md#find-and-select-session-directories). Before switching an installed watch, run the [synthetic upgrade exercise](../examples/README.md#restart-recovery) and follow the [upgrade checks](preview.md#service-and-upgrade-checks).
 
 Alternatively authenticate to the [private container registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) with read access. Pull the exact registry digest recorded in the checked `IMAGE` file.
 
@@ -64,6 +64,17 @@ For an offline install, load the verified `ai-exporter-linux-amd64.docker.tar` a
 ## Maintainer procedure
 
 **Unverified against live release endpoints.** Keep the repository and package private. The [build workflow](../.github/workflows/verify.yml) retains artifacts for 14 days. It has read-only repository access and cannot publish. The [promotion tool](../packaging/prerelease.py) runs locally. It creates no tag and never needs a signing key in Actions.
+
+Check package access **before tagging**. The following read-only checks require the owner account, [package metadata access](https://docs.github.com/en/rest/packages/packages#list-packages-for-the-authenticated-users-namespace) and a [stored Skopeo login](https://github.com/containers/skopeo/blob/main/docs/skopeo-login.1.md) for GHCR. They do not prove write access.
+
+```sh
+set -eu
+test "$(gh api --hostname github.com user --jq .login)" = latent-sre
+gh api --hostname github.com 'user/packages?package_type=container&per_page=1' --silent
+skopeo login --get-login ghcr.io >/dev/null
+```
+
+If the metadata check returns 403 for missing scope, the owner can [refresh the CLI login](https://cli.github.com/manual/gh_auth_refresh) with `gh auth refresh --hostname github.com --scopes read:packages`. Separately, [authenticate for GHCR uploads](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry) with a classic token scoped to `write:packages`. Use a private credential store and feed secrets through standard input. Keep tokens out of command arguments, logs and the checkout. Missing registry login stops promotion before draft creation. Local preparation needs neither package permission nor a registry login.
 
 1. Confirm authorization for the tag and private release. Merge the reviewed version change and confirm `main` passed verification. Check the candidate version, changelog, security policy, dependency review and [PR checks](../CONTRIBUTING.md#verification-and-private-delivery). Continue production monitoring in parallel. v0.1 has no fixed waiting period.
 2. Use a clean checkout at the current main commit. Create and push the approved version tag at that exact commit. Wait for both architecture jobs in the **tag push** run. Use its numeric run ID as `RUN`. Rerun the whole workflow if necessary to keep both builds on one attempt.

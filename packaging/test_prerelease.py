@@ -137,6 +137,51 @@ class Candidate(unittest.TestCase):
                 rc.publish(Path("unused"), "unused")
             run.assert_not_called()
 
+    def test_missing_registry_login_stops_before_creating_draft(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(rc, "package_exists", return_value=False),
+            patch.object(rc, "check_release"),
+            patch.object(rc, "repo", return_value={"visibility": "private"}),
+            patch.object(rc, "output", return_value=b"index"),
+            patch.object(rc.subprocess, "run") as run,
+        ):
+            out = Path(tmp)
+            (out / "assets").mkdir()
+            run.return_value = subprocess.CompletedProcess([], 1, b"", b"no login")
+            with self.assertRaisesRegex(ValueError, "GHCR login"):
+                rc.publish(out, "unused")
+            run.assert_called_once_with(["skopeo", "login", "--get-login", "ghcr.io"],
+                                        capture_output=True)
+
+    def test_stage_before_push_and_check_remote_index_before_release(self):
+        for content in (b"index", b"unexpected"):
+            with (
+                self.subTest(content=content), tempfile.TemporaryDirectory() as tmp,
+                patch.object(rc, "package_exists", side_effect=[False, True]),
+                patch.object(rc, "check_release") as check_release,
+                patch.object(rc, "repo", return_value={"visibility": "private"}),
+                patch.object(rc, "output", return_value=content),
+                patch.object(rc.subprocess, "run") as run,
+            ):
+                out = Path(tmp)
+                (out / "assets").mkdir()
+                run.return_value = subprocess.CompletedProcess([], 0, b"user\n", b"")
+                digest = "sha256:" + rc.sha(b"index")
+                expected = [["skopeo", "login"], ["gh", "release"], ["skopeo", "copy"]]
+                if content == b"index":
+                    rc.publish(out, digest)
+                    expected.append(["gh", "release"])
+                    self.assertIn("--draft=false", run.call_args.args[0])
+                    check_release.assert_called_with(out / "assets", draft=False)
+                else:
+                    with self.assertRaisesRegex(ValueError, "registry digest"):
+                        rc.publish(out, digest)
+                    check_release.assert_called_once_with(out / "assets", draft=True)
+                self.assertEqual([c.args[0][:2] for c in run.call_args_list], expected)
+                self.assertIn("--draft", run.call_args_list[1].args[0])
+                self.assertIn("--preserve-digests", run.call_args_list[2].args[0])
+
     def test_release_requires_every_remote_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
