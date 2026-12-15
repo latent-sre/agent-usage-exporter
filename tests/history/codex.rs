@@ -768,19 +768,54 @@ fn malformed_fork_declaration_does_not_reuse_a_previous_session() {
     }
 }
 
-#[test]
-fn flat_output_does_not_hide_the_intervening_input_increment() {
-    let row = |second, input, output| {
-        json!({"type":"event_msg",
+fn input_output(second: u8, input: u64, output: u64) -> Value {
+    json!({"type":"event_msg",
         "timestamp":format!("2026-01-01T00:00:0{second}Z"),
         "payload":{"type":"token_count","info":{"total_token_usage":{
             "input_tokens":input,"output_tokens":output}}}})
-    };
+}
+
+#[test]
+fn flat_output_still_rejects_reused_input_in_both_orders() {
+    for (first, second) in [("head", "tail"), ("tail", "head")] {
+        for start in [110, 120, 130] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path();
+            segment(
+                root,
+                "head",
+                &[input_output(1, 100, 10), input_output(2, 120, 20)],
+            );
+            segment(
+                root,
+                "tail",
+                &[input_output(3, start, 20), input_output(4, start + 20, 30)],
+            );
+            run(root, &[], &["import", "--codex", first]);
+            run(
+                root,
+                &[],
+                &["import", "--codex", second, "--since", "2026-01-01"],
+            );
+            let report = run(root, &[], &["report"]);
+            let expected = if start == 110 { 30 } else { 60 };
+            assert_eq!(
+                report["total"]["tokens"], expected,
+                "{first} first, input {start}"
+            );
+            assert_eq!(report["conflicts"], u64::from(start == 110));
+            assert_eq!(run(root, &[], &["verify"])["tokens"], expected);
+        }
+    }
+}
+
+#[test]
+fn flat_output_does_not_hide_the_intervening_input_increment() {
     let rows = [
-        row(1, 100, 10),
-        row(2, 120, 20),
-        row(3, 130, 20),
-        row(4, 140, 30),
+        input_output(1, 100, 10),
+        input_output(2, 120, 20),
+        input_output(3, 130, 20),
+        input_output(4, 140, 30),
     ];
     for order in [None, Some([0, 1, 2]), Some([2, 1, 0]), Some([2, 0, 1])] {
         let tmp = tempdir().unwrap();
