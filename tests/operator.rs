@@ -8,7 +8,7 @@ use std::{
 };
 
 fn run(dir: &Path, args: &[&str]) -> Output {
-    let result = Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
+    let result = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
         .current_dir(dir)
         .args(args)
         .output()
@@ -72,7 +72,7 @@ async fn private_configuration_diagnostics_and_scrape() {
     fs::set_permissions(&credentials, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(result.status.success());
     let mut server = Process(
-        Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
+        Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
             .current_dir(dir.path())
             .args(["serve", config[0], config[1]])
             .stdout(Stdio::piped())
@@ -246,7 +246,7 @@ async fn fixed_scope_report_api_rejects_overrides_and_writes() {
     let db = root.join("history/ledger.sqlite");
     let before = fs::read(&db).unwrap();
     let mut server = Process(
-        Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
+        Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
             .current_dir(root)
             .args(base)
             .args(["--until", "2026-03-09"])

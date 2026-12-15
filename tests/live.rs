@@ -21,7 +21,7 @@ impl Drop for Server {
 }
 impl Server {
     fn start(dir: &Path, args: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
             .current_dir(dir)
             .args([
                 "serve",
@@ -429,7 +429,7 @@ async fn copies_replay_bad_data_and_private_state() {
     fs::write(&copy, "").unwrap();
     let server = Server::start(dir.path(), &["--claude", "a", "--claude", "b"]);
     server.expect(&[UP]).await;
-    let second = Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
+    let second = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
         .current_dir(dir.path())
         .args(["serve", "--state-dir", "state", "--claude", "PRIVATE"])
         .output()
@@ -1220,7 +1220,7 @@ async fn oversized_snapshot_is_distinct_from_queue_pressure() {
         .parse::<u64>()
         .unwrap();
     assert!(size > 64);
-    let schema = Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
+    let schema = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
         .arg("config-schema")
         .output()
         .unwrap();

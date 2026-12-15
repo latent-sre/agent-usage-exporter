@@ -12,7 +12,7 @@ use tempfile::tempdir;
 mod codex;
 
 fn command(root: &Path, store: &[&str], args: &[&str]) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
+    let output = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
         .current_dir(root)
         .args(args)
         .args(store)

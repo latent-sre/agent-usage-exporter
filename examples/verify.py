@@ -641,7 +641,7 @@ claude = ["claude"]
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", type=Path, default=HERE.parent / "target/release/ai-exporter")
+    parser.add_argument("--binary", type=Path, default=HERE.parent / "target/release/agent-usage-exporter")
     parser.add_argument("--grafana-home", type=Path, required=True)
     parser.add_argument("--alloy", action="store_true")
     parser.add_argument("--headless", action="store_true")

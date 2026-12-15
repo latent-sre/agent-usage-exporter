@@ -40,7 +40,7 @@ Prove local-only operation with outbound access disabled. For personal use, enab
 
 Source locations in Rust binaries can reveal the build user's home directory even after symbol stripping. Build from the checkout root so [Cargo configuration](.cargo/config.toml) loads the [compiler wrapper](ci/rustc-private) for both the application and its dependencies. It uses [Rust source path remapping](https://doc.rust-lang.org/rustc/remap-source-paths.html) for object files. Diagnostics and local development caches can retain the original paths. Keep those private.
 
-Run `./ci/check-paths target/release/ai-exporter` before installing a local release. The [Linux package job](ci/package-linux) runs the same check before archiving. It rejects known build roots and common home paths without printing a match. It then compares both packaged executables with the checked binary. If the check fails, examine compiler wrapper overrides and build flags, rebuild in a fresh target directory and repeat the check. Treat old archives as unchecked. This check only covers recognizable paths. Continue to check for credentials and private data separately.
+Run `./ci/check-paths target/release/agent-usage-exporter` before installing a local release. The [Linux package job](ci/package-linux) runs the same check before archiving. It rejects known build roots and common home paths without printing a match. It then compares both packaged executables with the checked binary. If the check fails, examine compiler wrapper overrides and build flags, rebuild in a fresh target directory and repeat the check. Treat old archives as unchecked. This check only covers recognizable paths. Continue to check for credentials and private data separately.
 
 ## Release tests
 

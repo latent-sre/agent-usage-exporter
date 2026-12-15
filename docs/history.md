@@ -11,11 +11,11 @@ umask 077
 mkdir -p sample/child
 printf '%s\n' '{"type":"assistant","timestamp":"2026-03-08T06:00:00Z","requestId":"R","message":{"id":"M","model":"demo","usage":{"input_tokens":400,"cache_read_input_tokens":600,"output_tokens":80}}}' > sample/one.jsonl
 cp sample/one.jsonl sample/child/copy.jsonl
-ai-exporter scan --claude-root sample
-ai-exporter import --claude-root sample
-ai-exporter import --claude-root sample
-ai-exporter report --zone America/Chicago --daily --since 2026-03-08 --until 2026-03-09 --format csv
-ai-exporter explain
+agent-usage-exporter scan --claude-root sample
+agent-usage-exporter import --claude-root sample
+agent-usage-exporter import --claude-root sample
+agent-usage-exporter report --zone America/Chicago --daily --since 2026-03-08 --until 2026-03-09 --format csv
+agent-usage-exporter explain
 ```
 
 Scan decodes two candidates without opening history. The first import accepts one event and records one repeat. The second reads zero new rows. The report covers the 23-hour spring transition and returns one event with 1,080 tokens. JSON is the default. The CSV uses only dates, fixed names and numeric columns. Date filters use half-open calendar intervals in the selected IANA zone, UTC by default. Undated events appear in all-time reports and are excluded from date-filtered totals. Check the unknown-time count and lifetime source exclusions separately. A token event can represent an aggregate interval. Never read event count as a request count across all sources.
@@ -39,8 +39,8 @@ Explain can identify a Claude sidechain from its explicit flag, a qualified Code
 `explain` samples up to 50 private references from the selection. Keep its output local. A bounded selection excludes undated conflicts, deletions and samples. The separate `unknown_time` count covers undated active usage. Source diagnostics in `source_lifetime` and `lifetime_reconciliation` span the entire import history. Repeated identities with different evidence at equal revision are excluded from totals. The correction command requires operator evidence. No transcript field can request a correction. Inspect the original date, before and after quantities and revision before repeating with `--apply`.
 
 ```sh
-ai-exporter correct --event "$EVENT" --revision 1 --output 90
-ai-exporter correct --event "$EVENT" --revision 1 --output 90 --apply
+agent-usage-exporter correct --event "$EVENT" --revision 1 --output 90
+agent-usage-exporter correct --event "$EVENT" --revision 1 --output 90 --apply
 ```
 
 For this example the original time bucket now holds 1,090. A stale revision cannot replace the correction. The output field means the recorded output class, preserving a separate reasoning component if present. A `--delete` revision permanently suppresses the event on replay. Earlier normalized evidence remains in the private revision log. This is logical suppression. It does not securely erase history or backups.
@@ -57,17 +57,17 @@ The v1 receipt binds account, delivery identity, sequence and a keyed digest cov
 
 ## Compatibility
 
-The [SQLx dependency trial](../trials/compatibility/README.md) informed the SQLite, PostgreSQL and Rustls features. Both drivers run the same SQLx 0.9.1 transactions via the runtime-selected driver. Jiff 1.1.1 supplies calendar conversions and a bundled time zone database for scratch images. The trust data license ships inside the binary and can be read with `ai-exporter trust-data-license`. The [license policy](../deny.toml) restricts additional permissions to the specific PostgreSQL TLS dependencies.
+The [SQLx dependency trial](../trials/compatibility/README.md) informed the SQLite, PostgreSQL and Rustls features. Both drivers run the same SQLx 0.9.1 transactions via the runtime-selected driver. Jiff 1.1.1 supplies calendar conversions and a bundled time zone database for scratch images. The trust data license ships inside the binary and can be read with `agent-usage-exporter trust-data-license`. The [license policy](../deny.toml) restricts additional permissions to the specific PostgreSQL TLS dependencies.
 
 ## Recovery commands
 
 Use the same scope and storage options on each invocation. Keep the verification digest private. It binds the selected account's ordered normalized revisions, current projection and reserved intervals. `verify` checks keyed fingerprints, linked pending records, event and revision counts and SQLite's quick check. It cannot infer missing files or identify records that never reached this store. A backup of local history covers **all** accounts in the directory, including anonymous data, local key, pending deliveries and checkpoints. Verification compares the selected scope. An external key file needs its own separate protected backup.
 
 ```sh
-ai-exporter verify
-ai-exporter backup --to saved
-ai-exporter restore --history-dir saved --to scratch
-ai-exporter verify --history-dir scratch
+agent-usage-exporter verify
+agent-usage-exporter backup --to saved
+agent-usage-exporter restore --history-dir saved --to scratch
+agent-usage-exporter verify --history-dir scratch
 ```
 
 Verification and backup reject missing revision links, a rolled-back winning revision, a cleared conflict between different payloads at the winning revision and a timestamp that differs from the authenticated payload. Suppression wins over any usage correction. Concurrent deletions select the highest deletion revision with the digest as a deterministic tie-breaker.
@@ -90,7 +90,7 @@ Unmapped models, absent event times, missing classes and total-only remainders c
 
 ## Private report endpoint
 
-Run `ai-exporter api --today --token-file report.token` with the appropriate historical storage flags, or choose `--since` and `--until` up to 31 days apart. Set `--zone` and `--prices` as for a CLI report. Use an independent random bearer in an owner-only file. The server listens at `127.0.0.1:9109` by default. The [OpenAPI description](openapi.json) is also available via `ai-exporter openapi`.
+Run `agent-usage-exporter api --today --token-file report.token` with the appropriate historical storage flags, or choose `--since` and `--until` up to 31 days apart. Set `--zone` and `--prices` as for a CLI report. Use an independent random bearer in an owner-only file. The server listens at `127.0.0.1:9109` by default. The [OpenAPI description](openapi.json) is also available via `agent-usage-exporter openapi`.
 
 The only data route is `GET /api/v1/usage/daily`. It uses the same aggregate JSON as `report --daily`, including usage, price coverage and pending counts. The operator selects one account and interval at startup. A token cannot override them. Query parameters, mutations and unrecognized credentials fail. No event samples are included. Requests have a five-second query deadline, a single query slot and a 512 KiB response ceiling. Use the CLI for larger ranges. A local writer can temporarily prevent a report from acquiring its lock. Keep this loopback endpoint private. It is independent of the live scrape and OTLP listeners.
 
