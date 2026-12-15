@@ -91,14 +91,15 @@ pub(super) enum Coverage {
 // boundary, the corresponding cumulative coordinates must agree. Between
 // boundaries they must remain monotonic.
 pub(super) fn inconsistent(a: &Span, b: &Span) -> bool {
-    fn disagrees(x: i64, y: i64, u: i64, v: i64, shared: bool) -> bool {
+    use std::cmp::Ordering;
+    fn disagrees(order: Ordering, u: i64, v: i64, shared: bool) -> bool {
         if u < 0 || v < 0 {
             return false;
         }
-        match x.cmp(&y) {
-            std::cmp::Ordering::Less => u > v,
-            std::cmp::Ordering::Equal => shared && u != v,
-            std::cmp::Ordering::Greater => u < v,
+        match order {
+            Ordering::Less => u > v,
+            Ordering::Equal => shared && u != v,
+            Ordering::Greater => u < v,
         }
     }
     coordinates(a).any(|(basis, lo, hi)| {
@@ -108,12 +109,22 @@ pub(super) fn inconsistent(a: &Span, b: &Span) -> bool {
         let shared = a.basis == 0
             || (a.start, a.end) == (b.start, b.end)
             || matches!((a.basis, basis), (1, 5) | (2, 3 | 4));
+        // For a component plateau the earlier end can precede the later
+        // start, but their other counters must never go backwards.
+        let end_to_start = |end: i64, start: i64| {
+            let order = end.cmp(&start);
+            if shared {
+                order
+            } else {
+                order.then(Ordering::Less)
+            }
+        };
         coordinates(b).any(|(other, start, end)| {
             basis == other
-                && (disagrees(a.start, b.start, lo, start, shared)
-                    || disagrees(a.end, b.end, hi, end, shared)
-                    || disagrees(a.end, b.start, hi, start, shared)
-                    || disagrees(a.start, b.end, lo, end, shared))
+                && (disagrees(a.start.cmp(&b.start), lo, start, shared)
+                    || disagrees(a.end.cmp(&b.end), hi, end, shared)
+                    || disagrees(end_to_start(a.end, b.start), hi, start, shared)
+                    || disagrees(end_to_start(b.end, a.start), end, lo, shared))
         })
     })
 }
