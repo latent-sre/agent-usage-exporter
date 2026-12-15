@@ -28,6 +28,21 @@ test "$(docker run --rm --network none --read-only localhost/agent-usage-exporte
 docker run --rm --network none --read-only --tmpfs /tmp:mode=1777,size=16m "$EXPORTER_IMAGE" demo
 docker run --rm --network none --read-only --user "$DEMO_UID:$DEMO_GID" \
     --mount "type=bind,source=$DEMO_DIR,target=/demo" "$EXPORTER_IMAGE" demo --directory /demo
+# Discover only the mounted synthetic roots. The only writable mount is the
+# operator profile. Keep the image unprivileged and disconnected.
+mkdir -m 700 "$work/profile" "$work/projects" "$work/sessions"
+touch "$work/projects/PRIVATE.jsonl"
+operator=(docker run --rm --network none --read-only --user "$DEMO_UID:$DEMO_GID"
+    --env HOME=/synthetic --workdir /profile
+    --mount "type=bind,source=$work/profile,target=/profile"
+    --mount "type=bind,source=$work/projects,target=/synthetic/.claude/projects,readonly"
+    --mount "type=bind,source=$work/sessions,target=/synthetic/.codex/sessions,readonly"
+    "$EXPORTER_IMAGE")
+report=$("${operator[@]}" discover --defaults)
+[[ $report == *"claude status=found files=1"* && $report == *"codex status=empty files=0"* &&
+   $report == *"agy status=missing"* && $report != *PRIVATE* ]]
+"${operator[@]}" init --watch claude --watch codex
+"${operator[@]}" doctor
 "${compose[@]}" --profile postgres config -q
 "${compose[@]}" up -d
 python3 examples/check-demo.py "$DEMO_DIR"

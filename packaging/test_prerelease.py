@@ -1,4 +1,6 @@
 """Private release guards. No provider credentials, signing identity or remote writes."""
+import contextlib
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -9,14 +11,102 @@ from unittest.mock import patch
 import prerelease as rc
 
 
+def tag_build(tag):
+    rev = "a" * 40
+    run = dict(event="push", head_branch=tag, path=rc.WORKFLOW, head_sha=rev,
+               head_repository={"full_name": rc.REPO}, status="completed", conclusion="success",
+               id=17, run_attempt=1)
+    return {"": {"full_name": rc.REPO, "visibility": "private"},
+            "/commits/main": {"sha": rev}, f"/commits/tags/{tag}": {"sha": rev},
+            "/actions/runs/17": run, "/actions/runs/17/artifacts": {"artifacts": []}}
+
+
 class Candidate(unittest.TestCase):
+    def test_candidate_signing_boundary(self):
+        for version, signed in [("0.1.0-rc.1", False), ("0.1.0-rc.2", False),
+                                ("0.2.0-rc.1", True), ("0.2.0-rc.10", True)]:
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                out = root / "out"
+                options = ["prerelease.py", "17", str(out)]
+                if signed:
+                    key = root / "key"
+                    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fixture",
+                                    "-f", key], check=True)
+                    signers = root / "signers"
+                    signers.write_text("release " + key.with_suffix(".pub").read_text())
+                    options += ["--key", str(key), "--signers", str(signers)]
+
+                def assemble(builds, directory, revision, run):
+                    assets = directory / "assets"
+                    assets.mkdir()
+                    (assets / "VERSION").write_text(version)
+                    (assets / "SHA256SUMS").write_text(f"{rc.sha(version.encode())}  VERSION\n")
+                    return "synthetic"
+
+                fixture = tag_build(f"v{version}")
+                log = io.StringIO()
+                with (
+                    patch.multiple(rc, VERSION=version, TAG=f"v{version}"),
+                    patch("sys.argv", options),
+                    patch.object(rc, "output", side_effect=[b"", b"a" * 40]),
+                    patch.object(rc, "repo", side_effect=lambda path="": fixture[path]),
+                    patch.object(rc, "fetch"),
+                    patch.object(rc, "assemble", side_effect=assemble),
+                    patch.object(rc, "publish") as publish,
+                    contextlib.redirect_stdout(log),
+                ):
+                    rc.main()
+                publish.assert_not_called()
+                self.assertEqual((out / "assets" / "SHA256SUMS.sig").exists(), signed)
+                status = "signed" if signed else "unsigned"
+                self.assertIn(f"for {status} candidate", log.getvalue())
+
+    @patch.multiple(rc, VERSION="0.1.0-rc.1", TAG="v0.1.0-rc.1")
+    def test_unsigned_candidate_still_checks_assets_before_publication(self):
+        def damaged(builds, directory, revision, run):
+            assets = directory / "assets"
+            assets.mkdir()
+            (assets / "VERSION").write_bytes(b"modified")
+            (assets / "SHA256SUMS").write_text(f"{rc.sha(b'original')}  VERSION\n")
+            return "synthetic"
+
+        fixture = tag_build(rc.TAG)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("sys.argv", ["prerelease.py", "17", str(Path(tmp) / "out"), "--publish"]),
+            patch.object(rc, "output", side_effect=[b"", b"a" * 40]),
+            patch.object(rc, "repo", side_effect=lambda path="": fixture[path]),
+            patch.object(rc, "fetch"),
+            patch.object(rc, "assemble", side_effect=damaged),
+            patch.object(rc, "publish") as publish,
+            self.assertRaises(subprocess.CalledProcessError) as failure,
+        ):
+            rc.main()
+        self.assertEqual(failure.exception.cmd[0], "sha256sum")
+        publish.assert_not_called()
+
+    @patch.multiple(rc, VERSION="0.2.0-rc.1", TAG="v0.2.0-rc.1")
+    def test_missing_signing_material_stops_before_network_or_publication(self):
+        for options in [[], ["--key", "key"], ["--signers", "signers"]]:
+            with (
+                self.subTest(options=options),
+                patch("sys.argv", ["prerelease.py", "17", "unused", "--publish", *options]),
+                patch.object(rc, "repo") as repo,
+                patch.object(rc, "publish") as publish,
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as failure,
+            ):
+                rc.main()
+            self.assertEqual(failure.exception.code, 2)
+            repo.assert_not_called()
+            publish.assert_not_called()
+
     @patch.multiple(rc, VERSION="0.1.0-rc.1", TAG="v0.1.0-rc.1")
     def test_only_matching_successful_private_tag_build(self):
-        rev = "a" * 40
-        run = dict(event="push", head_branch=rc.TAG, path=rc.WORKFLOW, head_sha=rev,
-                   head_repository={"full_name": rc.REPO}, status="completed", conclusion="success")
-        fixture = {"": {"full_name": rc.REPO, "visibility": "private"}, "/commits/main": {"sha": rev},
-                   f"/commits/tags/{rc.TAG}": {"sha": rev}}
+        fixture = tag_build(rc.TAG)
+        run = fixture["/actions/runs/17"]
+        rev = run["head_sha"]
         with patch.object(rc, "repo", side_effect=lambda path="": fixture[path]):
             rc.check_source(rev, run)
             for change in [dict(event="pull_request"), dict(head_branch="main"), dict(head_sha="b" * 40),
@@ -31,7 +121,7 @@ class Candidate(unittest.TestCase):
                 rc.check_source(rev, run)
 
     def test_reject_non_candidate_versions_before_remote_access(self):
-        for version in ("0.1.0", "0.1.0-dev", "0.2.0-rc.1"):
+        for version in ("0.1.0", "0.1.0-dev", "0.1.0-rc.0", "0.2.0", "0.3.0-rc.1"):
             with self.subTest(version=version), patch.object(rc, "VERSION", version), \
                     patch.object(rc, "repo") as repo:
                 with self.assertRaisesRegex(ValueError, "candidate"):
@@ -46,6 +136,51 @@ class Candidate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "non-private"):
                 rc.publish(Path("unused"), "unused")
             run.assert_not_called()
+
+    def test_missing_registry_login_stops_before_creating_draft(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(rc, "package_exists", return_value=False),
+            patch.object(rc, "check_release"),
+            patch.object(rc, "repo", return_value={"visibility": "private"}),
+            patch.object(rc, "output", return_value=b"index"),
+            patch.object(rc.subprocess, "run") as run,
+        ):
+            out = Path(tmp)
+            (out / "assets").mkdir()
+            run.return_value = subprocess.CompletedProcess([], 1, b"", b"no login")
+            with self.assertRaisesRegex(ValueError, "GHCR login"):
+                rc.publish(out, "unused")
+            run.assert_called_once_with(["skopeo", "login", "--get-login", "ghcr.io"],
+                                        capture_output=True)
+
+    def test_stage_before_push_and_check_remote_index_before_release(self):
+        for content in (b"index", b"unexpected"):
+            with (
+                self.subTest(content=content), tempfile.TemporaryDirectory() as tmp,
+                patch.object(rc, "package_exists", side_effect=[False, True]),
+                patch.object(rc, "check_release") as check_release,
+                patch.object(rc, "repo", return_value={"visibility": "private"}),
+                patch.object(rc, "output", return_value=content),
+                patch.object(rc.subprocess, "run") as run,
+            ):
+                out = Path(tmp)
+                (out / "assets").mkdir()
+                run.return_value = subprocess.CompletedProcess([], 0, b"user\n", b"")
+                digest = "sha256:" + rc.sha(b"index")
+                expected = [["skopeo", "login"], ["gh", "release"], ["skopeo", "copy"]]
+                if content == b"index":
+                    rc.publish(out, digest)
+                    expected.append(["gh", "release"])
+                    self.assertIn("--draft=false", run.call_args.args[0])
+                    check_release.assert_called_with(out / "assets", draft=False)
+                else:
+                    with self.assertRaisesRegex(ValueError, "registry digest"):
+                        rc.publish(out, digest)
+                    check_release.assert_called_once_with(out / "assets", draft=True)
+                self.assertEqual([c.args[0][:2] for c in run.call_args_list], expected)
+                self.assertIn("--draft", run.call_args_list[1].args[0])
+                self.assertIn("--preserve-digests", run.call_args_list[2].args[0])
 
     def test_release_requires_every_remote_digest(self):
         with tempfile.TemporaryDirectory() as tmp:

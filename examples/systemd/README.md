@@ -13,7 +13,7 @@ cargo build --locked --release
 python3 examples/systemd/check.py --offline-seconds 180
 ```
 
-The [exercise](check.py) verifies the unit and boot-target links in temporary storage. It runs the exporter in an isolated network and filesystem with a read-only synthetic watch root, private state, and a separate writable fixture path for the producer. The source becomes inaccessible while the process stays alive. Expect readiness 503, liveness 200, and a single +80 after restoring access despite duplicate rows. A forced process exit, one offline append and a restart must leave the live baseline at zero. The next 256 appends must add 20,480 live output tokens.
+The [exercise](check.py) verifies the unit and boot-target links in temporary storage. It discovers 375 matching files and two missing roots, previews and applies a Claude watch, and runs doctor. It runs the exporter in an isolated network and filesystem with a read-only synthetic watch root, private state, and a separate writable fixture path for the producer. The source becomes inaccessible while the process stays alive. Expect readiness 503, liveness 200, and a single +80 after restoring access despite duplicate rows. A forced process exit, one offline append and a restart must leave the live baseline at zero. The next 256 appends must add 20,480 live output tokens. Finally it restores and compares the exact original configuration.
 
 The probe prints CPU as a share of one core, process peak RSS and Linux `rchar`/`wchar` deltas for idle, outage and burst windows. The byte counts include socket and other system calls. Timing includes polling. The process runs directly under the harness. Actual system-manager sandboxing, logout and reboot require the host checks below.
 

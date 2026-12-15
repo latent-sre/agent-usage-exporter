@@ -1,4 +1,4 @@
-"""Promote an approved private tag build. Signing stays on the operator's machine."""
+"""Prepare a private tag build. v0.1.0 candidates are unsigned. Signing starts at v0.2.0-rc.1."""
 import argparse
 import hashlib
 import io
@@ -44,7 +44,7 @@ def repo(path=""):
 
 
 def check_source(revision, run):
-    require(re.fullmatch(r"0\.1\.0-rc\.[1-9][0-9]*", VERSION), "expected a v0.1 candidate")
+    require(re.fullmatch(r"0\.[12]\.0-rc\.[1-9][0-9]*", VERSION), "expected a v0.1 or v0.2 candidate")
     project = repo()
     require(project["full_name"] == REPO and project["visibility"] == "private",
             "private repository required")
@@ -144,7 +144,6 @@ def sign(assets, key, signers):
     subprocess.run(["ssh-keygen", "-Y", "verify", "-f", signers, "-I", "release",
                     "-n", NAMESPACE, "-s", assets / "SHA256SUMS.sig"],
                    input=(assets / "SHA256SUMS").read_bytes(), check=True)
-    subprocess.run(["sha256sum", "--check", "--strict", "SHA256SUMS"], cwd=assets, check=True)
 
 
 def package_exists():
@@ -171,7 +170,13 @@ def check_release(assets, draft):
 
 def publish(out, digest):
     remote = f"docker://{REGISTRY}"
-    if package_exists():
+    existing = package_exists()
+    # A first push has no remote tag list to check. Catch a missing login
+    # before staging a draft. Only the push can establish write access.
+    login = subprocess.run(["skopeo", "login", "--get-login", REGISTRY.split("/")[0]],
+                           capture_output=True)
+    require(login.returncode == 0 and login.stdout.strip(), "GHCR login required before publication")
+    if existing:
         require(VERSION not in json.loads(output("skopeo", "list-tags", remote))["Tags"],
                 "refusing to overwrite an existing image tag")
     # Stage as a draft first. A failed push must never announce a release.
@@ -193,16 +198,21 @@ def publish(out, digest):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    # Only this release line is exempt. The operator cannot override the
+    # policy for a later candidate by omitting a key or passing a switch.
+    signed = not re.fullmatch(r"0\.1\.0-rc\.[1-9][0-9]*", VERSION)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("run", type=int, help="successful tag workflow run ID")
     parser.add_argument("directory", type=Path, help="new private directory outside the repository")
-    parser.add_argument("--key", type=Path, required=True)
-    parser.add_argument("--signers", type=Path, required=True)
+    if signed:
+        parser.add_argument("--key", type=Path, required=True)
+        parser.add_argument("--signers", type=Path, required=True)
     parser.add_argument("--publish", action="store_true", help="write GHCR and GitHub prerelease")
     args = parser.parse_args()
     os.umask(0o077)
     require(not output("git", "status", "--porcelain"), "clean checkout required")
-    require(args.key.is_file() and args.signers.is_file(), "signing key and trusted signers required")
+    if signed:
+        require(args.key.is_file() and args.signers.is_file(), "signing key and trusted signers required")
     revision = output("git", "rev-parse", "HEAD").decode().strip()
     run = repo(f"/actions/runs/{args.run}")
     check_source(revision, run)
@@ -216,14 +226,18 @@ def main():
             (builds / arch).mkdir()
             fetch(builds / arch, arch, revision, artifacts)
         digest = assemble(builds, out, revision, run)
-    sign(out / "assets", args.key, args.signers)
+    assets = out / "assets"
+    if signed:
+        sign(assets, args.key, args.signers)
+    subprocess.run(["sha256sum", "--check", "--strict", "SHA256SUMS"], cwd=assets, check=True)
     if args.publish:
         latest = repo(f"/actions/runs/{args.run}")
         check_source(revision, latest)
         require(latest["run_attempt"] == run["run_attempt"], "workflow ran again during preparation")
         publish(out, digest)
     else:
-        print("Verified signed candidate. No release or registry writes.")
+        status = "signed" if signed else "unsigned"
+        print(f"Verified checksums for {status} candidate. No release or registry writes.")
 
 
 if __name__ == "__main__":

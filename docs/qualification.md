@@ -134,6 +134,20 @@ The packaged amd64 build passed the [synthetic stack](../examples/README.md) wit
 
 A temporary Ed25519 key signed the [release manifest](release.md) for these local builds. Verification passed, including an all-platform OCI copy between local layouts with the digest preserved. The signing tests reject a different key or modified manifest. A local rehearsal using simulated GitHub responses verified all 13 assets and the draft, image and prerelease sequence. No release key, real tag, remote registry write or GitHub release was used.
 
+### Signing deferred until v0.2.0 RC1
+
+The signing rehearsal above predates the [candidate signing policy](release.md). On 2026-12-15 UTC, local preparation used both Linux archives from the [verified main build](https://github.com/latent-sre/agent-usage-exporter/actions/runs/49475055149) at `54bea0d` with simulated tag metadata in disposable copies. All 12 unsigned assets passed verification, including the digest of the two-platform OCI index. The [release tests](../packaging/test_prerelease.py) checked unsigned v0.1.0 RC1 and RC2, required signing for v0.2.0 RC1 and RC10, and rejected a damaged unsigned asset before publication. The signed test cases used disposable keys. No tag or release was created.
+
+### RC1 installation and checkpoint upgrade
+
+On 2026-12-15 UTC the Linux build at `52637a1` used Rust 1.100.1. All 121 regular tests, 20 isolated PostgreSQL 18.7 tests and 11 release tests passed. The amd64 musl suite repeated the 121 regular tests. Both local Linux archives passed checksum, build-path, image-layer, SBOM and provenance checks. Clean extractions on amd64 and emulated arm64 each reported 32 events and 33,511 tokens. Local arm64 used Zig 0.14.1 and QEMU 10.2.1.
+
+With a synthetic home on amd64, strace showed [discovery](preview.md#find-and-select-session-directories) opening one JSONL file per agent read-only. It showed no transcript reads, provider settings access or network connections. The [operator tests](../tests/operator.rs) cover missing roots, an empty profile, nonstandard homes, symlink refusal, excluded archives, transcript layout and a changed service environment. In the [read-only mount exercise](../examples/systemd/check.py) the extracted executable discovered 375 synthetic files, previewed and applied a watch, counted a repeated +80 once after a five-second outage, restarted at zero and accepted +20,480 fresh output tokens. Rollback restored the original configuration byte for byte.
+
+The [upgrade exercise](../examples/README.md#restart-recovery) started with the downloaded [main build](https://github.com/latent-sre/agent-usage-exporter/actions/runs/49475055149) at `54bea0d`. The new amd64 executable passed doctor and resumed the same checkpoints. A separate run used the new executable on both sides of the restart. Both recovered 1,105 Claude, 37 Codex and 531 Antigravity tokens once, with zero live replay. A repeated fresh Claude request then added 1,105 live tokens once. The raw scrape, Prometheus 3.17.0, Grafana 13.4.0 queries and decoded OTLP/HTTP and gRPC outputs from Collector 0.167.0 agreed.
+
+The [release tool](../packaging/prerelease.py) verified 12 unsigned assets from those local archives using simulated tag metadata and artifact downloads. A local all-platform OCI copy preserved the recorded digest. Mocked publication tests check that missing registry login prevents draft creation and a digest mismatch blocks publication. The [release gate](roadmap.md#6-package-benchmark-and-qualify-upgrades) still requires a real approved tag, private promotion and clean installation from the two destinations.
+
 ## RC1 accounting review
 
 On 2026-12-15 UTC, synthetic cases against `6b98de7` exposed double credit for incomplete Codex forks, contradictory cache and reasoning breakdowns, an oversized replacement header, truncated import bounds, stale explicit-file appends and stale Antigravity reset times. The prerelease guard test also failed in a scratch checkout with version `0.1.0`. The [guard tests](../packaging/test_prerelease.py) now use a fixed candidate and independently reject stable and development versions.

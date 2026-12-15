@@ -156,12 +156,21 @@ pub struct Access {
     pub receiver: Option<Bearer>,
 }
 
-pub fn init(path: &Path, inputs: Inputs) -> Check<()> {
-    let settings = Serve {
+pub fn init(path: &Path, inputs: Inputs, watch: Vec<Agent>) -> Check<()> {
+    let mut settings = Serve {
         inputs,
         ..Serve::default()
     };
+    if !watch.is_empty() {
+        for agent in watch {
+            settings.watch.select_default(agent)?;
+        }
+        settings.validate()?;
+    }
     let contents = toml::to_string_pretty(&settings).map_err(|_| "Cannot encode configuration.")?;
+    if contents.len() > 65536 {
+        return Err("Configuration exceeds 64 KiB.");
+    }
     let mut out = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -346,18 +355,11 @@ impl Serve {
             ok &= valid;
         }
         for (agent, path) in self.watch.selected() {
-            match crate::watch::enumerate(agent, path) {
-                Ok(files) => {
-                    let readable = files.iter().all(|(_, path, _)| reader::open(path).is_ok());
-                    println!(
-                        "{} root readable={readable} files={}",
-                        agent.name(),
-                        files.len()
-                    );
-                    ok &= readable;
-                }
-                Err(_) => {
-                    println!("{} root readable=false", agent.name());
+            let check = crate::watch::inspect(agent, path);
+            match check {
+                Ok(count) => println!("{} root readable=true files={count}", agent.name()),
+                Err(status) => {
+                    println!("{} root readable=false status={status}", agent.name());
                     ok = false;
                 }
             }
@@ -395,10 +397,13 @@ pub struct Configure {
     /// Passive input file relative to the configuration directory.
     #[arg(
         long,
-        required_unless_present = "rollback",
+        required_unless_present_any = ["rollback", "watch"],
         conflicts_with = "rollback"
     )]
     source: Option<PathBuf>,
+    /// Follow the standard session directory for this agent.
+    #[arg(long, conflicts_with_all = ["source", "conversation", "rollback"])]
+    watch: bool,
     /// Local conversation alias for an interactive agy source.
     #[arg(long, conflicts_with = "rollback")]
     conversation: Option<String>,
@@ -451,27 +456,31 @@ impl Configure {
             let _: Serve = toml::from_str(&previous.original)?;
             previous.original
         } else {
-            let source = self.source.ok_or("source required")?;
-            reader::open(&parent.join(&source))?;
             if current.receiver_token_file.is_some()
                 && current.native_mapping.unwrap_or_default().agent() == self.agent
             {
                 return Err("native writer selected".into());
             }
-            if self.conversation.is_some() != (self.agent == Agent::Agy) {
-                return Err("check conversation".into());
-            }
-            match self.agent {
-                Agent::Claude => {
-                    if current.inputs.claude.contains(&source) {
-                        return Err("already selected".into());
-                    }
-                    current.inputs.claude.push(source)
+            if self.watch {
+                current.watch.select_default(self.agent)?;
+            } else {
+                let source = self.source.ok_or("source required")?;
+                reader::open(&parent.join(&source))?;
+                if self.conversation.is_some() != (self.agent == Agent::Agy) {
+                    return Err("check conversation".into());
                 }
-                Agent::Codex => current.inputs.codex = Some(source),
-                Agent::Agy => {
-                    current.inputs.agy = Some(source);
-                    current.inputs.conversation = self.conversation;
+                match self.agent {
+                    Agent::Claude => {
+                        if current.inputs.claude.contains(&source) {
+                            return Err("already selected".into());
+                        }
+                        current.inputs.claude.push(source)
+                    }
+                    Agent::Codex => current.inputs.codex = Some(source),
+                    Agent::Agy => {
+                        current.inputs.agy = Some(source);
+                        current.inputs.conversation = self.conversation;
+                    }
                 }
             }
             let text = toml::to_string_pretty(&current)?;

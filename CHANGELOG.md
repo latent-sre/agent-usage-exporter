@@ -4,6 +4,8 @@
 
 Agent Usage Exporter reports coding agent usage locally and exports it to Prometheus, Grafana and OTLP collectors. Linux amd64 and arm64 are the initial binary and container targets.
 
+This private v0.1.0 candidate uses an unsigned SHA-256 manifest. Follow the [verification instructions](docs/release.md#unsigned-v010-candidates). Release signing starts at `v0.2.0-rc.1`.
+
 ### Included
 
 - Incremental Claude Code, Codex and Antigravity CLI readers with private checkpoints, duplicate suppression and separate recovery counters.
@@ -18,6 +20,8 @@ Agent Usage Exporter reports coding agent usage locally and exports it to Promet
 - Dated appends must follow startup at subsecond precision. Account switch bounds require whole seconds. Antigravity drops a previous reset when a reported balance omits both reset fields.
 
 ### Installation change
+
+[Discovery](docs/preview.md#find-and-select-session-directories) can preview readable session directories. Choose agents explicitly with `init --watch` or add one to an existing profile with `configure --watch`. Existing profiles need no edits.
 
 The executable is now `agent-usage-exporter`. Linux archives and images include `ai-exporter` as a relative link for existing installations. Extract the whole archive. For Cargo builds or single-file installs, update the command or install the new executable at the previous path. Keep existing state and profile locations.
 
