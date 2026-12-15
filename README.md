@@ -6,7 +6,7 @@ A local-first Rust application for understanding what AI coding agents consume, 
 
 Build from source with `cargo build --locked --release`. Run `target/release/agent-usage-exporter demo` for a login-free first run. Private Linux packages also provide `ai-exporter` as a relative link to the same executable. Keep both names together for existing service definitions and status lines. The [synthetic month](examples/README.md#try-the-synthetic-month) also supports a retained private dataset for reports and a live dashboard.
 
-See [private release verification and installation](docs/release.md) for signed Linux archives, Docker images, SBOMs and upgrade guidance.
+See [private release verification and installation](docs/release.md) for Linux archives, Docker images, SBOMs and upgrade guidance. Private v0.1.0 candidates use unsigned checksums. Signing starts at `v0.2.0-rc.1`.
 
 ## First milestone — see real usage in Grafana
 
