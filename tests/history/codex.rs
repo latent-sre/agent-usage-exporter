@@ -1357,3 +1357,31 @@ fn suppression_cannot_reserve_a_conflicting_tail_on_an_enriched_peer() {
         }
     }
 }
+
+#[test]
+fn sparse_subtotals_cannot_outgrow_total_or_move_the_baseline() {
+    for field in ["cached_input_tokens", "reasoning_output_tokens"] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let row = |second, total, sub| {
+            let mut r = point(second, total);
+            let counts = &mut r["payload"]["info"]["total_token_usage"];
+            counts["output_tokens"] = Value::Null;
+            counts[field] = json!(sub);
+            r
+        };
+        segment(root, "session", &[row(1, 100, 0), row(2, 110, 20)]);
+        let result = run(root, &[], &["import", "--codex", "session"]);
+        assert_eq!(result["accepted"], 0);
+        assert_eq!(result["ambiguous"], 1);
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("session"))
+            .unwrap();
+        writeln!(file, "{}", row(3, 110, 10)).unwrap();
+        let next = run(root, &[], &["import", "--codex", "session"]);
+        assert_eq!(next["accepted"], 1);
+        assert_eq!(run(root, &[], &["verify"])["tokens"], 10);
+    }
+}

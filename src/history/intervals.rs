@@ -118,11 +118,7 @@ pub(super) enum Coverage {
 // operands give no evidence. Derived fields never become reservation keys.
 fn bounds(span: &Span) -> [(i64, i64); 8] {
     let mut fields = [(-1, -1); 8];
-    for (basis, start, end) in coordinates(span) {
-        if let Some(field) = fields.get_mut(basis as usize) {
-            *field = (start, end);
-        }
-    }
+    fields[..6].copy_from_slice(&span.endpoints());
     let residual = |parent: i64, part: i64| {
         if parent >= part && part >= 0 {
             parent - part
@@ -210,35 +206,9 @@ pub(super) fn merge_span(a: &Span, b: &Span) -> Option<Span> {
         }
     }
     span.comparable.sort_unstable_by_key(|c| c.0);
-    let fields = bounds(&span);
-    // Validate both combined snapshots and the increment. Two sparse
-    // observations can each fit the total while their union exceeds it.
-    let fits =
-        |total: i64, input: i64, output: i64| total < 0 || input.max(0) <= total - output.max(0);
-    let delta = |(a, b): (i64, i64)| if a < 0 || b < 0 { -1 } else { b - a };
-    let (total, output, input, cached, reasoning) =
-        (fields[0], fields[1], fields[2], fields[3], fields[5]);
-    // A known subtotal supplies a lower bound even when its parent is missing.
-    if !fits(total.0, input.0.max(cached.0), output.0.max(reasoning.0))
-        || !fits(total.1, input.1.max(cached.1), output.1.max(reasoning.1))
-        || !fits(
-            delta(total),
-            delta(input).max(delta(cached)),
-            delta(output).max(delta(reasoning)),
-        )
-    {
-        return None;
-    }
-    for (parent, part) in [(2, 3), (1, 5)] {
-        let (lo, hi) = fields[parent];
-        let (start, end) = fields[part];
-        if exceeds(start, lo) || exceeds(end, hi) {
-            return None;
-        }
-    }
-    if fields.into_iter().any(|(lo, hi)| exceeds(lo, hi)) {
-        return None;
-    }
+    // A union of two valid sparse readings can itself be impossible.
+    // Apply the same snapshot and delta validation as ordinary ingestion.
+    span.validate().ok()?;
     Some(span)
 }
 
