@@ -12,6 +12,11 @@ Agent Usage Exporter reports coding agent usage locally and exports it to Promet
 - Local SQLite history, PostgreSQL and hybrid delivery, scoped reports, offline price estimates and a synthetic demo. See [first use](docs/preview.md) and [history](docs/history.md).
 - [Grafana provisioning, Compose lab and alert examples](examples/README.md) and [systemd templates](examples/systemd/README.md).
 
+### Accounting safeguards
+
+- Codex excludes unresolved forks and cancels first-response inference after unknown oversized rows. [History reconciliation](docs/history.md) checks adjoining cache and reasoning counts, including across independent replicas.
+- Dated appends must follow startup at subsecond precision. Account switch bounds require whole seconds. Antigravity drops a previous reset when a reported balance omits both reset fields.
+
 ### Installation change
 
 The executable is now `agent-usage-exporter`. Linux archives and images include `ai-exporter` as a relative link for existing installations. Extract the whole archive. For Cargo builds or single-file installs, update the command or install the new executable at the previous path. Keep existing state and profile locations.

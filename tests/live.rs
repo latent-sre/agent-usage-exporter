@@ -515,10 +515,10 @@ async fn codex_inheritance_and_restart() {
     server
         .expect(&[
             expected,
-            // A changed session header and two inherited totals (120 and 200).
-            r#"ai_collector_accounting_discrepancies_total{agent="codex"} 3"#,
+            // A changed session, its inherited model context and two totals (120 and 200).
+            r#"ai_collector_accounting_discrepancies_total{agent="codex"} 4"#,
             r#"ai_collector_accounting_exclusions_total{agent="codex",reason="session_mismatch"} 1"#,
-            r#"ai_collector_accounting_exclusions_total{agent="codex",reason="ambiguous_inheritance"} 2"#,
+            r#"ai_collector_accounting_exclusions_total{agent="codex",reason="ambiguous_inheritance"} 3"#,
         ])
         .await;
 }
@@ -1671,7 +1671,11 @@ async fn late_rows_never_turn_back_freshness_and_unknown_time_stays_absent() {
     assert!(!body.contains("ai_collector_last_event_timestamp_seconds"));
     let t = OffsetDateTime::now_utc().unix_timestamp();
     let mut rows = String::new();
-    for (id, seconds) in [("later", t + 2), ("earlier", t), ("old", t - 86400 * 90)] {
+    for (id, seconds) in [
+        ("later", t + 2),
+        ("earlier", t + 1),
+        ("old", t - 86400 * 90),
+    ] {
         let stamp = OffsetDateTime::from_unix_timestamp(seconds)
             .unwrap()
             .format(&Rfc3339)

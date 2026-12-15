@@ -3,8 +3,13 @@ use super::{AnyConnection, Fact, Result, hex};
 use crate::tokens::Span;
 use tokio_stream::StreamExt;
 
-fn ranges(span: &Span) -> impl Iterator<Item = (i64, i64, i64)> + '_ {
+fn coordinates(span: &Span) -> impl Iterator<Item = (i64, i64, i64)> + '_ {
     std::iter::once((span.basis, span.start, span.end)).chain(span.comparable.iter().copied())
+}
+
+// A common subtotal or stationary field cannot prove two copies are disjoint.
+fn ranges(span: &Span) -> impl Iterator<Item = (i64, i64, i64)> + '_ {
+    coordinates(span).filter(|&(basis, start, end)| basis <= 2 && start >= 0 && end > start)
 }
 
 fn reservation<'a>(fact: &'a Fact, span: &Span, bounds: (i64, i64, i64)) -> Option<&'a Span> {
@@ -85,22 +90,62 @@ pub(super) enum Coverage {
 // Adjacent copies may split or combine observations. At every shared
 // boundary, the corresponding cumulative coordinates must agree. Between
 // boundaries they must remain monotonic.
-fn inconsistent(a: &Span, b: &Span) -> bool {
+pub(super) fn inconsistent(a: &Span, b: &Span) -> bool {
     fn disagrees(x: i64, y: i64, u: i64, v: i64) -> bool {
+        if u < 0 || v < 0 {
+            return false;
+        }
         match x.cmp(&y) {
             std::cmp::Ordering::Less => u > v,
             std::cmp::Ordering::Equal => u != v,
             std::cmp::Ordering::Greater => u < v,
         }
     }
-    ranges(a).any(|(basis, lo, hi)| {
-        ranges(b).any(|(other, start, end)| {
+    coordinates(a).any(|(basis, lo, hi)| {
+        coordinates(b).any(|(other, start, end)| {
             basis == other
                 && (disagrees(a.start, b.start, lo, start)
                     || disagrees(a.end, b.end, hi, end)
-                    || (a.end == b.start && hi != start))
+                    || disagrees(a.end, b.start, hi, start)
+                    || disagrees(a.start, b.end, lo, end))
         })
     })
+}
+
+// Independent import windows and offline writers have separate checkpoints.
+// Their first shared view of a boundary can be the reservation transaction.
+// Guards are disjoint and indexed by finish, so at most two rows can touch.
+pub(super) async fn adjacent_conflict(
+    db: &mut AnyConnection,
+    scope: &str,
+    span: &Span,
+) -> Result<bool> {
+    if span.comparable.is_empty() {
+        return Ok(false);
+    }
+    let neighbors: Vec<(i64, i64, String)> = sqlx::query_as(
+        "SELECT s.begin_at,s.finish,e.payload FROM aue_spans s
+         JOIN aue_events e ON e.scope=s.scope AND e.event_id=s.event_id
+         WHERE s.scope=$1 AND s.session_id=$2 AND s.basis=$3 AND s.finish>=$4
+         ORDER BY s.finish LIMIT 2",
+    )
+    .bind(scope)
+    .bind(hex(span.session))
+    .bind(span.basis)
+    .bind(span.start)
+    .fetch_all(db)
+    .await?;
+    for (start, end, payload) in neighbors {
+        if end == span.start || start == span.end {
+            let fact: Fact = serde_json::from_str(&payload)?;
+            if reservation(&fact, span, (span.basis, start, end))
+                .is_some_and(|other| inconsistent(span, other))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 // Follow consecutive reservations by their indexed right endpoints. A

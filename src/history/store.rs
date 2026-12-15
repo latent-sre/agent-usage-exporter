@@ -446,14 +446,14 @@ impl Writer<'_> {
                         // A retry can lack the receiving peer's extra evidence.
                         canonical.retained = prior.retained;
                     }
-                    // Older peers sent only the primary interval. Missing
-                    // secondary coordinates alone are not a conflict. Match
-                    // the original encoding without relaxing any usage checks.
+                    // Older peers may lack secondary coordinates, including
+                    // subtotals. Preserve the first encoding only when all
+                    // shared coordinates agree. Usage is still fingerprinted.
                     if revision == rev
                         && let (Some(old), Some(new)) = (&prior.span, &mut canonical.span)
-                        && (old.comparable.is_empty() || new.comparable.is_empty())
                         && (old.session, old.basis, old.start, old.end)
                             == (new.session, new.basis, new.start, new.end)
+                        && !intervals::inconsistent(old, new)
                     {
                         new.comparable.clone_from(&old.comparable);
                     }
@@ -509,11 +509,12 @@ impl Writer<'_> {
             }
         };
         // Different machines can observe different intermediate totals. Keep
-        // already credited intervals and quarantine any intersecting new one.
+        // prior credits and quarantine overlapping or contradictory usage.
         if let Some(span) = &fact.span
             && matches!(result, Applied::New | Applied::Revised)
             && !fact.deleted
-            && !reserve(db, self.scope, id, span).await?
+            && (intervals::adjacent_conflict(db, self.scope, span).await?
+                || !reserve(db, self.scope, id, span).await?)
         {
             sqlx::query("UPDATE aue_events SET conflicted=1 WHERE scope=$1 AND event_id=$2")
                 .bind(self.scope)

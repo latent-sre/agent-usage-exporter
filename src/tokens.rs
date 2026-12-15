@@ -262,8 +262,9 @@ pub struct Span {
     pub basis: i64,
     pub start: i64,
     pub end: i64,
-    // The same increment can be represented by a different cumulative
-    // field on another replica. Only store endpoints, never raw rows.
+    // Numeric triples preserve the existing receipt encoding. A missing
+    // endpoint is -1, outside the valid counter range. Only the first three
+    // fields can establish an interval, but all six can contradict a join.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub comparable: Vec<(i64, i64, i64)>,
     // Import hint only. The stored fact must match the same forward delta.
@@ -308,33 +309,51 @@ impl Totals {
     }
 
     pub fn span(self, old: Self, session: Key) -> Option<Span> {
-        let mut ranges = [
+        let fields = [
             (0, old.total_tokens, self.total_tokens),
             (1, old.output_tokens, self.output_tokens),
             (2, old.input_tokens, self.input_tokens),
-        ]
-        .into_iter()
-        .filter_map(|(basis, prior, current)| {
+            (3, old.cached_input_tokens, self.cached_input_tokens),
+            (
+                4,
+                old.cache_write_input_tokens,
+                self.cache_write_input_tokens,
+            ),
+            (5, old.reasoning_output_tokens, self.reasoning_output_tokens),
+        ];
+        let (basis, start, end) = fields[..3].iter().find_map(|&(basis, prior, current)| {
             let (start, end) = prior.zip(current)?;
             (end > start).then_some((basis, i64::try_from(start).ok()?, i64::try_from(end).ok()?))
-        });
-        let (basis, start, end) = ranges.next()?;
+        })?;
+        let coordinate = |n: Option<u64>| n.and_then(|v| i64::try_from(v).ok()).unwrap_or(-1);
+        let comparable = fields
+            .into_iter()
+            .filter(|(field, a, b)| *field != basis && (a.is_some() || b.is_some()))
+            .map(|(field, a, b)| (field, coordinate(a), coordinate(b)))
+            .collect();
         Some(Span {
             session,
             basis,
             start,
             end,
-            comparable: ranges.collect(),
+            comparable,
             recovered: false,
         })
     }
 
     pub fn validate(self) -> Result<(), Failure> {
         // Every credit must fit the signed SQLite and PostgreSQL guard keys.
-        if [self.input_tokens, self.output_tokens, self.total_tokens]
-            .into_iter()
-            .flatten()
-            .any(|n| n > i64::MAX as u64)
+        if [
+            self.input_tokens,
+            self.output_tokens,
+            self.total_tokens,
+            self.cached_input_tokens,
+            self.cache_write_input_tokens,
+            self.reasoning_output_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|n| n > i64::MAX as u64)
         {
             return Err(Failure::Excluded(Exclusion::InvalidTotal));
         }
@@ -370,6 +389,16 @@ impl Totals {
         let output = delta(old.output_tokens, self.output_tokens)?;
         let reasoning = delta(old.reasoning_output_tokens, self.reasoning_output_tokens)?;
         let reported = delta(old.total_tokens, self.total_tokens)?;
+        // A second copy can disagree only on a subtotal at the same total.
+        // Do not let it silently move the next interval's starting point.
+        if reported == Some(0)
+            && [cached, writes, reasoning]
+                .into_iter()
+                .flatten()
+                .any(|n| n > 0)
+        {
+            return Err(Failure::Excluded(Exclusion::InvalidTotal));
+        }
         // Nonzero cache writes have no verified subdivision in this mapping.
         let reads = if writes.is_some_and(|w| w > 0)
             || (writes.is_none() && self.cache_write_input_tokens.unwrap_or(0) > 0)

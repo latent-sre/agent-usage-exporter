@@ -285,6 +285,8 @@ impl Source {
             if c.skip || line.len() > LIMIT {
                 c.skip = false;
                 if !std::mem::take(&mut c.skip_content) {
+                    // A skipped envelope can hide an intervening session header.
+                    c.context.cancel_pending_root();
                     batch.huge += 1;
                 }
                 continue;
@@ -299,13 +301,11 @@ impl Source {
                 if live_cutoff.is_some_and(|limit| t > limit) {
                     return false;
                 }
-                // Re-read fractional seconds only at the watch boundary.
+                // Re-read fractional seconds only within the startup second.
                 let start = self.started.unix_timestamp();
                 t > start
                     || t == start
-                        && (self.watched.is_none()
-                            || crate::provider::observed(line)
-                                .is_some_and(|stamp| stamp > self.started))
+                        && crate::provider::observed(line).is_some_and(|stamp| stamp > self.started)
             };
             if quota_enabled && self.agent == Agent::Codex && quota::present(line, &c.context) {
                 let historical = self.watched.is_some() && prefix;
@@ -573,7 +573,7 @@ impl Source {
 }
 
 #[test]
-fn watched_prefix_distinguishes_observations_in_the_startup_second() {
+fn watched_and_explicit_sources_check_fractional_startup_boundary() {
     use time::{OffsetDateTime, format_description::well_known::Rfc3339};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log");
@@ -582,19 +582,27 @@ fn watched_prefix_distinguishes_observations_in_the_startup_second() {
         rows.push_str(&format!(r#"{{"type":"assistant","requestId":"{id}","timestamp":"2026-03-08T00:00:00{suffix}Z","message":{{"id":"m","usage":{{"output_tokens":80}}}}}}
 "#));
     }
-    std::fs::write(&path, rows).unwrap();
     let secret = [0; 32];
-    let mut source = Source::new(Agent::Claude, path, "", &secret);
-    source.watch(Some(
-        OffsetDateTime::parse("2026-03-08T00:00:00.500Z", &Rfc3339).unwrap(),
-    ));
-    let (_, batch, _) = source
-        .read(&secret, ReadMode::Live { quota: false })
-        .unwrap();
-    let credited: Vec<_> = batch
-        .usage
-        .iter()
-        .map(|(_, credit)| *credit == Credit::Live)
-        .collect();
-    assert_eq!(credited, [false, false, false, true]);
+    let start = OffsetDateTime::parse("2026-03-08T00:00:00.500Z", &Rfc3339).unwrap();
+    let mode = || ReadMode::Live { quota: false };
+    for watched in [true, false] {
+        let mut source = Source::new(Agent::Claude, path.clone(), "", &secret);
+        if watched {
+            source.watch(Some(start));
+        } else {
+            // An explicit file must be baselined before the append.
+            std::fs::write(&path, "").unwrap();
+            source.started = start;
+            let (cursor, _, _) = source.read(&secret, mode()).unwrap();
+            source.resume(cursor);
+        }
+        std::fs::write(&path, &rows).unwrap();
+        let (_, batch, _) = source.read(&secret, mode()).unwrap();
+        let credited: Vec<_> = batch
+            .usage
+            .iter()
+            .map(|(_, credit)| *credit == Credit::Live)
+            .collect();
+        assert_eq!(credited, [false, false, false, true], "watched={watched}");
+    }
 }

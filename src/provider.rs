@@ -270,16 +270,18 @@ pub fn observed(row: &[u8]) -> Option<OffsetDateTime> {
 impl Context {
     // A fork header occupies the cutoff ordinal. A subagent's first own
     // record is at its boundary, so that boundary is inclusive.
-    fn owns_ordinal(&self, ordinal: Option<u64>) -> bool {
-        self.child_after
-            .is_none_or(|end| ordinal.is_some_and(|n| n > end))
+    pub fn owns_record(&self, ordinal: Option<u64>) -> bool {
+        !self.fork
+            && self
+                .child_after
+                .is_none_or(|end| ordinal.is_some_and(|n| n > end))
             && self
                 .subagent_start
                 .is_none_or(|start| ordinal.is_some_and(|n| n >= start))
     }
 
-    pub fn allows_quota(&self, ordinal: Option<u64>) -> bool {
-        !self.fork && self.owns_ordinal(ordinal)
+    pub fn cancel_pending_root(&mut self) {
+        self.root_started = None;
     }
 
     pub fn resume_history(&mut self, latest: Baseline) {
@@ -307,18 +309,31 @@ impl Context {
         }
         // A malformed envelope (e.g. a numeric timestamp) can hide a
         // repeated session header before we can even inspect its kind.
-        let header: Header = decode(row).inspect_err(|_| self.root_started = None)?;
-        if agent == Agent::Codex && header.kind == "session_meta" {
-            // A second header may change the inherited history before the
-            // first snapshot, even if its timestamp or payload fails validation.
-            self.root_started = None;
+        let header: Header = decode(row).inspect_err(|_| {
+            self.cancel_pending_root();
+            #[derive(Deserialize)]
+            struct Kind {
+                r#type: String,
+            }
+            if agent == Agent::Codex
+                && decode::<Kind>(row).is_ok_and(|h| h.r#type == "session_meta")
+            {
+                self.fork = true;
+            }
+        })?;
+        let session_header = agent == Agent::Codex && header.kind == "session_meta";
+        if session_header {
+            self.cancel_pending_root();
         }
         let observed = header
             .timestamp
             .or(header.created_at)
             .map(|s| OffsetDateTime::parse(&s, &Rfc3339))
             .transpose()
-            .map_err(|_| Failure::Invalid)?;
+            .map_err(|_| {
+                self.fork |= session_header;
+                Failure::Invalid
+            })?;
         let time = observed.map(|t| t.unix_timestamp());
         let usage = match (agent, header.kind.as_str()) {
             (Agent::Claude, "assistant") => {
@@ -365,7 +380,11 @@ impl Context {
                 }
             }
             (Agent::Codex, "session_meta" | "turn_context" | "event_msg") => {
-                return self.codex(secret, row, &header.kind, observed, live_cutoff);
+                // An invalid replacement header cannot leave the old session
+                // eligible to claim its successor's usage or quota.
+                return self
+                    .codex(secret, row, &header.kind, observed, live_cutoff)
+                    .inspect_err(|_| self.fork |= session_header);
             }
             _ => return Ok(Record::Ignore),
         };
@@ -373,9 +392,6 @@ impl Context {
     }
 
     fn codex_session(&self) -> Result<Key, Failure> {
-        if self.fork {
-            return Err(Failure::Excluded(Exclusion::AmbiguousInheritance));
-        }
         self.session
             .ok_or(Failure::Excluded(Exclusion::MissingIdentity))
     }
@@ -432,7 +448,7 @@ impl Context {
         {
             return Ok(Record::Ignore);
         }
-        if kind != "session_meta" && !self.owns_ordinal(ordinal) {
+        if kind != "session_meta" && !self.owns_record(ordinal) {
             return Err(Failure::Excluded(Exclusion::AmbiguousInheritance));
         }
         match kind {
@@ -440,15 +456,18 @@ impl Context {
                 let id = identity(p.id.as_deref())
                     .ok_or(Failure::Excluded(Exclusion::MissingIdentity))?;
                 let session = key(secret, &[b"codex", id]);
+                // Any part of a fork declaration requires a verified boundary,
+                // including when the parent identifier itself is missing.
+                let fork_evidence = p.forked_from_id.is_some()
+                    || p.forked_from_ordinal_exclusive.is_some()
+                    || p.history_base.is_some()
+                    || p.attached_thread.unwrap_or(false);
                 let root = ordinal == Some(0)
                     && p.history_mode.as_deref() == Some("paginated")
                     && p.session_id.as_deref() == p.id.as_deref()
-                    && p.forked_from_id.is_none()
-                    && p.forked_from_ordinal_exclusive.is_none()
-                    && p.history_base.is_none()
+                    && !fork_evidence
                     && p.subagent_history_start_ordinal.is_none()
-                    && p.parent_thread_id.is_none()
-                    && !p.attached_thread.unwrap_or(false);
+                    && p.parent_thread_id.is_none();
                 if self.session.is_some() && self.session != Some(session) {
                     self.fork = true;
                     return Err(Failure::Excluded(Exclusion::SessionMismatch));
@@ -471,7 +490,7 @@ impl Context {
                     }
                     _ => None,
                 };
-                let unresolved = p.forked_from_id.is_some() && child_after.is_none();
+                let unresolved = fork_evidence && child_after.is_none();
                 if self.session != Some(session) {
                     *self = Self {
                         session: Some(session),
@@ -487,10 +506,7 @@ impl Context {
                     return Ok(Record::SessionStart {
                         time,
                         version: self.version.clone(),
-                        start: p
-                            .forked_from_id
-                            .is_none()
-                            .then(|| key(secret, &[b"session-start", &session])),
+                        start: (!fork_evidence).then(|| key(secret, &[b"session-start", &session])),
                     });
                 }
                 self.fork |= unresolved

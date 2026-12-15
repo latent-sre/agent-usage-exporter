@@ -237,3 +237,29 @@ async fn elapsed_resets_withdraw_only_the_affected_balances() {
     );
     Server::start(root, &args).expect(&expected).await;
 }
+
+#[tokio::test]
+async fn missing_reset_replaces_known_deadline_once_at_unchanged_balance() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("steps"), "").unwrap();
+    let path = root.join("limits/agy-quota.json");
+    let no_reset = json!({"3p-5h":{"remaining_fraction":1.0}});
+    for countdown in [120, 0] {
+        capture(
+            root,
+            json!({"3p-5h":{"remaining_fraction":1.0,"reset_in_seconds":countdown}}),
+            true,
+        );
+        capture(root, no_reset.clone(), true);
+        let saved = fs::read(&path).unwrap();
+        capture(root, no_reset.clone(), true);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        let server = Server::start(
+            root,
+            &["--agy-headless", "steps", "--agy-quota-dir", "limits"],
+        );
+        let body = server.expect(&[r#"ai_quota_remaining_ratio{agent="agy",bucket="3p-5h",scope="local",window="five_hour"} 1"#]).await;
+        assert!(!body.contains("ai_quota_reset_timestamp_seconds{"));
+    }
+}
