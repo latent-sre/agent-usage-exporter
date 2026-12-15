@@ -4,7 +4,7 @@
 
 During private testing, use a restricted GitHub repository or advisory channel already shared with the maintainer and accessible only to the intended recipients. If no such channel exists, open a **contact request only** in the private repository and ask the owner to arrange a restricted GitHub discussion. Withhold vulnerability details until that channel exists. Anyone with repository access can see ordinary issues.
 
-Before making the repository public, the owner must enable and verify [GitHub private vulnerability reporting](https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/configuring-private-vulnerability-reporting-for-a-repository). Once enabled, use **Security → Report a vulnerability**. This feature requires a public repository. Never use ordinary issues or pull requests to disclose a vulnerability.
+When the repository becomes public, the owner must enable and verify [GitHub private vulnerability reporting](https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/configuring-private-vulnerability-reporting-for-a-repository). Once enabled, use **Security → Report a vulnerability**. This feature requires a public repository. Never use ordinary issues or pull requests to disclose a vulnerability.
 
 Include the affected revision, installation mode, impact and a minimal synthetic reproduction. Never attach live transcripts, databases, credentials or unredacted diagnostics. The maintainer should confirm the affected versions, reproduce privately, add a regression test, prepare a fix and coordinate disclosure through GitHub. Replace affected candidates with a new version.
 
