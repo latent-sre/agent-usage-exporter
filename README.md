@@ -8,6 +8,8 @@ Build from source with `cargo build --locked --release`. Run `target/release/age
 
 See [private release verification and installation](docs/release.md) for Linux archives, Docker images, SBOMs and upgrade guidance. Private v0.1.0 candidates use unsigned checksums. Signing starts at `v0.2.0-rc.1`.
 
+To [find supported session directories](docs/preview.md#find-and-select-session-directories), run `agent-usage-exporter discover --defaults`. Select only the agents you want with `init --watch`. The exporter never enables an input just because it found one.
+
 ## First milestone — see real usage in Grafana
 
 Start with one machine and one new turn in each of Claude Code, Codex and Antigravity CLI (`agy`). Verify the token deltas at the source, the exporter and the backend. Show the results by agent and model alongside collection freshness. An operator should be able to tell when a CLI is idle, unavailable or sending data we cannot interpret.

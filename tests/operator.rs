@@ -384,3 +384,121 @@ async fn doctor_rejects_an_unknown_live_schema_before_any_upgrade() {
     );
     assert_eq!(fs::read(&file).unwrap(), original);
 }
+
+#[test]
+fn opt_in_discovery_and_root_selection_use_the_same_private_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let cli = |args: &[&str], custom: &Path, success: bool| {
+        let result = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .env("CODEX_HOME", custom)
+            .args(args)
+            .output()
+            .unwrap();
+        for bytes in [&result.stdout, &result.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains("PRIVATE"));
+        }
+        assert_eq!(result.status.success(), success, "{args:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let custom = root.join("PRIVATE");
+    let discover = ["discover", "--defaults"];
+    assert_eq!(
+        cli(&discover, &custom, true)
+            .matches("status=missing")
+            .count(),
+        3
+    );
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    fs::create_dir_all(custom.join("sessions")).unwrap();
+    fs::create_dir_all(root.join(".claude/projects/PRIVATE")).unwrap();
+    fs::write(
+        root.join(".claude/projects/PRIVATE/PRIVATE.jsonl"),
+        "PRIVATE",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".gemini/antigravity-cli")).unwrap();
+    symlink(&custom, root.join(".gemini/antigravity-cli/brain")).unwrap();
+    let report = cli(&discover, &custom, true);
+    assert!(report.contains("claude status=found files=1"));
+    assert!(report.contains("codex status=empty files=0"));
+    assert!(report.contains("agy status=unavailable"));
+    assert!(cli(&discover, Path::new("PRIVATE"), true).contains("codex status=unavailable"));
+    cli(
+        &["discover", "--defaults", "--claude", "PRIVATE"],
+        &custom,
+        false,
+    );
+    cli(&["init", "--watch", "agy"], &custom, false);
+    cli(&["init", "--watch", "codex"], Path::new("PRIVATE"), false);
+    cli(
+        &["init", "--watch", "claude", "--claude", "x"],
+        &custom,
+        false,
+    );
+    assert!(!root.join("exporter.toml").exists());
+    cli(&["init", "--watch", "claude"], &custom, true);
+    let config = root.join("exporter.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    assert!(original.contains("claude_root"));
+    assert!(!original.contains("codex_root"));
+    cli(&["configure", "codex", "--watch"], &custom, true);
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    cli(&["configure", "codex", "--watch", "--apply"], &custom, true);
+    let changed = fs::read_to_string(&config).unwrap();
+    assert!(changed.contains(custom.join("sessions").to_str().unwrap()));
+    let doctor = cli(&["doctor"], Path::new("different"), true);
+    assert!(doctor.contains("codex root readable=true files=0"));
+    fs::remove_dir(custom.join("sessions")).unwrap();
+    assert!(cli(&["doctor"], &custom, false).contains("codex root readable=false status=missing"));
+    cli(
+        &["configure", "codex", "--rollback", "--apply"],
+        &custom,
+        true,
+    );
+    assert_eq!(fs::read_to_string(config).unwrap(), original);
+    assert!(!root.join("state").exists());
+}
+
+#[test]
+fn multi_agent_setup_respects_overrides_and_the_live_selection_rules() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let custom = root.join("PRIVATE");
+    let transcript = root.join(".gemini/antigravity-cli/brain/PRIVATE/.system_generated/logs");
+    fs::create_dir_all(&transcript).unwrap();
+    fs::write(transcript.join("transcript.jsonl"), "PRIVATE").unwrap();
+    fs::write(transcript.join("extra.jsonl"), "PRIVATE").unwrap();
+    fs::create_dir_all(custom.join("projects")).unwrap();
+    fs::write(custom.join("projects/data.jsonl"), "PRIVATE").unwrap();
+    fs::create_dir_all(root.join(".codex/archived_sessions")).unwrap();
+    fs::write(root.join(".codex/archived_sessions/PRIVATE.jsonl"), "").unwrap();
+    let cli = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .env("CLAUDE_CONFIG_DIR", &custom)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        assert!(result.stderr.is_empty());
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(!text.contains("PRIVATE") && !text.contains(root.to_str().unwrap()));
+        text
+    };
+    let report = cli(&["discover", "--defaults"]);
+    assert!(report.contains("claude status=found files=1"));
+    assert!(report.contains("codex status=missing"));
+    assert!(report.contains("agy status=found files=1"));
+    cli(&["init", "--watch", "agy", "--watch", "claude"]);
+    let doctor = cli(&["doctor"]);
+    assert!(doctor.contains("claude root readable=true files=1"));
+    assert!(doctor.contains("agy root readable=true files=1"));
+    assert!(!doctor.contains("codex"));
+}

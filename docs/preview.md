@@ -25,6 +25,40 @@ curl -fsS http://127.0.0.1:9108/metrics
 
 Expect `ai_tokens_total{agent="claude",model="demo",type="output"} 80`. Repeating the append should change only operational counters. Stop with Ctrl-C. Run `cargo test --locked` for the [automated replay and wire assertions](../tests/live.rs).
 
+## Find and select session directories
+
+With a [verified Linux binary](release.md#run-the-verified-files) on your PATH, run the following commands as the account that will operate the exporter. The first command is a read-only preview. Run the remaining commands only for inputs you want to collect. This example selects Claude Code and Codex.
+
+```sh
+set -eu
+agent-usage-exporter discover --defaults
+umask 077
+mkdir -p "$HOME/.config/ai-exporter"
+cd "$HOME/.config/ai-exporter"
+agent-usage-exporter init --watch claude --watch codex
+agent-usage-exporter doctor
+agent-usage-exporter serve --config exporter.toml
+```
+
+Use a new private directory for a fresh install. If the config already exists, use [preview and rollback](#preview-and-roll-back-a-passive-integration). The first scan establishes a baseline. Wait for `/readyz` to return 200, then check `/metrics` for `ai_collector_up`, the tracked file count and a fresh increment as in [the synthetic example](#try-one-increment). No provider request is necessary to test the exporter.
+
+| Selection | Standard Linux root | Files the reader would open |
+| --- | --- | --- |
+| `--watch claude` | `$HOME/.claude/projects` or `$CLAUDE_CONFIG_DIR/projects` | Nested JSONL, including subagents |
+| `--watch codex` | `$HOME/.codex/sessions` or `$CODEX_HOME/sessions` | Nested JSONL in active sessions. Archives stay separate |
+| `--watch agy` | `$HOME/.gemini/antigravity-cli/brain` | Only `<conversation>/.system_generated/logs/transcript.jsonl` |
+
+Discovery checks directory entries and opens matching files read-only to check access. It reads no transcript contents, prints no personal paths or identifiers and writes no state. It does not check for an installed executable, verify a login or enable quota. The [Claude override](https://code.claude.com/docs/en/env-vars) and [Codex home](https://developers.openai.com/codex/config-advanced/) come from the setup process environment. Use absolute paths. Invalid overrides block selection instead of falling back to another profile. The private config stores the chosen absolute roots. Changing the environment later leaves the saved selection alone.
+
+| Status | What to do |
+| --- | --- |
+| `found` | Review the file count and access pattern. Content and token coverage are checked only during collection |
+| `empty` | The root can be selected now. Check for a new matching session after the next turn |
+| `missing` | Check the selected profile and directory mounts. For a directory that will appear later, use an [explicit root](#follow-new-sessions) |
+| `unavailable` | Check absolute paths, symlinks, permissions and [scan limits](#follow-new-sessions) as the service user |
+
+The discovery report includes absent agents and can succeed even with no matches. Use `doctor` to require access to the configured sources. For containers, mount only the chosen session directories read-only and give the exporter its own private writable config and state directories. Set `HOME` to the synthetic home inside the container or use explicit roots. The [image test](../ci/demo-smoke) demonstrates these mounts with synthetic inputs.
+
 ## Configuration and coverage
 
 Run `agent-usage-exporter serve --help`. The listener is IPv4 loopback only. Use one private state directory per profile on a trusted local filesystem. The process creates the final directory, requires mode 0700 and takes an exclusive lock. Keep its parent private. Local users who can reach the scrape port can read the metrics. Do not share the host network namespace with untrusted users.
@@ -233,6 +267,8 @@ agent-usage-exporter configure claude --source session.jsonl --apply
 agent-usage-exporter doctor
 agent-usage-exporter configure claude --rollback --apply
 ```
+
+To add a standard session directory instead of a file, substitute `configure claude --watch` for `configure claude --source session.jsonl` in the preview and apply steps. Select `codex` or `agy` the same way. The directory must be readable. An existing root or individual file selection for that provider blocks adding a root.
 
 Source paths are relative to the config directory. Claude appends one selection, Codex replaces the selected file and interactive agy also needs `--conversation`. A native writer for the same provider blocks passive selection. Preview is the default. Application rewrites the typed TOML, which reformats it and removes comments. Keep the private `.rollback` file for one pending change. It preserves the exact original bytes. Rollback refuses to replace any subsequent edit. To keep a verified change, archive the rollback file privately before another change. Restart the service to pick up new settings.
 
