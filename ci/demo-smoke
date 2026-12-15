@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 export EXPORTER_IMAGE=${1:?Supply the local image tag}
 work=$(mktemp -d)
 DEMO_DIR="$work/demo"
-mkdir "$DEMO_DIR"
+mkdir -m 700 "$DEMO_DIR"
 DEMO_UID=$(id -u)
 DEMO_GID=$(id -g)
 export DEMO_DIR DEMO_UID DEMO_GID
