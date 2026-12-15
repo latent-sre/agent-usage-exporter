@@ -1,0 +1,20 @@
+# Changelog
+
+## 0.1.0-rc.1 (private candidate, unreleased)
+
+Agent Usage Exporter reports coding agent usage locally and exports it to Prometheus, Grafana and OTLP collectors. Linux amd64 and arm64 are the initial binary and container targets.
+
+### Included
+
+- Incremental Claude Code, Codex and Antigravity CLI readers with private checkpoints, duplicate suppression and separate recovery counters.
+- Prometheus exposition, cumulative OTLP metrics over HTTP/protobuf and gRPC, and optional native metrics receivers. Choose one live source per producer and measure.
+- Opt-in passive quota readings with freshness, availability and reset times. Missing balances remain unknown.
+- Local SQLite history, PostgreSQL and hybrid delivery, scoped reports, offline price estimates and a synthetic demo. See [first use](docs/preview.md) and [history](docs/history.md).
+- [Grafana provisioning, Compose lab and alert examples](examples/README.md) and [systemd templates](examples/systemd/README.md).
+
+### Compatibility and limits
+
+- Earlier [installed CLI checks](docs/qualification.md#installed-cli-checks) covered Claude Code 2.1.346, Codex 0.177.4 and Antigravity CLI 1.5.30 in specific modes. See [input coverage](docs/metrics.md#input-coverage) for gaps. These observations do not certify other versions or every field.
+- Existing records at first startup establish a live baseline. Use the history importer for past usage. Ambiguous records can reduce coverage. Quota can expire while token monitoring is healthy.
+- Estimates depend on the configured price table. They cannot establish actual bills or account ownership. OpenCode remains an isolated v0.2 trial.
+- Keep the previous executable, configuration and a consistent state backup before upgrading. Use one writer per state directory. Check [upgrade and rollback](docs/preview.md#service-and-upgrade-checks) before restarting. No new checkpoint or database schema is required by the RC1 packaging changes.

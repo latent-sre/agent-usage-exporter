@@ -1,6 +1,16 @@
 # Privacy and security requirements
 
-The [local preview](docs/preview.md) uses synthetic regression fixtures. [Qualification notes](docs/qualification.md) distinguish these checks from limited provider observations. These protections must be verified before shipping. Until a private reporting channel is established, send sensitive findings directly to the repository owner through an existing private channel. Never attach a live transcript, database, credential or unredacted diagnostic to an issue.
+## Reporting a vulnerability
+
+During private testing, use a restricted GitHub repository or advisory channel already shared with the maintainer and accessible only to the intended recipients. If no such channel exists, open a **contact request only** in the private repository and ask the owner to arrange a restricted GitHub discussion. Withhold vulnerability details until that channel exists. Anyone with repository access can see ordinary issues.
+
+Before making the repository public, the owner must enable and verify [GitHub private vulnerability reporting](https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/configuring-private-vulnerability-reporting-for-a-repository). Once enabled, use **Security → Report a vulnerability**. This feature requires a public repository. Never use ordinary issues or pull requests to disclose a vulnerability.
+
+Include the affected revision, installation mode, impact and a minimal synthetic reproduction. Never attach live transcripts, databases, credentials or unredacted diagnostics. The maintainer should confirm the affected versions, reproduce privately, add a regression test, prepare a fix and coordinate disclosure through GitHub. Replace affected candidates with a new version.
+
+## Supported versions
+
+Security fixes target the current private v0.1 candidate. Superseded development builds and experimental readers have no separate maintenance branch. The [local preview](docs/preview.md) uses synthetic fixtures. [Qualification notes](docs/qualification.md) distinguish those checks from installed CLI observations.
 
 ## Trust boundaries
 
@@ -37,5 +47,3 @@ Run `./ci/check-paths target/release/ai-exporter` before installing a local rele
 Inject unique synthetic markers into nested attributes, labels, payloads, filenames and errors. Inspect the resulting databases, queues, logs, diagnostic bundles, HTTP responses, Prometheus samples and decoded OTLP output. No marker may reach an unauthorized destination, including on rejected requests and crashes.
 
 Test unauthorized and cross-account requests, forged labels, malformed compression, excessive series, symlink traversal, certificate failure, a full local disk and remote endpoint failure. Verify the synthetic demo produces no unexpected egress. Record tested limits and residual risk.
-
-Before public release the owner must publish a private vulnerability reporting method and supported versions.
