@@ -211,6 +211,7 @@ async fn fixed_scope_report_api_rejects_overrides_and_writes() {
     let root = dir.path();
     let bytes = run(root, &["openapi"]);
     let doc: serde_json::Value = serde_json::from_slice(&bytes.stdout).unwrap();
+    assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(
         doc["paths"]["/api/v1/usage/daily"]["get"]["operationId"],
         "dailyUsage"

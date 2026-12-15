@@ -4,6 +4,10 @@ Run the [local preview](docs/preview.md) and `./ci/verify` from the root. The [s
 
 Start with a workflow from the [v0.1 release plan](docs/roadmap.md) or the [v0.2 proposal](docs/v0.2.md). Describe who needs it, what the source actually exposes and how to tell whether the result is correct. Capture the smallest synthetic example that distinguishes a correct implementation from a plausible wrong one.
 
+## License
+
+Unless you explicitly state otherwise, contributions intentionally submitted for inclusion are licensed under [Apache-2.0](LICENSE) as described in section 5. Submit only material you have the right to contribute. Preserve applicable third-party licenses and attribution. Flag additional terms for review before inclusion.
+
 ## Branches and pull requests
 
 [PR #5](https://github.com/latent-sre/agent-usage-exporter/pull/5) merged the initial private candidate. For each follow-up section, start a separate short-lived branch from the latest remote `main`. Keep `main` releasable, preserve other contributors’ commits and avoid force pushes. Use a descriptive name such as `feat/claude-cache`, `fix/codex-replay`, `ci/static-build` or `docs/quickstart`.
@@ -37,7 +41,7 @@ tools=$(mktemp -d)
 PATH="$tools/bin:$PATH" ./ci/lint
 ```
 
-The [dependency policy](deny.toml) covers the application and its locked dependencies. Review a new license or registry before changing the allowlist. The unpublished root crate has no selected distribution license yet. The independent trial packages retain their own dependency checks. Cargo Audit fetches the current RustSec advisory database.
+The [dependency policy](deny.toml) covers the application and its locked dependencies. Review a new license or registry before changing the allowlist. The root crate stays unpublished on crates.io. The independent trial packages retain their own dependency checks. Cargo Audit fetches the current RustSec advisory database.
 
 ### Verification and private delivery
 

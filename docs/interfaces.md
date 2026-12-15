@@ -1,6 +1,6 @@
 # User workflows and interfaces
 
-See the [working preview CLI](preview.md) and [historical commands](history.md) for current flags. The interfaces below are **proposed contracts** for implementation and review. The examples are synthetic and have not been executed. The repository name is provisional. Use `ai-exporter` as a placeholder for the binary.
+See the [working preview CLI](preview.md) and [historical commands](history.md) for current flags. The interfaces below are **proposed contracts** for implementation and review. The examples are synthetic and have not been executed.
 
 ## First preview — export a measurement
 

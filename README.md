@@ -2,7 +2,7 @@
 
 A local-first Rust application for understanding what AI coding agents consume, how much subscription capacity remains, and how reliable those numbers are.
 
-**Private v0.1 candidate.** [Build and run the local exporter](docs/preview.md) with synthetic Claude Code, Codex and Antigravity CLI JSONL. The binary serves Prometheus and sends OTLP over HTTP/protobuf and gRPC. Both transports accept authenticated Claude sums, Codex histograms or explicit GenAI counter mappings. Try the [private history preview](docs/history.md) for offline imports, reports and shared storage tests. Use the [disposable stack](examples/README.md) to check the live Grafana panel. See [qualification results](docs/qualification.md) for synthetic coverage, installed CLI checks and limitations. The [roadmap](docs/roadmap.md) tracks deferred release gates. The project is private pending licensing and a public name.
+**Private [v0.1.0-rc.1 candidate](CHANGELOG.md).** [Build and run the local exporter](docs/preview.md) with synthetic Claude Code, Codex and Antigravity CLI JSONL. The binary serves Prometheus and sends OTLP over HTTP/protobuf and gRPC. Both transports accept authenticated Claude sums, Codex histograms or explicit GenAI counter mappings. Try the [private history preview](docs/history.md) for offline imports, reports and shared storage tests. Use the [disposable stack](examples/README.md) to check the live Grafana panel. See [qualification results](docs/qualification.md) for synthetic coverage, installed CLI checks and limitations. The [roadmap](docs/roadmap.md) tracks deferred release gates. The repository and candidate builds remain private.
 
 For a login-free first run, use `cargo run --locked --release -- demo`. The [synthetic month](examples/README.md#try-the-synthetic-month) also supports a retained private dataset for reports and a live dashboard.
 
@@ -54,3 +54,7 @@ OpenTelemetry metrics travel in **both directions** from the first milestone. A 
 | What data can leave the machine? | [Privacy and security](SECURITY.md) |
 | Which designs have we compared? | [Research and open decisions](docs/decisions.md) |
 | How can I help? | [Contributing](CONTRIBUTING.md) |
+
+## License
+
+Agent Usage Exporter is licensed under the [Apache License, Version 2.0](LICENSE). Dependencies retain their own licenses. See the [contribution policy](CONTRIBUTING.md#license) before submitting changes.

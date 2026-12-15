@@ -1,6 +1,6 @@
 # Design choices and research
 
-The working repository name is `agent-usage-exporter`. The proposed implementation is a standalone Rust project, independent of any private infrastructure repository. Fleet-specific credentials, hostnames, dashboards and deployment configuration belong to operators. The upstream project should ship portable examples.
+Agent Usage Exporter is a standalone Rust project under [Apache-2.0](../LICENSE), independent of any private infrastructure repository. Fleet-specific credentials, hostnames, dashboards and deployment configuration belong to operators. The upstream project should ship portable examples.
 
 ## What would make this useful?
 
@@ -87,7 +87,6 @@ For each Linux target, check the executable digest in the image against the nati
 
 | Decision | Recommendation | What could change it |
 | --- | --- | --- |
-| Public identity and license | Keep this repo private during design. Check package names and third-party licenses before publishing | Owner chooses the public name, license and distribution policy. [AgentMeter](https://github.com/LyleMi/AgentMeter) already names a related project |
 | Safe correlation across machines | Require explicit shared account scope, test stable opaque identities and deletion on reconnect | If a safe cross-host match cannot be demonstrated, keep reports scoped and disclose overlap |
 | Native telemetry coverage | Require OTLP metrics input and output in v0.1. Keep log and trace handling off pending privacy tests | Qualify opt-in traces and logs for v0.2 through privacy and interoperability tests |
 | Historical dashboards in standalone mode | Support local CLI and read-only API first | Test the planned v0.2 embedded UI against the same offline reports and scoped API |
