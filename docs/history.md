@@ -11,11 +11,11 @@ umask 077
 mkdir -p sample/child
 printf '%s\n' '{"type":"assistant","timestamp":"2026-03-08T06:00:00Z","requestId":"R","message":{"id":"M","model":"demo","usage":{"input_tokens":400,"cache_read_input_tokens":600,"output_tokens":80}}}' > sample/one.jsonl
 cp sample/one.jsonl sample/child/copy.jsonl
-ai-exporter scan --claude-root sample
-ai-exporter import --claude-root sample
-ai-exporter import --claude-root sample
-ai-exporter report --zone America/Chicago --daily --since 2026-03-08 --until 2026-03-09 --format csv
-ai-exporter explain
+agent-usage-exporter scan --claude-root sample
+agent-usage-exporter import --claude-root sample
+agent-usage-exporter import --claude-root sample
+agent-usage-exporter report --zone America/Chicago --daily --since 2026-03-08 --until 2026-03-09 --format csv
+agent-usage-exporter explain
 ```
 
 Scan decodes two candidates without opening history. The first import accepts one event and records one repeat. The second reads zero new rows. The report covers the 23-hour spring transition and returns one event with 1,080 tokens. JSON is the default. The CSV uses only dates, fixed names and numeric columns. Date filters use half-open calendar intervals in the selected IANA zone, UTC by default. Undated events appear in all-time reports and are excluded from date-filtered totals. Check the unknown-time count and lifetime source exclusions separately. A token event can represent an aggregate interval. Never read event count as a request count across all sources.
@@ -26,21 +26,29 @@ If a second file starts earlier, import tracks its increasing snapshots separate
 
 When a recovered prefix ends where an existing interval starts, the [importer](../src/history/intervals.rs) compares the cumulative coordinates available on both sides. For example, a stored 80 → 100 interval starting at 5 output tokens contradicts a recovered 0 → 80 prefix ending at 10 output tokens. Import keeps the original 20-token increment, flags the prefix as conflicting and reports partial coverage. If the prefix arrived first, the reader keeps its accepted baseline and can still advance to 100 from the final snapshot. Coverage remains partial because the intermediate breakdown disagreed.
 
+New Codex reservations also retain cache reads, cache writes and reasoning at each known endpoint, including unchanged subtotals. An omitted endpoint supplies no evidence. Independent import windows and hybrid replicas check adjoining intervals on the same basis when they reach the shared ledger. For example, if both copies report 80 tokens at the boundary but disagree on whether 20 or 21 were cache reads, the first reservation stands and coverage becomes partial. A matching subtotal alone cannot prove that two intervals are disjoint. Without a reported total, output can stay flat while input advances. For example, input and output pairs (100, 10), (120, 20), (130, 20) and (140, 30) contribute 40 input and 20 output. At a fixed output count the next interval can begin at a higher input count, but a lower one would reuse previously counted input.
+
+A recovered segment can use input growth when both output readings are equal and neither reading has a reported total. A copy inside an existing output interval must also fit inside the known input range. For example, an input reservation from 100 to 120 cannot cover a replay starting at 90. Across ordered observations both uncached input and non-reasoning output must remain nondecreasing when known. Five new input tokens cannot account for ten new cache reads.
+
+An otherwise identical replay can fill in missing cumulative endpoints. The ledger keeps the original fingerprinted record and selects the combined evidence under the same event and revision. The replay adds no tokens. It can add one pending delivery so a peer can check its own neighboring intervals. If the new evidence contradicts an existing neighbor, the updated event is excluded pending review. If a later neighbor contradicts an already enriched event, that neighbor is excluded. Repeating a weaker copy cannot erase the stronger evidence. The same check protects an equal interval when a replica sends a deletion or retention marker. If accepting that marker would contradict an established boundary, sync rolls back the batch and leaves the delivery pending. Inspect both histories before retrying. Verification checks the selected evidence against its original records and neighboring reservations. Older verifiers can reject a ledger containing multiple compatible observations at revision one.
+
+Existing ledgers remain readable. Earlier records lack some boundary evidence and existing checkpoints skip previously imported rows. Upgrade all writers together. When an earlier result needs reassessment, replay the original inputs in a separate empty history directory, then compare reports before making corrections. Keep the previous backup for rollback.
+
 For replicas using different fields, the ledger compares the other increasing cumulative fields observed at both endpoints. An overlapping interval or a pair without comparable evidence is quarantined. Disjoint increments on a common field can still contribute. Snapshots exceeding the signed 64-bit range for input, output or combined counts cannot be reserved and are excluded. Replaying an older copy without the extra fields alone does not create a conflict. Previously skipped rows in an existing checkpoint aren't rescanned automatically.
 
 ## Scope and corrections
 
 `--history-dir` defaults to `history`. Keep this owner-only directory separate from the service's state. Preserve its key and database together. Unknown payer history is local to `--profile`. Select `--account` only for an explicitly isolated set of sources. Use private opaque aliases for the account, profile, installation, project and task. Never put a provider credential or raw account identifier on the command line. An unbounded account claim applies to the entire selected input. A changed login cannot prove earlier ownership.
 
-When a switch time is known, run one import per account with adjacent `--until` and `--since` bounds. Accept UTC dates or RFC 3339 instants at whole seconds. Import and scan use a half-open interval. A bounded import excludes undated observations and Codex increments that do not have both endpoints inside the interval. A newer identical cumulative snapshot advances the start of the next Codex interval without crediting tokens. Dated snapshots are ordered to nanosecond precision. Older snapshots cannot move that boundary backward. Legacy checkpoints only preserve whole seconds. An undated snapshot, including an unchanged repeat, retains the last known ordering time but supplies no date for the next interval. A dated repeat can establish a new boundary. A stale dated model change cannot reprice the next increment. A stale snapshot with changed fields is counted as ambiguous and leaves the last accepted breakdown intact. Review `outside_window` at import and lifetime ambiguous counts in reports. Use disjoint intervals. Overlapping operator claims in different accounts cannot be reconciled automatically. Reassigning a previously credited event requires reviewing its private explanation, correcting the old scope and replaying the original in the new scope. Retain the original until verification succeeds.
+When a switch time is known, run one import per account with adjacent `--until` and `--since` bounds. Use UTC dates or RFC 3339 instants at whole seconds. Import and scan reject a nonzero fractional bound before opening history. If a switch happened within a second, exclude that second from both accounts and review its events separately. Import and scan use a half-open interval. A bounded import excludes undated observations and Codex increments that do not have both endpoints inside the interval. A newer identical cumulative snapshot advances the start of the next Codex interval without crediting tokens. Dated snapshots are ordered to nanosecond precision. Older snapshots cannot move that boundary backward. Legacy checkpoints only preserve whole seconds. An undated snapshot, including an unchanged repeat, retains the last known ordering time but supplies no date for the next interval. A dated repeat can establish a new boundary. A stale dated model change cannot reprice the next increment. A stale snapshot with changed fields is counted as ambiguous and leaves the last accepted breakdown intact. Review `outside_window` at import and lifetime ambiguous counts in reports. Use disjoint intervals. Overlapping operator claims in different accounts cannot be reconciled automatically. Reassigning a previously credited event requires reviewing its private explanation, correcting the old scope and replaying the original in the new scope. Retain the original until verification succeeds.
 
 Explain can identify a Claude sidechain from its explicit flag, a qualified Codex fork and interactive or headless agy usage. These workload hints do not establish billing identity. A project and task alias are recorded as private references on first observation. They do not become live labels. A copy with only different or missing project and task aliases counts as a repeat and preserves the first attribution. An output correction from another replica keeps the fleet's original project and task for retention. Existing conflicts still require review.
 
 `explain` samples up to 50 private references from the selection. Keep its output local. A bounded selection excludes undated conflicts, deletions and samples. The separate `unknown_time` count covers undated active usage. Source diagnostics in `source_lifetime` and `lifetime_reconciliation` span the entire import history. Repeated identities with different evidence at equal revision are excluded from totals. The correction command requires operator evidence. No transcript field can request a correction. Inspect the original date, before and after quantities and revision before repeating with `--apply`.
 
 ```sh
-ai-exporter correct --event "$EVENT" --revision 1 --output 90
-ai-exporter correct --event "$EVENT" --revision 1 --output 90 --apply
+agent-usage-exporter correct --event "$EVENT" --revision 1 --output 90
+agent-usage-exporter correct --event "$EVENT" --revision 1 --output 90 --apply
 ```
 
 For this example the original time bucket now holds 1,090. A stale revision cannot replace the correction. The output field means the recorded output class, preserving a separate reasoning component if present. A `--delete` revision permanently suppresses the event on replay. Earlier normalized evidence remains in the private revision log. This is logical suppression. It does not securely erase history or backups.
@@ -57,20 +65,20 @@ The v1 receipt binds account, delivery identity, sequence and a keyed digest cov
 
 ## Compatibility
 
-The [SQLx dependency trial](../trials/compatibility/README.md) informed the SQLite, PostgreSQL and Rustls features. Both drivers run the same SQLx 0.9.1 transactions via the runtime-selected driver. Jiff 1.1.1 supplies calendar conversions and a bundled time zone database for scratch images. The trust data license ships inside the binary and can be read with `ai-exporter trust-data-license`. The [license policy](../deny.toml) restricts additional permissions to the specific PostgreSQL TLS dependencies. These dependency decisions do not assign a project license.
+The [SQLx dependency trial](../trials/compatibility/README.md) informed the SQLite, PostgreSQL and Rustls features. Both drivers run the same SQLx 0.9.1 transactions via the runtime-selected driver. Jiff 1.1.1 supplies calendar conversions and a bundled time zone database for scratch images. The trust data license ships inside the binary and can be read with `agent-usage-exporter trust-data-license`. The [license policy](../deny.toml) restricts additional permissions to the specific PostgreSQL TLS dependencies.
 
 ## Recovery commands
 
 Use the same scope and storage options on each invocation. Keep the verification digest private. It binds the selected account's ordered normalized revisions, current projection and reserved intervals. `verify` checks keyed fingerprints, linked pending records, event and revision counts and SQLite's quick check. It cannot infer missing files or identify records that never reached this store. A backup of local history covers **all** accounts in the directory, including anonymous data, local key, pending deliveries and checkpoints. Verification compares the selected scope. An external key file needs its own separate protected backup.
 
 ```sh
-ai-exporter verify
-ai-exporter backup --to saved
-ai-exporter restore --history-dir saved --to scratch
-ai-exporter verify --history-dir scratch
+agent-usage-exporter verify
+agent-usage-exporter backup --to saved
+agent-usage-exporter restore --history-dir saved --to scratch
+agent-usage-exporter verify --history-dir scratch
 ```
 
-Verification and backup reject missing revision links, a rolled-back winning revision, a cleared conflict between different payloads at the winning revision and a timestamp that differs from the authenticated payload. Suppression wins over any usage correction. Concurrent deletions select the highest deletion revision with the digest as a deterministic tie-breaker.
+Verification and backup reject missing revision links, a rolled-back winning revision, a cleared conflict between incompatible payloads at the winning revision and a timestamp that differs from the authenticated payload. Suppression wins over any usage correction. Concurrent deletions select the highest deletion revision with the digest as a deterministic tie-breaker.
 
 Each credited Codex interval must have a matching reservation against overlapping copies. A correction can extend a reservation. It also records earlier intervals still required on other cumulative fields. Verification checks those commitments across all revisions, including competing deletions. A wider reservation for the same event, field and endpoint can satisfy a narrower one. A missing or conflicting reservation blocks verification, backup and migration. Older records may lack these commitments. An upgrade cannot reconstruct evidence already lost. Keep a verified backup and its digest together.
 
@@ -90,7 +98,7 @@ Unmapped models, absent event times, missing classes and total-only remainders c
 
 ## Private report endpoint
 
-Run `ai-exporter api --today --token-file report.token` with the appropriate historical storage flags, or choose `--since` and `--until` up to 31 days apart. Set `--zone` and `--prices` as for a CLI report. Use an independent random bearer in an owner-only file. The server listens at `127.0.0.1:9109` by default. The [OpenAPI description](openapi.json) is also available via `ai-exporter openapi`.
+Run `agent-usage-exporter api --today --token-file report.token` with the appropriate historical storage flags, or choose `--since` and `--until` up to 31 days apart. Set `--zone` and `--prices` as for a CLI report. Use an independent random bearer in an owner-only file. The server listens at `127.0.0.1:9109` by default. The [OpenAPI description](openapi.json) is also available via `agent-usage-exporter openapi`.
 
 The only data route is `GET /api/v1/usage/daily`. It uses the same aggregate JSON as `report --daily`, including usage, price coverage and pending counts. The operator selects one account and interval at startup. A token cannot override them. Query parameters, mutations and unrecognized credentials fail. No event samples are included. Requests have a five-second query deadline, a single query slot and a 512 KiB response ceiling. Use the CLI for larger ranges. A local writer can temporarily prevent a report from acquiring its lock. Keep this loopback endpoint private. It is independent of the live scrape and OTLP listeners.
 

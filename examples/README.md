@@ -44,7 +44,7 @@ Add `--headless` to replace the interactive agy fixture with a repeated final JS
 
 ### Restart recovery
 
-Run `python3 examples/verify.py --grafana-home /usr/share/grafana --recovery` in the isolated environment above. After the regular file checks, the script stops the exporter, appends duplicate synthetic usage while it is offline and restarts with the same checkpoints. The recovery panels should show 1,105 Claude tokens, 37 Codex tokens and 531 agy tokens, with zero live usage. One undated and one stale Claude row remain excluded. The script compares both [recovery metrics](../docs/metrics.md#restart-recovery) across all five destinations. This mode also checks the restored Antigravity amount. When that bucket switches to a fraction and another is disabled, the ratio panel changes and the last absolute gauge disappears across all five destinations. The test uses file readers and ends automatically.
+Run `python3 examples/verify.py --grafana-home /usr/share/grafana --recovery` in the isolated environment above. After the regular file checks, the script stops the exporter, appends duplicate synthetic usage while it is offline and restarts with the same checkpoints. The recovery panels should show 1,105 Claude tokens, 37 Codex tokens and 531 agy tokens, with zero live usage. One undated and one stale Claude row remain excluded. The script compares both [recovery metrics](../docs/metrics.md#restart-recovery) across all five destinations. This mode also checks the restored Antigravity amount. When that bucket switches to a fraction and another is disabled, the ratio panel changes and the last absolute gauge disappears across all five destinations. The test also drops a known reset at an unchanged weekly balance and checks that only the reset disappears. A replacement Codex file carries a fork cutoff but omits its parent ID. Its copied 80 → 100 snapshots must produce two inheritance exclusions, zero additional usage and no restored Codex quota at all five destinations. The next fixture establishes a parent baseline of 80 and appends a truncated fork header. Totals of 100 and 115 must add two more exclusions, no live tokens and no child quota. The test uses file readers and ends automatically.
 
 ### Pricing, efficiency and alerts
 
@@ -54,15 +54,15 @@ The harness loads [advisory rules](alerts.yml) for reader failure, missing quota
 
 ## Try the synthetic month
 
-`ai-exporter demo` generates 30 days in private temporary storage, imports twice, then replays delayed batches from two simulated installations into another SQLite database. It uses the hybrid delivery code with a local destination. The [separate PostgreSQL tests](../ci/verify-postgres) exercise real database connections. No CLI account or login is needed. Expect 32 events and 33,511 tokens after 62 delivered revisions. Keep the dataset for inspection with the commands below.
+`agent-usage-exporter demo` generates 30 days in private temporary storage, imports twice, then replays delayed batches from two simulated installations into another SQLite database. It uses the hybrid delivery code with a local destination. The [separate PostgreSQL tests](../ci/verify-postgres) exercise real database connections. No CLI account or login is needed. Expect 32 events and 33,511 tokens after 62 delivered revisions. Keep the dataset for inspection with the commands below.
 
 ```sh
-ai-exporter demo --directory lab
+agent-usage-exporter demo --directory lab
 cd lab
-ai-exporter discover --claude claude.jsonl --codex codex.jsonl --agy agy.jsonl --conversation example
-ai-exporter doctor
-ai-exporter explain --key-file demo.key --account demo --prices prices.toml --daily
-ai-exporter serve --config exporter.toml
+agent-usage-exporter discover --claude claude.jsonl --codex codex.jsonl --agy agy.jsonl --conversation example
+agent-usage-exporter doctor
+agent-usage-exporter explain --key-file demo.key --account demo --prices prices.toml --daily
+agent-usage-exporter serve --config exporter.toml
 ```
 
 The duplicate Claude history counts once, contributing 32,400. Codex contributes 1,080 after a repeated snapshot, and agy contributes 31. The fixture includes a quota reset and repeated reading. The live process establishes a fresh baseline. A historical import never becomes a live spike. The [offline harness](offline.py) also requires strace and checks that the demo attempts no provider directory or network access.
@@ -75,7 +75,7 @@ Use an isolated Linux host with Docker Compose v2. Load the [private image archi
 export EXPORTER_IMAGE="localhost/ai-exporter:$(git rev-parse --short=12 HEAD)"
 export DEMO_UID="$(id -u)" DEMO_GID="$(id -g)"
 export DEMO_DIR="$(mktemp -d)"
-ai-exporter demo --directory "$DEMO_DIR"
+agent-usage-exporter demo --directory "$DEMO_DIR"
 docker compose -f examples/compose/compose.yaml up -d
 python3 examples/check-demo.py "$DEMO_DIR"
 ```

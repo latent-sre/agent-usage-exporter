@@ -1,0 +1,230 @@
+"""Promote an approved private tag build. Signing stays on the operator's machine."""
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import tomllib
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+REPO = "latent-sre/agent-usage-exporter"
+REGISTRY = f"ghcr.io/{REPO}"
+ARCHES = {"amd64": "x86_64", "arm64": "aarch64"}
+VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
+TAG = f"v{VERSION}"
+WORKFLOW = ".github/workflows/verify.yml"
+NAMESPACE = "agent-usage-exporter-release"
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def output(*args):
+    return subprocess.check_output(args, cwd=ROOT)
+
+
+def api(path, *options):
+    return output("gh", "api", "--hostname", "github.com", path, *options)
+
+
+def repo(path=""):
+    return json.loads(api(f"repos/{REPO}{path}"))
+
+
+def check_source(revision, run):
+    require(re.fullmatch(r"0\.1\.0-rc\.[1-9][0-9]*", VERSION), "expected a v0.1 candidate")
+    project = repo()
+    require(project["full_name"] == REPO and project["visibility"] == "private",
+            "private repository required")
+    require(repo("/commits/main")["sha"] == revision == repo(f"/commits/tags/{TAG}")["sha"],
+            "tag, main and checkout must match")
+    require(run["event"] == "push" and run["head_branch"] == TAG
+            and run["path"] == WORKFLOW and run["head_sha"] == revision
+            and run["head_repository"]["full_name"] == REPO
+            and run["status"] == "completed" and run["conclusion"] == "success",
+            "expected a successful tag push from the release workflow")
+
+
+def verify_files(directory, arch, revision, run):
+    prefix = f"ai-exporter-linux-{arch}"
+    subjects = [f"{prefix}.tar.gz", f"{prefix}.docker.tar", "sbom.cdx.json"]
+    names = [*subjects, "provenance.json", "REVISION"]
+    require({p.name for p in directory.iterdir()} == {*names, "SHA256SUMS"}, "unexpected files")
+    expected = {name: sha((directory / name).read_bytes()) for name in names}
+    lines = (directory / "SHA256SUMS").read_text().splitlines()
+    require(sorted(lines) == sorted(f"{v}  {k}" for k, v in expected.items()), "checksum mismatch")
+    record = json.loads((directory / "provenance.json").read_bytes())
+    require((directory / "REVISION").read_text().strip() == revision == record["revision"]
+            and record["target"] == f"{ARCHES[arch]}-unknown-linux-musl"
+            and record["lock_sha256"] == sha((ROOT / "Cargo.lock").read_bytes())
+            and record["subjects"] == {k: expected[k] for k in subjects}, "incorrect build provenance")
+    if run is not None:
+        require(record["run"] == str(run["id"]) and record["attempt"] == str(run["run_attempt"])
+                and record["workflow"] == f"{REPO}/{WORKFLOW}@refs/tags/{TAG}",
+                "mixed workflows or attempts")
+    return subjects[0], subjects[1]
+
+
+def fetch(directory, arch, revision, artifacts):
+    name = f"ai-exporter-linux-{arch}-{revision}"
+    artifact, = [a for a in artifacts if a["name"] == name and not a["expired"]]
+    blob = api(f"repos/{REPO}/actions/artifacts/{int(artifact['id'])}/zip")
+    require(artifact["digest"] == f"sha256:{sha(blob)}", "artifact digest mismatch")
+    with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+        for file in archive.infolist():
+            require(re.fullmatch(r"[a-zA-Z0-9._-]+", file.filename), "invalid artifact member")
+            with (directory / file.filename).open("xb") as dest:
+                dest.write(archive.read(file))
+
+
+def image_index(layout, revision):
+    # Wrap both platform manifests in one OCI index, so Skopeo can copy it
+    # by digest without adding floating tags or rebuilding either platform.
+    index = layout / "index.json"
+    manifests = json.loads(index.read_bytes())["manifests"]
+    platforms = set()
+    for entry in manifests:
+        arch = entry.pop("annotations")["org.opencontainers.image.ref.name"]
+        require(arch in ARCHES and arch not in platforms, "duplicate or unexpected platform")
+        platforms.add(arch)
+        info = json.loads(output("skopeo", "inspect", "--config", f"oci:{layout}:{arch}"))
+        labels = info["config"]["Labels"]
+        require(info["os"] == "linux" and info["architecture"] == arch
+                and labels["org.opencontainers.image.revision"] == revision
+                and labels["org.opencontainers.image.version"] == VERSION, "wrong image")
+        entry["platform"] = {"os": "linux", "architecture": arch}
+    require(platforms == ARCHES.keys(), "incomplete platform set")
+    media = "application/vnd.oci.image.index.v1+json"
+    data = json.dumps({"schemaVersion": 2, "mediaType": media, "manifests": manifests},
+                      separators=(",", ":")).encode()
+    digest = sha(data)
+    (layout / "blobs" / "sha256" / digest).write_bytes(data)
+    descriptor = {"mediaType": media, "digest": f"sha256:{digest}", "size": len(data)}
+    index.write_text(json.dumps({"schemaVersion": 2, "manifests": [descriptor]}))
+    require(output("skopeo", "inspect", "--raw", f"oci:{layout}") == data, "index changed")
+    return f"sha256:{digest}"
+
+
+def assemble(builds, out, revision, run):
+    assets = out / "assets"
+    assets.mkdir()
+    layout = out / "oci"
+    for arch in ARCHES:
+        source = builds / arch
+        native, image = verify_files(source, arch, revision, run)
+        for name in (native, image, "sbom.cdx.json", "provenance.json"):
+            dest = name if name in (native, image) else f"{arch}-{name}"
+            shutil.copyfile(source / name, assets / dest)
+        subprocess.run(["skopeo", "copy", "--format", "oci", f"docker-archive:{assets / image}",
+                        f"oci:{layout}:{arch}"], check=True)
+    digest = image_index(layout, revision)
+    (assets / "IMAGE").write_text(f"{REGISTRY}@{digest}\n")
+    (assets / "REVISION").write_text(revision + "\n")
+    (assets / "VERSION").write_text(VERSION + "\n")
+    files = sorted(assets.iterdir())
+    (assets / "SHA256SUMS").write_text("".join(f"{sha(f.read_bytes())}  {f.name}\n" for f in files))
+    return digest
+
+
+def sign(assets, key, signers):
+    subprocess.run(["ssh-keygen", "-Y", "sign", "-f", key, "-n", NAMESPACE,
+                    assets / "SHA256SUMS"], check=True)
+    subprocess.run(["ssh-keygen", "-Y", "verify", "-f", signers, "-I", "release",
+                    "-n", NAMESPACE, "-s", assets / "SHA256SUMS.sig"],
+                   input=(assets / "SHA256SUMS").read_bytes(), check=True)
+    subprocess.run(["sha256sum", "--check", "--strict", "SHA256SUMS"], cwd=assets, check=True)
+
+
+def package_exists():
+    owner, name = REPO.split("/")
+    require(json.loads(api("user"))["login"] == owner, "package owner account required")
+    pages = json.loads(api("user/packages?package_type=container&per_page=100", "--paginate", "--slurp"))
+    for page in pages:
+        for package in page:
+            if package["name"] == name:
+                require(package["visibility"] == "private", "refusing non-private package")
+                return True
+    return False
+
+
+def check_release(assets, draft):
+    release = json.loads(output("gh", "release", "view", TAG, "--repo", f"github.com/{REPO}",
+                                "--json", "isDraft,isPrerelease,tagName,assets"))
+    require(release["isDraft"] == draft and release["isPrerelease"] and release["tagName"] == TAG,
+            "unexpected release state")
+    remote = {a["name"]: a["digest"] for a in release["assets"]}
+    local = {f.name: "sha256:" + sha(f.read_bytes()) for f in assets.iterdir()}
+    require(remote == local, "release asset digest mismatch")
+
+
+def publish(out, digest):
+    remote = f"docker://{REGISTRY}"
+    if package_exists():
+        require(VERSION not in json.loads(output("skopeo", "list-tags", remote))["Tags"],
+                "refusing to overwrite an existing image tag")
+    # Stage as a draft first. A failed push must never announce a release.
+    release = ["gh", "release"]
+    project = ["--repo", f"github.com/{REPO}"]
+    notes = (ROOT / "CHANGELOG.md").read_text().replace("private candidate, unreleased", "private candidate")
+    subprocess.run([*release, "create", TAG, *project, "--draft", "--prerelease", "--verify-tag",
+                    "--title", TAG, "--notes-file", "-", *sorted((out / "assets").iterdir())],
+                   input=notes.encode(), check=True)
+    check_release(out / "assets", draft=True)
+    subprocess.run(["skopeo", "copy", "--all", "--preserve-digests",
+                    f"oci:{out / 'oci'}", f"{remote}:{VERSION}"], check=True)
+    require(package_exists() and repo()["visibility"] == "private", "recheck visibility")
+    raw = output("skopeo", "inspect", "--raw", f"{remote}:{VERSION}")
+    require(f"sha256:{sha(raw)}" == digest, "registry digest mismatch")
+    subprocess.run([*release, "edit", TAG, *project, "--draft=false", "--prerelease",
+                    "--latest=false"], check=True)
+    check_release(out / "assets", draft=False)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=int, help="successful tag workflow run ID")
+    parser.add_argument("directory", type=Path, help="new private directory outside the repository")
+    parser.add_argument("--key", type=Path, required=True)
+    parser.add_argument("--signers", type=Path, required=True)
+    parser.add_argument("--publish", action="store_true", help="write GHCR and GitHub prerelease")
+    args = parser.parse_args()
+    os.umask(0o077)
+    require(not output("git", "status", "--porcelain"), "clean checkout required")
+    require(args.key.is_file() and args.signers.is_file(), "signing key and trusted signers required")
+    revision = output("git", "rev-parse", "HEAD").decode().strip()
+    run = repo(f"/actions/runs/{args.run}")
+    check_source(revision, run)
+    artifacts = repo(f"/actions/runs/{args.run}/artifacts")["artifacts"]
+    out = args.directory.resolve()
+    require(not out.is_relative_to(ROOT), "use a new directory outside the repository")
+    out.mkdir()
+    with tempfile.TemporaryDirectory() as tmp:
+        builds = Path(tmp)
+        for arch in ARCHES:
+            (builds / arch).mkdir()
+            fetch(builds / arch, arch, revision, artifacts)
+        digest = assemble(builds, out, revision, run)
+    sign(out / "assets", args.key, args.signers)
+    if args.publish:
+        latest = repo(f"/actions/runs/{args.run}")
+        check_source(revision, latest)
+        require(latest["run_attempt"] == run["run_attempt"], "workflow ran again during preparation")
+        publish(out, digest)
+    else:
+        print("Verified signed candidate. No release or registry writes.")
+
+
+if __name__ == "__main__":
+    main()

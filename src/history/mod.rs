@@ -1,8 +1,7 @@
 //! Offline history. No path from these transactions to the live SDK instruments.
 mod changes;
-mod intervals;
-use intervals::cross_basis_overlap;
 mod demo;
+mod intervals;
 pub use changes::{Correct, Sync};
 pub use demo::demo;
 mod recovery;
@@ -27,7 +26,7 @@ fn hex(k: Key) -> String {
     blake3::Hash::from_bytes(k).to_hex().to_string()
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Fact {
     agent: Agent,
@@ -84,10 +83,10 @@ pub struct Import {
     storage: Storage,
     #[command(flatten)]
     inputs: Inputs,
-    /// Attribute only observations on or after this UTC date or RFC 3339 instant.
+    /// Attribute observations from this UTC date or whole-second RFC 3339 instant.
     #[arg(long)]
     since: Option<String>,
-    /// Exclude observations at or after this UTC date or RFC 3339 instant.
+    /// Exclude observations from this UTC date or whole-second RFC 3339 instant.
     #[arg(long)]
     until: Option<String>,
     /// Explicit recursive Claude roots, including nested agents.
@@ -197,7 +196,11 @@ impl Import {
                     .timestamp()
                     .as_second());
             }
-            Ok(s.parse::<jiff::Timestamp>()?.as_second())
+            let instant = s.parse::<jiff::Timestamp>()?;
+            if instant.subsec_nanosecond() != 0 {
+                return Err("attribution bounds require whole seconds".into());
+            }
+            Ok(instant.as_second())
         };
         let start = self
             .since

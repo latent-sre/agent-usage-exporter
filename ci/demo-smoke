@@ -3,16 +3,28 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export EXPORTER_IMAGE=${1:?Supply the local image tag}
-DEMO_DIR=$(mktemp -d)
+work=$(mktemp -d)
+DEMO_DIR="$work/demo"
+mkdir -m 700 "$DEMO_DIR"
 DEMO_UID=$(id -u)
 DEMO_GID=$(id -g)
 export DEMO_DIR DEMO_UID DEMO_GID
 compose=(docker compose -p "ai-demo-$$" -f examples/compose/compose.yaml)
 cleanup() {
     "${compose[@]}" down -v
-    rm -r -- "$DEMO_DIR"
+    rm -r -- "$work"
 }
 trap cleanup EXIT
+version=$(python3 -c 'import tomllib;print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+expected="agent-usage-exporter $version"
+test "$(docker run --rm --network none --read-only --entrypoint /ai-exporter "$EXPORTER_IMAGE" --version)" = "$expected"
+# Also exercise the documented scratch Dockerfile with just the native archive.
+arch=$(docker image inspect --format '{{.Architecture}}' "$EXPORTER_IMAGE")
+context="$work/context"
+mkdir "$context"
+cp Dockerfile .dockerignore "target/delivery/$arch/ai-exporter-linux-$arch.tar.gz" "$context/"
+docker build --network=none --platform "linux/$arch" -t "localhost/agent-usage-exporter:smoke" "$context"
+test "$(docker run --rm --network none --read-only localhost/agent-usage-exporter:smoke --version)" = "$expected"
 docker run --rm --network none --read-only --tmpfs /tmp:mode=1777,size=16m "$EXPORTER_IMAGE" demo
 docker run --rm --network none --read-only --user "$DEMO_UID:$DEMO_GID" \
     --mount "type=bind,source=$DEMO_DIR,target=/demo" "$EXPORTER_IMAGE" demo --directory /demo

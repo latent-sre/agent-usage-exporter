@@ -256,21 +256,67 @@ fn split(whole: Option<u64>, part: Option<u64>) -> Result<Split, Failure> {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Span {
     pub session: Key,
     pub basis: i64,
     pub start: i64,
     pub end: i64,
-    // The same increment can be represented by a different cumulative
-    // field on another replica. Only store endpoints, never raw rows.
+    // Numeric triples preserve the existing receipt encoding. A missing
+    // endpoint is -1, outside the valid counter range. Only the first three
+    // fields can establish an interval, but all six can contradict a join.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub comparable: Vec<(i64, i64, i64)>,
     // Import hint only. The stored fact must match the same forward delta.
     #[serde(skip)]
     pub recovered: bool,
 }
+impl Span {
+    // Same field order as Totals::span. Incomplete copies may together
+    // supply both endpoints of a counter that neither could subtract.
+    pub fn endpoints(&self) -> [(i64, i64); 6] {
+        let mut fields = [(-1, -1); 6];
+        for (field, start, end) in std::iter::once((self.basis, self.start, self.end))
+            .chain(self.comparable.iter().copied())
+        {
+            if let Some(entry) = fields.get_mut(field as usize) {
+                *entry = (start, end);
+            }
+        }
+        fields
+    }
+
+    pub fn validate(&self) -> Result<(), Failure> {
+        let fields = self.endpoints();
+        let start = Totals::from_coordinates(fields.map(|(n, _)| n));
+        let end = Totals::from_coordinates(fields.map(|(_, n)| n));
+        start.validate()?;
+        end.validate()?;
+        end.difference(start)?;
+        Ok(())
+    }
+}
+
 impl Totals {
+    fn from_coordinates(fields: [i64; 6]) -> Self {
+        let [
+            total_tokens,
+            output_tokens,
+            input_tokens,
+            cached_input_tokens,
+            cache_write_input_tokens,
+            reasoning_output_tokens,
+        ] = fields.map(|n| u64::try_from(n).ok());
+        Self {
+            total_tokens,
+            output_tokens,
+            input_tokens,
+            cached_input_tokens,
+            cache_write_input_tokens,
+            reasoning_output_tokens,
+        }
+    }
+
     // Only infer zero for the complete, additive root shape seen in Codex.
     // A partial snapshot still needs an explicit baseline for later deltas.
     pub fn root_baseline(self, (seconds, nanos): (i64, u32)) -> Option<Baseline> {
@@ -300,41 +346,86 @@ impl Totals {
 
     // Only recover earlier segments on the same cumulative basis. A
     // missing breakdown must not turn an equal total into an earlier one.
-    pub fn basis(self) -> Option<(i64, u64)> {
+    fn basis(self) -> Option<(i64, u64)> {
         self.total_tokens
             .map(|v| (0, v))
             .or_else(|| self.output_tokens.map(|v| (1, v)))
             .or_else(|| self.input_tokens.map(|v| (2, v)))
     }
 
+    pub fn position_against(self, other: Self) -> Option<std::cmp::Ordering> {
+        let (basis, n) = self.basis()?;
+        let (other_basis, m) = other.basis()?;
+        if basis != other_basis {
+            return None;
+        }
+        // Without a total, two readings can have equal output but distinct
+        // input. Keep the older segment separate from the shared checkpoint.
+        if basis == 1
+            && n == m
+            && let Some((a, b)) = self.input_tokens.zip(other.input_tokens)
+        {
+            return Some(a.cmp(&b));
+        }
+        Some(n.cmp(&m))
+    }
+
+    pub fn supports_recovery(self, old: Self, basis: i64) -> bool {
+        self.basis().is_some_and(|(primary, _)| {
+            primary == basis
+                || (primary == 1
+                    && basis == 2
+                    && old.total_tokens.is_none()
+                    && old.output_tokens == self.output_tokens)
+        })
+    }
+
     pub fn span(self, old: Self, session: Key) -> Option<Span> {
-        let mut ranges = [
+        let fields = [
             (0, old.total_tokens, self.total_tokens),
             (1, old.output_tokens, self.output_tokens),
             (2, old.input_tokens, self.input_tokens),
-        ]
-        .into_iter()
-        .filter_map(|(basis, prior, current)| {
+            (3, old.cached_input_tokens, self.cached_input_tokens),
+            (
+                4,
+                old.cache_write_input_tokens,
+                self.cache_write_input_tokens,
+            ),
+            (5, old.reasoning_output_tokens, self.reasoning_output_tokens),
+        ];
+        let (basis, start, end) = fields[..3].iter().find_map(|&(basis, prior, current)| {
             let (start, end) = prior.zip(current)?;
             (end > start).then_some((basis, i64::try_from(start).ok()?, i64::try_from(end).ok()?))
-        });
-        let (basis, start, end) = ranges.next()?;
+        })?;
+        let coordinate = |n: Option<u64>| n.and_then(|v| i64::try_from(v).ok()).unwrap_or(-1);
+        let comparable = fields
+            .into_iter()
+            .filter(|(field, a, b)| *field != basis && (a.is_some() || b.is_some()))
+            .map(|(field, a, b)| (field, coordinate(a), coordinate(b)))
+            .collect();
         Some(Span {
             session,
             basis,
             start,
             end,
-            comparable: ranges.collect(),
+            comparable,
             recovered: false,
         })
     }
 
     pub fn validate(self) -> Result<(), Failure> {
         // Every credit must fit the signed SQLite and PostgreSQL guard keys.
-        if [self.input_tokens, self.output_tokens, self.total_tokens]
-            .into_iter()
-            .flatten()
-            .any(|n| n > i64::MAX as u64)
+        if [
+            self.input_tokens,
+            self.output_tokens,
+            self.total_tokens,
+            self.cached_input_tokens,
+            self.cache_write_input_tokens,
+            self.reasoning_output_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|n| n > i64::MAX as u64)
         {
             return Err(Failure::Excluded(Exclusion::InvalidTotal));
         }
@@ -344,6 +435,12 @@ impl Totals {
         {
             return Err(Failure::Invalid);
         }
+        self.validate_parts()
+    }
+
+    // Subtotals are lower bounds for absent parents. Missing fields stay
+    // unclassified, but cannot imply more usage than the reported total.
+    fn validate_parts(self) -> Result<(), Failure> {
         if self
             .cached_input_tokens
             .zip(self.input_tokens)
@@ -354,8 +451,13 @@ impl Totals {
                 .is_some_and(|(n, parent)| n > parent)
             || self
                 .input_tokens
+                .or(self.cached_input_tokens)
                 .unwrap_or(0)
-                .checked_add(self.output_tokens.unwrap_or(0))
+                .checked_add(
+                    self.output_tokens
+                        .or(self.reasoning_output_tokens)
+                        .unwrap_or(0),
+                )
                 .is_none_or(|sum| self.total_tokens.is_some_and(|n| sum > n))
         {
             return Err(Failure::Excluded(Exclusion::InvalidTotal));
@@ -370,6 +472,19 @@ impl Totals {
         let output = delta(old.output_tokens, self.output_tokens)?;
         let reasoning = delta(old.reasoning_output_tokens, self.reasoning_output_tokens)?;
         let reported = delta(old.total_tokens, self.total_tokens)?;
+        Self {
+            input_tokens: input,
+            output_tokens: output,
+            cached_input_tokens: cached,
+            cache_write_input_tokens: writes,
+            reasoning_output_tokens: reasoning,
+            total_tokens: reported,
+        }
+        .validate_parts()?;
+        // Cache writes have no verified subdivision but cannot grow at a fixed total.
+        if reported == Some(0) && writes.is_some_and(|n| n > 0) {
+            return Err(Failure::Excluded(Exclusion::InvalidTotal));
+        }
         // Nonzero cache writes have no verified subdivision in this mapping.
         let reads = if writes.is_some_and(|w| w > 0)
             || (writes.is_none() && self.cache_write_input_tokens.unwrap_or(0) > 0)

@@ -318,6 +318,6 @@ pub fn present(row: &[u8], context: &crate::provider::Context) -> bool {
         e.r#type == "event_msg"
             && e.payload.r#type == "token_count"
             && e.payload.rate_limits.is_some()
-            && context.allows_quota(e.ordinal)
+            && context.owns_record(e.ordinal)
     })
 }
