@@ -122,4 +122,4 @@ These are proposed budgets to validate on a reference machine. Record hardware, 
 
 ## Next release
 
-The [v0.2 plan](v0.2.md) builds on this release with an embedded dashboard, capacity forecasts, read-only MCP tools, terminal integrations, execution analytics, opt-in traces and logs, and more providers. It separates core targets from follow-up work, experiments and longer-term ideas.
+The [v0.2 plan](v0.2.md) prioritizes installation, [OpenCode](v0.2.md#opencode), an optional embedded dashboard, subscription forecasts and cost comparisons. It separates core targets from follow-up work, experiments and longer-term ideas.

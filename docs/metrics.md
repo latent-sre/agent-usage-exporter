@@ -38,7 +38,9 @@ These are candidate sources for version-specific tests. Publish verified support
 
 Select one live writer per measure as described in [telemetry](telemetry.md). All agent families below apply only to verified inputs in this matrix. The exporter supplies its own health, delivery and storage measurements. Keep a specific capability disabled when the source lacks the needed evidence.
 
-Use bounded agent, model, tool, reason, state and destination values. The [exact model allowlist](../src/provider.rs) includes selected [Claude](https://platform.claude.com/docs/en/models/overview) and [Codex](https://developers.openai.com/codex/models/) IDs. Unrecognized models map to `unknown`. Reserve explicit aliases for destinations and quota scopes. Never label by request, session, task, account ID, email, filesystem path, URL, raw tool name or error text. Evaluate provider, billing mode, execution mode and reasoning effort as optional bounded reporting dimensions before adding them to any live series.
+Use bounded agent, model, tool, reason, state and destination values. The [exact model allowlist](../src/provider.rs) includes selected [Claude](https://platform.claude.com/docs/en/models/overview) and [Codex](https://developers.openai.com/codex/models/) IDs. Unrecognized models map to `unknown`. Reserve explicit aliases for destinations and quota scopes. Never label by request, session, task, account ID, email, filesystem path, URL, raw tool name or error text. Keep execution mode and reasoning effort subject to separate cardinality review.
+
+**v0.2 compatibility.** Use [usage attribution](accounting.md#usage-attribution) for scoped reports. Preserve the names, units, label sets and OTLP attribute sets of existing instruments. Qualifying OpenCode adds one bounded `agent` value. Keep account aliases and raw provider IDs out of labels and resource attributes. Introduce a provider or billing breakdown in telemetry only through a separately reviewed, bounded instrument. Check that existing Grafana totals remain unchanged when a breakdown is enabled. Never sum multiple views of the same requests.
 
 ## First preview
 
