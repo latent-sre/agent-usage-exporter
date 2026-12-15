@@ -72,21 +72,20 @@ impl Window {
             Some(u64::try_from(
                 OffsetDateTime::parse(&stamp, &Rfc3339)?.unix_timestamp(),
             )?)
-        } else {
+        } else if let Some(seconds) = self.reset_in_seconds {
             // A repaint may repeat a cached countdown. It must never extend a
             // known deadline or renew freshness without a changed balance.
-            let deadline = self
-                .reset_in_seconds
-                .map(|s| now.checked_add(s).ok_or("invalid reset"))
-                .transpose()?;
             // Zero explicitly ends the window, even if the first estimate
             // was later. Repeated zeroes keep the original expiry.
             if let Some(previous) = old.filter(|s| {
-                s.balance == balance && s.reset.is_some_and(|t| deadline != Some(now) || t <= now)
+                s.balance == balance && s.reset.is_some_and(|t| seconds != 0 || t <= now)
             }) {
                 return Ok(previous);
             }
-            deadline
+            Some(now.checked_add(seconds).ok_or("invalid reset")?)
+        } else {
+            // A reported balance with neither reset field uses TTL alone.
+            None
         };
         let saved = Saved {
             balance,

@@ -100,7 +100,7 @@ def check():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", type=Path, default=Path("target/release/ai-exporter"))
+    parser.add_argument("--binary", type=Path, default=Path("target/release/agent-usage-exporter"))
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.inside:

@@ -1,6 +1,7 @@
 //! The same transaction and revision rules apply to local and shared stores.
 use super::*;
 use crate::tokens::Span;
+use intervals::Check;
 use sqlx::{
     Connection,
     any::AnyConnectOptions,
@@ -303,17 +304,27 @@ pub(super) async fn next_guard(
     Ok(next)
 }
 
-fn bind_guards(fact: &mut Fact, guards: Vec<Span>) {
+fn bind_guards(fact: &mut Fact, guards: Vec<Span>) -> Result<()> {
     for guard in guards {
-        if !fact
+        let prior = fact
             .span
-            .iter()
-            .chain(fact.retained.iter().flatten())
-            .any(|s| contains(s, &guard))
-        {
+            .iter_mut()
+            .chain(fact.retained.iter_mut().flatten())
+            .find(|s| contains(s, &guard));
+        if let Some(prior) = prior {
+            // An identical historical guard adds no evidence. It must still
+            // be suppressible after validation rules become stricter.
+            if (prior.start, prior.end) == (guard.start, guard.end)
+                && prior.comparable != guard.comparable
+            {
+                *prior = intervals::merge_span(prior, &guard)
+                    .ok_or("contradictory retained interval")?;
+            }
+        } else {
             fact.retained.get_or_insert_default().push(guard);
         }
     }
+    Ok(())
 }
 
 // An event may acquire reservations on more than one cumulative basis.
@@ -321,7 +332,7 @@ fn bind_guards(fact: &mut Fact, guards: Vec<Span>) {
 // take another event's interval. The scope lock covers both operations.
 async fn reserve(db: &mut AnyConnection, scope: &str, id: &str, span: &Span) -> Result<bool> {
     let session = hex(span.session);
-    if super::cross_basis_overlap(db, scope, id, span).await? {
+    if intervals::conflicts(db, scope, id, span, Check::Admission).await? {
         return Ok(false);
     }
     // Guards on a basis are disjoint. The first interval ending after
@@ -375,6 +386,7 @@ impl Writer<'_> {
         }
         let mut payload = serde_json::to_string(fact)?;
         let mut digest = fingerprint(self.secret, id, revision, &payload);
+        let mut enrichment = None;
         let now = crate::now() as i64;
         let db = &mut *self.tx;
         if fact.deleted && fact.agent == Agent::Codex {
@@ -382,18 +394,31 @@ impl Writer<'_> {
             // Bind our established guards before dropping the live projection.
             let mut canonical = fact.clone();
             let history = recovery::evidence(db, self.scope, self.secret, id).await?;
-            bind_guards(&mut canonical, history.spans);
+            bind_guards(&mut canonical, history.spans)?;
+            // A suppression clears the event's conflict flag. Even an
+            // already reserved range can now carry stronger endpoints.
+            for span in canonical
+                .span
+                .iter()
+                .chain(canonical.retained.iter().flatten())
+            {
+                if intervals::conflicts(db, self.scope, id, span, Check::Verification).await? {
+                    return Err("incompatible suppression boundary".into());
+                }
+            }
             payload = serde_json::to_string(&canonical)?;
             digest = fingerprint(self.secret, id, revision, &payload);
         } else if !fact.deleted {
-            let current: Option<(i64, i64, String, String)> = sqlx::query_as(
-                "SELECT deleted,revision,digest,payload FROM aue_events WHERE scope=$1 AND event_id=$2",
+            let current: Option<(i64, i64, String, String, i64)> = sqlx::query_as(
+                "SELECT deleted,revision,digest,payload,conflicted FROM aue_events WHERE scope=$1 AND event_id=$2",
             )
             .bind(self.scope)
             .bind(id)
             .fetch_optional(&mut *db)
             .await?;
-            if let Some((deleted, mut rev, mut prior_digest, mut prior_payload)) = current {
+            if let Some((deleted, mut rev, mut prior_digest, mut prior_payload, conflicted)) =
+                current
+            {
                 if deleted != 0 {
                     // A logical deletion keeps earlier normalized history.
                     // A replica's delayed correction belongs to that history,
@@ -427,13 +452,13 @@ impl Writer<'_> {
                     }
                     let prior: Fact = serde_json::from_str(&prior_payload)?;
                     let mut canonical = fact.clone();
-                    canonical.project = prior.project;
-                    canonical.task = prior.task;
+                    canonical.project.clone_from(&prior.project);
+                    canonical.task.clone_from(&prior.task);
                     if revision > rev && deleted == 0 && canonical.span.is_some() {
                         // Bind the peer's existing reservations to a correction.
                         // Never infer a reservation from a rejected observation.
                         let history = recovery::evidence(db, self.scope, self.secret, id).await?;
-                        bind_guards(&mut canonical, history.spans);
+                        bind_guards(&mut canonical, history.spans)?;
                     } else if revision == rev
                         && canonical.retained.iter().flatten().all(|s| {
                             prior
@@ -444,16 +469,24 @@ impl Writer<'_> {
                         })
                     {
                         // A retry can lack the receiving peer's extra evidence.
-                        canonical.retained = prior.retained;
+                        canonical.retained.clone_from(&prior.retained);
                     }
-                    // Older peers sent only the primary interval. Missing
-                    // secondary coordinates alone are not a conflict. Match
-                    // the original encoding without relaxing any usage checks.
-                    if revision == rev
+                    // Never turn a retry into a new user correction. Keep
+                    // weaker receipts immutable and deliver a stronger
+                    // observation once, under the original revision.
+                    if revision == 1
+                        && rev == 1
+                        && conflicted == 0
+                        && let Some(merged) = intervals::merge_replay(&prior, &canonical)
+                    {
+                        canonical = merged;
+                        enrichment = canonical.span.clone();
+                    } else if revision == rev
+                        && rev > 1
                         && let (Some(old), Some(new)) = (&prior.span, &mut canonical.span)
-                        && (old.comparable.is_empty() || new.comparable.is_empty())
                         && (old.session, old.basis, old.start, old.end)
                             == (new.session, new.basis, new.start, new.end)
+                        && !intervals::inconsistent(old, new)
                     {
                         new.comparable.clone_from(&old.comparable);
                     }
@@ -493,7 +526,19 @@ impl Writer<'_> {
                OR (aue_events.deleted=1 AND excluded.deleted=1 AND
                    (excluded.revision,excluded.digest)>(aue_events.revision,aue_events.digest))")
             .bind(self.scope).bind(id).bind(revision).bind(&digest).bind(fact.at).bind(&payload).bind(deleted).execute(&mut *db).await?;
-        let mut result = if changed.rows_affected() == 1 {
+        let mut result = if let Some(span) = &enrichment {
+            // The insert above retained the new evidence without replacing
+            // the existing revision. Check both neighbors before selecting it.
+            let conflict = intervals::conflicts(db, self.scope, id, span, Check::Admission).await?;
+            sqlx::query("UPDATE aue_events SET digest=$1,payload=$2,conflicted=$3 WHERE scope=$4 AND event_id=$5")
+                .bind(&digest).bind(&payload).bind(i64::from(conflict))
+                .bind(self.scope).bind(id).execute(&mut *db).await?;
+            if conflict {
+                Applied::Conflict
+            } else {
+                Applied::Repeat
+            }
+        } else if changed.rows_affected() == 1 {
             if revision == 1 {
                 Applied::New
             } else {
@@ -509,7 +554,7 @@ impl Writer<'_> {
             }
         };
         // Different machines can observe different intermediate totals. Keep
-        // already credited intervals and quarantine any intersecting new one.
+        // prior credits and quarantine overlapping or contradictory usage.
         if let Some(span) = &fact.span
             && matches!(result, Applied::New | Applied::Revised)
             && !fact.deleted

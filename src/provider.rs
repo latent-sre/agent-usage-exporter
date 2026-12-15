@@ -127,7 +127,7 @@ pub struct Context {
     #[serde(default)]
     pub version: Option<String>,
 }
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Workload {
     Fork,
@@ -229,28 +229,43 @@ struct Header {
     created_at: Option<String>,
 }
 
-/// Recognize only the canonical prefix of large, non-accounting Codex rows.
-/// Unknown event types and unrecognized layouts stay on the error path.
-/// Never decode or retain the content body.
-pub fn oversized_content(agent: Agent, line: &[u8]) -> bool {
-    if agent != Agent::Codex {
-        return false;
-    }
-    const PAYLOAD: &[u8] = br#","payload":"#;
-    let prefix = &line[..line.len().min(512)];
-    let Some(end) = prefix.windows(PAYLOAD.len()).position(|w| w == PAYLOAD) else {
-        return false;
-    };
-    let mut header = prefix[..end].to_vec();
+#[derive(Deserialize)]
+struct Kind {
+    r#type: String,
+}
+
+// A bounded prefix can prove a non-header without decoding the content body.
+fn oversized_header(prefix: &[u8]) -> Option<(Header, &[u8])> {
+    const PAYLOAD: &[u8] = br#""payload""#;
+    let end = prefix.windows(PAYLOAD.len()).position(|w| w == PAYLOAD)?;
+    let mut header = prefix[..end].trim_ascii_end().strip_suffix(b",")?.to_vec();
     header.push(b'}');
-    let Ok(header) = serde_json::from_slice::<Header>(&header) else {
-        return false;
-    };
-    let payload = &prefix[end + PAYLOAD.len()..];
-    match header.kind.as_str() {
-        "response_item" => payload.starts_with(br#"{"type":""#),
-        "event_msg" => payload.starts_with(br#"{"type":"item_completed","#),
-        _ => false,
+    let payload = prefix[end + PAYLOAD.len()..]
+        .trim_ascii_start()
+        .strip_prefix(b":")?;
+    Some((decode(&header).ok()?, payload.trim_ascii_start()))
+}
+
+impl Context {
+    pub fn oversized_content(&mut self, agent: Agent, line: &[u8]) -> bool {
+        if agent != Agent::Codex {
+            return false;
+        }
+        let prefix = &line[..line.len().min(512)];
+        // Invalidate ownership before committing a partial skip. The type can
+        // even follow the entire oversized payload, beyond our read budget.
+        let Some((header, payload)) =
+            oversized_header(prefix).filter(|(header, _)| header.kind != "session_meta")
+        else {
+            self.fork = true;
+            self.cancel_pending_root();
+            return false;
+        };
+        match header.kind.as_str() {
+            "response_item" => payload.starts_with(br#"{"type":""#),
+            "event_msg" => payload.starts_with(br#"{"type":"item_completed","#),
+            _ => false,
+        }
     }
 }
 
@@ -270,16 +285,18 @@ pub fn observed(row: &[u8]) -> Option<OffsetDateTime> {
 impl Context {
     // A fork header occupies the cutoff ordinal. A subagent's first own
     // record is at its boundary, so that boundary is inclusive.
-    fn owns_ordinal(&self, ordinal: Option<u64>) -> bool {
-        self.child_after
-            .is_none_or(|end| ordinal.is_some_and(|n| n > end))
+    pub fn owns_record(&self, ordinal: Option<u64>) -> bool {
+        !self.fork
+            && self
+                .child_after
+                .is_none_or(|end| ordinal.is_some_and(|n| n > end))
             && self
                 .subagent_start
                 .is_none_or(|start| ordinal.is_some_and(|n| n >= start))
     }
 
-    pub fn allows_quota(&self, ordinal: Option<u64>) -> bool {
-        !self.fork && self.owns_ordinal(ordinal)
+    pub fn cancel_pending_root(&mut self) {
+        self.root_started = None;
     }
 
     pub fn resume_history(&mut self, latest: Baseline) {
@@ -307,18 +324,27 @@ impl Context {
         }
         // A malformed envelope (e.g. a numeric timestamp) can hide a
         // repeated session header before we can even inspect its kind.
-        let header: Header = decode(row).inspect_err(|_| self.root_started = None)?;
-        if agent == Agent::Codex && header.kind == "session_meta" {
-            // A second header may change the inherited history before the
-            // first snapshot, even if its timestamp or payload fails validation.
-            self.root_started = None;
+        let header: Header = decode(row).inspect_err(|_| {
+            self.cancel_pending_root();
+            if agent == Agent::Codex
+                && !decode::<Kind>(row).is_ok_and(|h| h.r#type != "session_meta")
+            {
+                self.fork = true;
+            }
+        })?;
+        let session_header = agent == Agent::Codex && header.kind == "session_meta";
+        if session_header {
+            self.cancel_pending_root();
         }
         let observed = header
             .timestamp
             .or(header.created_at)
             .map(|s| OffsetDateTime::parse(&s, &Rfc3339))
             .transpose()
-            .map_err(|_| Failure::Invalid)?;
+            .map_err(|_| {
+                self.fork |= session_header;
+                Failure::Invalid
+            })?;
         let time = observed.map(|t| t.unix_timestamp());
         let usage = match (agent, header.kind.as_str()) {
             (Agent::Claude, "assistant") => {
@@ -365,7 +391,11 @@ impl Context {
                 }
             }
             (Agent::Codex, "session_meta" | "turn_context" | "event_msg") => {
-                return self.codex(secret, row, &header.kind, observed, live_cutoff);
+                // An invalid replacement header cannot leave the old session
+                // eligible to claim its successor's usage or quota.
+                return self
+                    .codex(secret, row, &header.kind, observed, live_cutoff)
+                    .inspect_err(|_| self.fork |= session_header);
             }
             _ => return Ok(Record::Ignore),
         };
@@ -373,9 +403,6 @@ impl Context {
     }
 
     fn codex_session(&self) -> Result<Key, Failure> {
-        if self.fork {
-            return Err(Failure::Excluded(Exclusion::AmbiguousInheritance));
-        }
         self.session
             .ok_or(Failure::Excluded(Exclusion::MissingIdentity))
     }
@@ -432,7 +459,7 @@ impl Context {
         {
             return Ok(Record::Ignore);
         }
-        if kind != "session_meta" && !self.owns_ordinal(ordinal) {
+        if kind != "session_meta" && !self.owns_record(ordinal) {
             return Err(Failure::Excluded(Exclusion::AmbiguousInheritance));
         }
         match kind {
@@ -440,15 +467,18 @@ impl Context {
                 let id = identity(p.id.as_deref())
                     .ok_or(Failure::Excluded(Exclusion::MissingIdentity))?;
                 let session = key(secret, &[b"codex", id]);
+                // Any part of a fork declaration requires a verified boundary,
+                // including when the parent identifier itself is missing.
+                let fork_evidence = p.forked_from_id.is_some()
+                    || p.forked_from_ordinal_exclusive.is_some()
+                    || p.history_base.is_some()
+                    || p.attached_thread.unwrap_or(false);
                 let root = ordinal == Some(0)
                     && p.history_mode.as_deref() == Some("paginated")
                     && p.session_id.as_deref() == p.id.as_deref()
-                    && p.forked_from_id.is_none()
-                    && p.forked_from_ordinal_exclusive.is_none()
-                    && p.history_base.is_none()
+                    && !fork_evidence
                     && p.subagent_history_start_ordinal.is_none()
-                    && p.parent_thread_id.is_none()
-                    && !p.attached_thread.unwrap_or(false);
+                    && p.parent_thread_id.is_none();
                 if self.session.is_some() && self.session != Some(session) {
                     self.fork = true;
                     return Err(Failure::Excluded(Exclusion::SessionMismatch));
@@ -471,7 +501,7 @@ impl Context {
                     }
                     _ => None,
                 };
-                let unresolved = p.forked_from_id.is_some() && child_after.is_none();
+                let unresolved = fork_evidence && child_after.is_none();
                 if self.session != Some(session) {
                     *self = Self {
                         session: Some(session),
@@ -487,10 +517,7 @@ impl Context {
                     return Ok(Record::SessionStart {
                         time,
                         version: self.version.clone(),
-                        start: p
-                            .forked_from_id
-                            .is_none()
-                            .then(|| key(secret, &[b"session-start", &session])),
+                        start: (!fork_evidence).then(|| key(secret, &[b"session-start", &session])),
                     });
                 }
                 self.fork |= unresolved
@@ -565,11 +592,8 @@ impl Context {
         let mut recovering = false;
         let mut joining = false;
         if let Some(latest) = self.frontier {
-            let comparable = total
-                .basis()
-                .zip(latest.last.basis())
-                .filter(|((a, _), (b, _))| a == b);
-            let before = comparable.is_some_and(|((_, n), (_, m))| n < m)
+            let position = total.position_against(latest.last);
+            let before = position.is_some_and(|p| p.is_lt())
                 && match (observed, latest.timestamp()) {
                     (Some(t), Some(last)) => (t.unix_timestamp(), t.nanosecond()) <= last,
                     (None, None) => true,
@@ -579,7 +603,7 @@ impl Context {
             // baseline-only tail. Let the ledger check for prior credit.
             // A different breakdown at the same endpoint is evidence
             // for comparison, never a replacement for the shared baseline.
-            joining = base.is_some() && comparable.is_some_and(|((_, n), (_, m))| n == m);
+            joining = base.is_some() && position.is_some_and(|p| p.is_eq());
             recovering = before || joining;
             if !recovering {
                 base = Some(latest);
@@ -607,7 +631,7 @@ impl Context {
             let guard = span
                 .as_mut()
                 .ok_or(Failure::Excluded(Exclusion::InvalidTotal))?;
-            if total.basis().is_none_or(|(basis, _)| guard.basis != basis) {
+            if !total.supports_recovery(old.last, guard.basis) {
                 return Err(Failure::Excluded(Exclusion::InvalidTotal));
             }
             guard.recovered = true;

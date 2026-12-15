@@ -26,7 +26,7 @@ export PGUSER=trial PGHOST="$work" PGPORT=5432 PGDATABASE=postgres
 openssl rand -hex 32 > "$work/key"
 printf '%s\n' '{"type":"assistant","requestId":"synthetic","message":{"id":"r","usage":{"output_tokens":80}}}' > "$work/input"
 options=(--hybrid --key-file "$work/key" --postgres-file "$work/url" --installation a --account test --history-dir "$work/offline")
-exporter=target/debug/ai-exporter
+exporter=target/debug/agent-usage-exporter
 cargo build --locked
 # Independent installations can bootstrap a completely empty shared
 # database at the same time. Every writer must succeed, with one credit.

@@ -628,6 +628,7 @@ claude = ["claude"]
         # balance becomes a fraction, Grafana returns an empty data frame.
         check(16, "ai_quota_remaining_units", amounts, unit_dimensions, gauge=True)
         update = {"quota": {"3p-weekly": dict(remaining_fraction=0.2, reset_time=deadline),
+                            "gemini-weekly": dict(remaining_fraction=0.9378),
                             "gemini-5h": dict(disabled=True)}}
         subprocess.run([args.binary.resolve(), "agy-quota", "--directory", work / "agy-quota"],
                        input=json.dumps(update).encode(), check=True, cwd=work)
@@ -635,13 +636,55 @@ claude = ["claude"]
         restored[("agy", "3p-weekly", "local", "weekly")] = 0.2
         check(8, "ai_quota_remaining_ratio", restored, dimensions, gauge=True)
         check(16, "ai_quota_remaining_units", {}, unit_dimensions, gauge=True)
+        check(None, "ai_quota_reset_timestamp_seconds",
+              {k: reset for k in restored if k[1] != "gemini-weekly"}, dimensions, gauge=True)
+
+        # A replacement file declares a fork but omits its logical parent ID.
+        # The copied 80 -> 100 snapshots must not refresh quota or earn credit.
+        replacement = work / "child"
+        header = dict(type="session_meta", ordinal=30, payload=dict(
+            id="child", history_mode="paginated", forked_from_ordinal_exclusive=30,
+            history_base=dict(thread_id="demo", end_ordinal_exclusive=30)))
+        replacement.write_text(json.dumps(header) + "\n")
+        replacement.replace(sources[1])
+        wait(lambda: 'ai_collector_records_processed_total{agent="codex"} 3\n'
+             in read(metrics, token=scrape_token), "replacement header")
+        with sources[1].open("a") as out:
+            for ordinal, n in [(16, 80), (17, 100)]:
+                row = codex(total_tokens=n)
+                row.update(ordinal=ordinal, timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat())
+                row["payload"]["rate_limits"] = quota["payload"]["rate_limits"]
+                print(json.dumps(row), file=out)
+        check(21, "ai_collector_accounting_exclusions", {("codex", "ambiguous_inheritance"): 2},
+              by_reason)
+        totals(0, 0)
+        check(8, "ai_quota_remaining_ratio", restored, dimensions, gauge=True)
+
+        # A newline ends an unreadable header. The previous owner cannot
+        # claim either the next two token deltas or the child's quota.
+        owner = dict(type="session_meta", payload=dict(id="parent"))
+        replacement.write_text(json.dumps(owner) + "\n" + json.dumps(codex(total_tokens=80)) + "\n")
+        replacement.replace(sources[1])
+        wait(lambda: 'ai_collector_records_processed_total{agent="codex"} 7\n'
+             in read(metrics, token=scrape_token), "parent baseline")
+        with sources[1].open("a") as out:
+            print('{"type":"session_meta","payload":{"forked_from_id":"parent",', file=out)
+            for n in (100, 115):
+                row = codex(total_tokens=n)
+                row["timestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                row["payload"]["rate_limits"] = quota["payload"]["rate_limits"]
+                print(json.dumps(row), file=out)
+        check(21, "ai_collector_accounting_exclusions", {("codex", "ambiguous_inheritance"): 4},
+              by_reason)
+        totals(0, 0)
+        check(8, "ai_quota_remaining_ratio", restored, dimensions, gauge=True)
     if args.hold:
         input("Press Enter to stop the temporary stack. ")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", type=Path, default=HERE.parent / "target/release/ai-exporter")
+    parser.add_argument("--binary", type=Path, default=HERE.parent / "target/release/agent-usage-exporter")
     parser.add_argument("--grafana-home", type=Path, required=True)
     parser.add_argument("--alloy", action="store_true")
     parser.add_argument("--headless", action="store_true")

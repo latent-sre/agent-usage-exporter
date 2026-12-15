@@ -21,7 +21,7 @@ impl Drop for Server {
 }
 impl Server {
     fn start(dir: &Path, args: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
             .current_dir(dir)
             .args([
                 "serve",
@@ -429,7 +429,7 @@ async fn copies_replay_bad_data_and_private_state() {
     fs::write(&copy, "").unwrap();
     let server = Server::start(dir.path(), &["--claude", "a", "--claude", "b"]);
     server.expect(&[UP]).await;
-    let second = Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
+    let second = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
         .current_dir(dir.path())
         .args(["serve", "--state-dir", "state", "--claude", "PRIVATE"])
         .output()
@@ -515,10 +515,10 @@ async fn codex_inheritance_and_restart() {
     server
         .expect(&[
             expected,
-            // A changed session header and two inherited totals (120 and 200).
-            r#"ai_collector_accounting_discrepancies_total{agent="codex"} 3"#,
+            // A changed session, its inherited model context and two totals (120 and 200).
+            r#"ai_collector_accounting_discrepancies_total{agent="codex"} 4"#,
             r#"ai_collector_accounting_exclusions_total{agent="codex",reason="session_mismatch"} 1"#,
-            r#"ai_collector_accounting_exclusions_total{agent="codex",reason="ambiguous_inheritance"} 2"#,
+            r#"ai_collector_accounting_exclusions_total{agent="codex",reason="ambiguous_inheritance"} 3"#,
         ])
         .await;
 }
@@ -1220,7 +1220,7 @@ async fn oversized_snapshot_is_distinct_from_queue_pressure() {
         .parse::<u64>()
         .unwrap();
     assert!(size > 64);
-    let schema = Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
+    let schema = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
         .arg("config-schema")
         .output()
         .unwrap();
@@ -1671,7 +1671,11 @@ async fn late_rows_never_turn_back_freshness_and_unknown_time_stays_absent() {
     assert!(!body.contains("ai_collector_last_event_timestamp_seconds"));
     let t = OffsetDateTime::now_utc().unix_timestamp();
     let mut rows = String::new();
-    for (id, seconds) in [("later", t + 2), ("earlier", t), ("old", t - 86400 * 90)] {
+    for (id, seconds) in [
+        ("later", t + 2),
+        ("earlier", t + 1),
+        ("old", t - 86400 * 90),
+    ] {
         let stamp = OffsetDateTime::from_unix_timestamp(seconds)
             .unwrap()
             .format(&Rfc3339)

@@ -3,7 +3,7 @@ use serde_json::json;
 use std::os::unix::fs::{MetadataExt, symlink};
 
 fn send(dir: &Path, data: &[u8], success: bool) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ai-exporter"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
         .current_dir(dir)
         .args(["claude-quota", "--directory", "quota"])
         .stdin(Stdio::piped())

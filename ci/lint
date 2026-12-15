@@ -7,6 +7,7 @@ shellcheck .githooks/pre-push ci/*
 actionlint
 ./ci/test-pr-scope
 ./ci/test-paths
+python3 -B packaging/test_prerelease.py
 
 # The independent trial packages intentionally retain their own dependencies.
 cargo machete --skip trials --skip-target-dir
