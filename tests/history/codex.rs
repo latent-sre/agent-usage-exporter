@@ -767,3 +767,64 @@ fn malformed_fork_declaration_does_not_reuse_a_previous_session() {
         assert_eq!(run(root, &[], &["verify"])["tokens"], 0);
     }
 }
+
+#[test]
+fn flat_output_does_not_hide_the_intervening_input_increment() {
+    let row = |second, input, output| {
+        json!({"type":"event_msg",
+        "timestamp":format!("2026-01-01T00:00:0{second}Z"),
+        "payload":{"type":"token_count","info":{"total_token_usage":{
+            "input_tokens":input,"output_tokens":output}}}})
+    };
+    let rows = [
+        row(1, 100, 10),
+        row(2, 120, 20),
+        row(3, 130, 20),
+        row(4, 140, 30),
+    ];
+    for order in [None, Some([0, 1, 2]), Some([2, 1, 0]), Some([2, 0, 1])] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        if let Some(indices) = order {
+            for i in indices {
+                let file = i.to_string();
+                segment(root, &file, &rows[i..=i + 1]);
+                let since = format!("2026-01-01T00:00:0{i}Z");
+                run(root, &[], &["import", "--codex", &file, "--since", &since]);
+            }
+        } else {
+            segment(root, "all", &rows);
+            run(root, &[], &["import", "--codex", "all"]);
+        }
+        let report = run(root, &[], &["report"]);
+        assert_eq!(report["total"]["tokens"], 60, "{order:?}");
+        assert_eq!(report["total"]["quantities"]["input_inclusive"], 40);
+        assert_eq!(report["total"]["quantities"]["output_inclusive"], 20);
+        assert_eq!(report["coverage"], "selected_inputs");
+        assert_eq!(run(root, &[], &["verify"])["tokens"], 60);
+    }
+}
+
+#[test]
+fn oversized_replacement_header_blocks_later_inherited_increments() {
+    let payload = json!({"id":"child","forked_from_id":"parent","extra":"x".repeat(1024*1024)});
+    for header in [
+        format!(r#"{{"type":"session_meta","payload":{payload}}}"#),
+        format!(r#"{{"type":"session_meta", "payload":{payload}}}"#),
+        format!(r#"{{"payload":{payload},"type":"session_meta"}}"#),
+    ] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        segment(root, "session", &[point(1, 80)]);
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("session"))
+            .unwrap();
+        write!(file, "{header}").unwrap();
+        run(root, &[], &["import", "--codex", "session"]);
+        writeln!(file, "\n{}\n{}", point(2, 100), point(3, 115)).unwrap();
+        run(root, &[], &["import", "--codex", "session"]);
+        assert_eq!(run(root, &[], &["verify"])["tokens"], 0);
+    }
+}

@@ -229,28 +229,43 @@ struct Header {
     created_at: Option<String>,
 }
 
-/// Recognize only the canonical prefix of large, non-accounting Codex rows.
-/// Unknown event types and unrecognized layouts stay on the error path.
-/// Never decode or retain the content body.
-pub fn oversized_content(agent: Agent, line: &[u8]) -> bool {
-    if agent != Agent::Codex {
-        return false;
-    }
-    const PAYLOAD: &[u8] = br#","payload":"#;
-    let prefix = &line[..line.len().min(512)];
-    let Some(end) = prefix.windows(PAYLOAD.len()).position(|w| w == PAYLOAD) else {
-        return false;
-    };
-    let mut header = prefix[..end].to_vec();
+#[derive(Deserialize)]
+struct Kind {
+    r#type: String,
+}
+
+// A bounded prefix can prove a non-header without decoding the content body.
+fn oversized_header(prefix: &[u8]) -> Option<(Header, &[u8])> {
+    const PAYLOAD: &[u8] = br#""payload""#;
+    let end = prefix.windows(PAYLOAD.len()).position(|w| w == PAYLOAD)?;
+    let mut header = prefix[..end].trim_ascii_end().strip_suffix(b",")?.to_vec();
     header.push(b'}');
-    let Ok(header) = serde_json::from_slice::<Header>(&header) else {
-        return false;
-    };
-    let payload = &prefix[end + PAYLOAD.len()..];
-    match header.kind.as_str() {
-        "response_item" => payload.starts_with(br#"{"type":""#),
-        "event_msg" => payload.starts_with(br#"{"type":"item_completed","#),
-        _ => false,
+    let payload = prefix[end + PAYLOAD.len()..]
+        .trim_ascii_start()
+        .strip_prefix(b":")?;
+    Some((decode(&header).ok()?, payload.trim_ascii_start()))
+}
+
+impl Context {
+    pub fn oversized_content(&mut self, agent: Agent, line: &[u8]) -> bool {
+        if agent != Agent::Codex {
+            return false;
+        }
+        let prefix = &line[..line.len().min(512)];
+        // Invalidate ownership before committing a partial skip. The type can
+        // even follow the entire oversized payload, beyond our read budget.
+        let Some((header, payload)) =
+            oversized_header(prefix).filter(|(header, _)| header.kind != "session_meta")
+        else {
+            self.fork = true;
+            self.cancel_pending_root();
+            return false;
+        };
+        match header.kind.as_str() {
+            "response_item" => payload.starts_with(br#"{"type":""#),
+            "event_msg" => payload.starts_with(br#"{"type":"item_completed","#),
+            _ => false,
+        }
     }
 }
 
@@ -311,10 +326,6 @@ impl Context {
         // repeated session header before we can even inspect its kind.
         let header: Header = decode(row).inspect_err(|_| {
             self.cancel_pending_root();
-            #[derive(Deserialize)]
-            struct Kind {
-                r#type: String,
-            }
             if agent == Agent::Codex
                 && decode::<Kind>(row).is_ok_and(|h| h.r#type == "session_meta")
             {

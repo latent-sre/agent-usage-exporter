@@ -134,6 +134,14 @@ The packaged amd64 build passed the [synthetic stack](../examples/README.md) wit
 
 A temporary Ed25519 key signed the [release manifest](release.md) for these local builds. Verification passed, including an all-platform OCI copy between local layouts with the digest preserved. The signing tests reject a different key or modified manifest. A local rehearsal using simulated GitHub responses verified all 13 assets and the draft, image and prerelease sequence. No release key, real tag, remote registry write or GitHub release was used.
 
+## RC1 accounting review
+
+On 2026-12-15 UTC, synthetic cases against `6b98de7` exposed double credit for incomplete Codex forks, contradictory cache and reasoning breakdowns, an oversized replacement header, truncated import bounds, stale explicit-file appends and stale Antigravity reset times. The prerelease guard test also failed in a scratch checkout with version `0.1.0`. The [guard tests](../packaging/test_prerelease.py) now use a fixed candidate and independently reject stable and development versions.
+
+The [Codex fixtures](../tests/history/codex.rs) check a parent and copied child in both orders. The expected credit is 20, down from 40. The [recovery exercise](../examples/README.md#restart-recovery) checks two inherited observations against the scrape, Prometheus, Grafana and decoded HTTP and gRPC exports. Independent SQLite import windows and offline PostgreSQL replicas now flag contradictory subtotals at a shared total of 80 and preserve the first interval. On the earlier build a 100-token report could silently move one token from cache reads to input and one from output to reasoning.
+
+Review of `c76a5c1` reproduced two further failures. Input-only growth during a flat output count yielded 40 of 60 tokens. An oversized header following an existing baseline allowed 35 inherited tokens. The follow-up tests require 60 and zero respectively, including reordered inputs and a restart mid-row. The follow-up passed 110 regular Rust tests and 17 disposable PostgreSQL 18.7 tests on Linux amd64 with Rust 1.100.1. These fixtures do not establish the frequency of malformed records in real sessions or retroactively correct existing history. See the [upgrade guidance](history.md#scope-and-corrections).
+
 ## Private v0.1 review
 
 The 2026-12-14 Linux amd64 review after the elapsed reset fix used Rust 1.100.1. All 100 regular tests and 16 disposable PostgreSQL tests passed. The [stack checks](../examples/README.md) exercised native Claude and Codex via Alloy and both Antigravity file formats. Repeating downtime records recovered 1,105 Claude, 37 Codex and 531 interactive Antigravity tokens once, with zero live usage across the scrape, Prometheus, Grafana queries and both Collector outputs. Changing an absolute balance to a fraction removed its old gauge after restart.

@@ -91,23 +91,29 @@ pub(super) enum Coverage {
 // boundary, the corresponding cumulative coordinates must agree. Between
 // boundaries they must remain monotonic.
 pub(super) fn inconsistent(a: &Span, b: &Span) -> bool {
-    fn disagrees(x: i64, y: i64, u: i64, v: i64) -> bool {
+    fn disagrees(x: i64, y: i64, u: i64, v: i64, shared: bool) -> bool {
         if u < 0 || v < 0 {
             return false;
         }
         match x.cmp(&y) {
             std::cmp::Ordering::Less => u > v,
-            std::cmp::Ordering::Equal => u != v,
+            std::cmp::Ordering::Equal => shared && u != v,
             std::cmp::Ordering::Greater => u < v,
         }
     }
     coordinates(a).any(|(basis, lo, hi)| {
+        // Input can advance at a fixed output count and vice versa. Only
+        // total identifies a boundary across both independent classes.
+        // Exact replays must still agree on every observed coordinate.
+        let shared = a.basis == 0
+            || (a.start, a.end) == (b.start, b.end)
+            || matches!((a.basis, basis), (1, 5) | (2, 3 | 4));
         coordinates(b).any(|(other, start, end)| {
             basis == other
-                && (disagrees(a.start, b.start, lo, start)
-                    || disagrees(a.end, b.end, hi, end)
-                    || disagrees(a.end, b.start, hi, start)
-                    || disagrees(a.start, b.end, lo, end))
+                && (disagrees(a.start, b.start, lo, start, shared)
+                    || disagrees(a.end, b.end, hi, end, shared)
+                    || disagrees(a.end, b.start, hi, start, shared)
+                    || disagrees(a.start, b.end, lo, end, shared))
         })
     })
 }
