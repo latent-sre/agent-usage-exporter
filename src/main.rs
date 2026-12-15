@@ -92,12 +92,21 @@ enum Command {
     Openapi,
     /// Show the agreement for the bundled TLS trust data.
     TrustDataLicense,
-    /// Check explicitly selected JSONL files without reading their contents.
-    Discover(Inputs),
+    /// Check explicit files or inspect standard session roots without reading contents.
+    Discover {
+        /// Look for the three supported session layouts. No sources are enabled.
+        #[arg(long, exclusive = true)]
+        defaults: bool,
+        #[command(flatten)]
+        inputs: Inputs,
+    },
     /// Create a private TOML config without touching provider files.
     Init {
         #[arg(long, default_value = "exporter.toml")]
         config: PathBuf,
+        /// Select a standard session directory. Repeat for multiple agents.
+        #[arg(long, value_enum)]
+        watch: Vec<Agent>,
         #[command(flatten)]
         inputs: Inputs,
     },
@@ -217,7 +226,11 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 .await
                 .map_err(|_| "Check history access, schema, time zone and interval.");
         }
-        Command::Discover(inputs) => {
+        Command::Discover { defaults, inputs } => {
+            if defaults {
+                watch::discover();
+                return Ok(());
+            }
             let paths = inputs.paths();
             let mut ok = !paths.is_empty();
             for (agent, path, _) in paths {
@@ -229,7 +242,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 .then_some(())
                 .ok_or("Select readable regular files without symlinks.");
         }
-        Command::Init { config, inputs } => return config::init(&config, inputs),
+        Command::Init { config, watch, inputs } => return config::init(&config, inputs, watch),
         Command::Configure(args) => {
             return args.run().map_err(|_| {
                 "Check source, provider mode and private config. Preserve existing rollback and concurrent edits."

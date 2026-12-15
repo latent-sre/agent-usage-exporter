@@ -35,8 +35,6 @@ port = 0
 poll_ms = 1000
 scrape_token_file = "scrape.token"
 state_dir = "{STATE}"
-[watch]
-claude_root = "{ROOT}"
 ''')
         for i in range(375):
             (work / "projects" / f"{i}.jsonl").write_text(row(i))
@@ -44,6 +42,7 @@ claude_root = "{ROOT}"
         # Host home, credentials, networking and systemd manager are absent.
         subprocess.run([
             "bwrap", "--unshare-all", "--die-with-parent", "--clearenv",
+            "--setenv", "HOME", str(HOME),
             "--setenv", "PATH", "/usr/bin", "--ro-bind", "/usr", "/usr",
             "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
             "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
@@ -51,7 +50,8 @@ claude_root = "{ROOT}"
             "--ro-bind", binary.resolve(), APP, "--ro-bind", Path(__file__).resolve(), "/check.py",
             "--ro-bind", Path(__file__).with_name(UNIT).resolve(), f"/etc/systemd/system/{UNIT}",
             "--ro-bind", work / "roots.conf", f"/etc/systemd/system/{INSTANCE}.d/roots.conf",
-            "--ro-bind", work / "config", CONFIG, "--bind", work / "state", STATE,
+            "--bind", work / "config", "/setup", "--ro-bind", work / "config", CONFIG,
+            "--bind", work / "state", STATE,
             "--ro-bind", work / "projects", ROOT, "--bind", work / "projects", "/producer",
             "/usr/bin/python3", "/check.py", "--inside", "--offline-seconds", str(seconds)
         ], check=True)
@@ -142,11 +142,28 @@ def serve():
         proc.stdout.close()
 
 
+def cli(*args):
+    result = subprocess.run([APP, *args], cwd="/setup", text=True,
+                            capture_output=True, timeout=15, check=True)
+    assert str(HOME) not in result.stdout + result.stderr
+    return result.stdout
+
+
 def exercise(seconds):
     producer = Path("/producer")
     assert Path(__file__) == Path("/check.py") and os.getuid() != 0
     assert os.statvfs(ROOT).f_flag & os.ST_RDONLY and producer.samefile(ROOT)
     unit_check()
+    # The operator edits through /setup. The service sees the same config read-only.
+    config = CONFIG / "exporter.toml"
+    assert os.statvfs(CONFIG).f_flag & os.ST_RDONLY
+    original = config.read_bytes()
+    report = cli("discover", "--defaults")
+    assert "claude status=found files=375" in report and report.count("status=missing") == 2
+    cli("configure", "claude", "--watch")
+    assert config.read_bytes() == original
+    cli("configure", "claude", "--watch", "--apply")
+    assert "claude root readable=true files=375" in cli("doctor")
     source = producer / "0.jsonl"
     with serve() as (proc, wait):
         start = usage(proc.pid)
@@ -176,7 +193,10 @@ def exercise(seconds):
             out.writelines(row(1000 + i) for i in range(256))
         wait(True, 256 * 80)
         measure(proc.pid, "Burst", start)
-    print("Source recovery +80 once, restart baseline 0, new burst +20480.")
+    cli("configure", "claude", "--rollback", "--apply")
+    assert config.read_bytes() == original
+    print("Read-only discovery, preview, source recovery +80 once, restart baseline 0, "
+          "new burst +20480 and exact config rollback passed.")
 
 
 if __name__ == "__main__":

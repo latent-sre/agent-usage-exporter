@@ -21,6 +21,8 @@ This private v0.1.0 candidate uses an unsigned SHA-256 manifest. Follow the [ver
 
 ### Installation change
 
+[Discovery](docs/preview.md#find-and-select-session-directories) can preview readable session directories. Choose agents explicitly with `init --watch` or add one to an existing profile with `configure --watch`. Existing profiles need no edits.
+
 The executable is now `agent-usage-exporter`. Linux archives and images include `ai-exporter` as a relative link for existing installations. Extract the whole archive. For Cargo builds or single-file installs, update the command or install the new executable at the previous path. Keep existing state and profile locations.
 
 ### Compatibility and limits

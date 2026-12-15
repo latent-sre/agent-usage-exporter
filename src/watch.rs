@@ -25,7 +25,78 @@ pub struct Roots {
     #[arg(long)]
     pub agy_root: Option<PathBuf>,
 }
+
+// Resolve once at setup. The daemon always uses the stored path, even if its
+// service environment differs. Invalid overrides must not select another profile.
+fn standard_root(agent: Agent) -> Option<PathBuf> {
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    let path = match agent {
+        Agent::Claude => std::env::var_os("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| Some(home()?.join(".claude")))?
+            .join("projects"),
+        Agent::Codex => std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .or_else(|| Some(home()?.join(".codex")))?
+            .join("sessions"),
+        Agent::Agy => home()?.join(".gemini/antigravity-cli/brain"),
+    };
+    path.is_absolute().then_some(path)
+}
+
+pub fn inspect(agent: Agent, path: &Path) -> std::result::Result<usize, &'static str> {
+    reader::directory(path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => "missing",
+        _ => "unavailable",
+    })?;
+    let files = enumerate(agent, path).map_err(|_| "unavailable")?;
+    for (_, file, _) in &files {
+        reader::open(file).map_err(|_| "unavailable")?;
+    }
+    Ok(files.len())
+}
+
+pub fn discover() {
+    for (agent, access) in [
+        (Agent::Claude, "projects/**/*.jsonl"),
+        (Agent::Codex, "sessions/**/*.jsonl"),
+        (
+            Agent::Agy,
+            "brain/*/.system_generated/logs/transcript.jsonl",
+        ),
+    ] {
+        let name = agent.name();
+        let result = standard_root(agent)
+            .ok_or("unavailable")
+            .and_then(|path| inspect(agent, &path));
+        match result {
+            Ok(count) => {
+                let status = if count == 0 { "empty" } else { "found" };
+                println!(
+                    "{name} status={status} files={count} access={access} select='init --watch {name}'"
+                );
+            }
+            Err(status) => println!("{name} status={status} access={access}"),
+        }
+    }
+}
+
 impl Roots {
+    pub fn select_default(&mut self, agent: Agent) -> std::result::Result<(), &'static str> {
+        let slot = match agent {
+            Agent::Claude => &mut self.claude_root,
+            Agent::Codex => &mut self.codex_root,
+            Agent::Agy => &mut self.agy_root,
+        };
+        if slot.is_some() {
+            return Err("A watch root is already selected for this agent.");
+        }
+        let path = standard_root(agent).ok_or("Use absolute profile directories.")?;
+        inspect(agent, &path).map_err(|_| "Check the selected root with discover --defaults.")?;
+        *slot = Some(path);
+        Ok(())
+    }
+
     pub fn selected(&self) -> impl Iterator<Item = (Agent, &Path)> {
         [
             (Agent::Claude, &self.claude_root),
