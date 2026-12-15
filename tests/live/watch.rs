@@ -431,3 +431,60 @@ async fn incomplete_fork_blocks_usage_activity_and_quota_across_restart() {
             .await,
     );
 }
+
+#[tokio::test]
+async fn truncated_codex_header_withdraws_ownership_before_next_quota_and_restart() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("session");
+    let args = ["--codex", "session", "--codex-quota"];
+    fs::write(
+        &file,
+        format!(
+            "{}\n{}",
+            r#"{"type":"session_meta","payload":{"id":"parent"}}"#,
+            super::codex(80, 0)
+        ),
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &args);
+    server
+        .expect(&[r#"ai_collector_records_processed_total{agent="codex"} 2"#])
+        .await;
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let truncated = r#"{"type":"session_meta","payload":{"id":"child","forked_from_id":"parent","#;
+    append(
+        &file,
+        &format!(
+            "{truncated}\n{}{}",
+            super::codex(100, 0),
+            limits(now, "codex", 25, 50, now + 300)
+        ),
+    );
+    let check = |body: String| {
+        assert!(!body.contains("ai_quota_remaining_ratio{"));
+        assert!(!body.contains("ai_tokens_total{"));
+    };
+    check(
+        server
+            .expect(&[r#"ai_collector_records_processed_total{agent="codex"} 5"#])
+            .await,
+    );
+    drop(server);
+    let server = Server::start(dir.path(), &args);
+    server
+        .expect(&[r#"ai_collector_up{agent="codex"} 1"#])
+        .await;
+    append(
+        &file,
+        &format!(
+            "{}{}",
+            super::codex(115, 0),
+            limits(now, "codex", 25, 50, now + 300)
+        ),
+    );
+    check(
+        server
+            .expect(&[r#"ai_collector_records_processed_total{agent="codex"} 2"#])
+            .await,
+    );
+}

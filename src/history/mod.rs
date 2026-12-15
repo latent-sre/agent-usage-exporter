@@ -27,7 +27,7 @@ fn hex(k: Key) -> String {
     blake3::Hash::from_bytes(k).to_hex().to_string()
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Fact {
     agent: Agent,

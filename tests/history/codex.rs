@@ -817,26 +817,40 @@ fn flat_output_does_not_hide_the_intervening_input_increment() {
         input_output(3, 130, 20),
         input_output(4, 140, 30),
     ];
-    for order in [None, Some([0, 1, 2]), Some([2, 1, 0]), Some([2, 0, 1])] {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        if let Some(indices) = order {
-            for i in indices {
-                let file = i.to_string();
-                segment(root, &file, &rows[i..=i + 1]);
-                let since = format!("2026-01-01T00:00:0{i}Z");
-                run(root, &[], &["import", "--codex", &file, "--since", &since]);
+    for independent in [false, true] {
+        for order in [
+            None,
+            Some([2, 1, 0]),
+            Some([0, 1, 2]),
+            Some([2, 0, 1]),
+            Some([0, 2, 1]),
+            Some([1, 0, 2]),
+            Some([1, 2, 0]),
+        ] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path();
+            if let Some(indices) = order {
+                for i in indices {
+                    let file = i.to_string();
+                    segment(root, &file, &rows[i..=i + 1]);
+                    let since = format!("2026-01-01T00:00:0{i}Z");
+                    if independent {
+                        run(root, &[], &["import", "--codex", &file, "--since", &since]);
+                    } else {
+                        run(root, &[], &["import", "--codex", &file]);
+                    }
+                }
+            } else {
+                segment(root, "all", &rows);
+                run(root, &[], &["import", "--codex", "all"]);
             }
-        } else {
-            segment(root, "all", &rows);
-            run(root, &[], &["import", "--codex", "all"]);
+            let report = run(root, &[], &["report"]);
+            assert_eq!(report["total"]["tokens"], 60, "{order:?}");
+            assert_eq!(report["total"]["quantities"]["input_inclusive"], 40);
+            assert_eq!(report["total"]["quantities"]["output_inclusive"], 20);
+            assert_eq!(report["coverage"], "selected_inputs");
+            assert_eq!(run(root, &[], &["verify"])["tokens"], 60);
         }
-        let report = run(root, &[], &["report"]);
-        assert_eq!(report["total"]["tokens"], 60, "{order:?}");
-        assert_eq!(report["total"]["quantities"]["input_inclusive"], 40);
-        assert_eq!(report["total"]["quantities"]["output_inclusive"], 20);
-        assert_eq!(report["coverage"], "selected_inputs");
-        assert_eq!(run(root, &[], &["verify"])["tokens"], 60);
     }
 }
 
@@ -861,5 +875,379 @@ fn oversized_replacement_header_blocks_later_inherited_increments() {
         writeln!(file, "\n{}\n{}", point(2, 100), point(3, 115)).unwrap();
         run(root, &[], &["import", "--codex", "session"]);
         assert_eq!(run(root, &[], &["verify"])["tokens"], 0);
+    }
+}
+
+#[test]
+fn covered_output_requires_covered_input_at_both_ends() {
+    for (from, to, covered) in [
+        ((90, 10), (105, 15), false),
+        ((110, 15), (125, 20), false),
+        ((100, 10), (105, 15), true),
+        ((115, 15), (120, 20), true),
+    ] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        segment(
+            root,
+            "reservation",
+            &[input_output(1, 100, 10), input_output(4, 120, 20)],
+        );
+        segment(
+            root,
+            "subset",
+            &[input_output(2, from.0, from.1), input_output(3, to.0, to.1)],
+        );
+        run(root, &[], &["import", "--codex", "reservation"]);
+        let result = run(root, &[], &["import", "--codex", "subset"]);
+        // A higher input at the terminal output with an older timestamp is
+        // rejected at the file checkpoint before it reaches the ledger.
+        let reason = if to.0 > 120 { "ambiguous" } else { "conflicts" };
+        assert_eq!(result[reason], u64::from(!covered), "{from:?} {to:?}");
+        assert_eq!(result["repeats"], u64::from(covered));
+        let report = run(root, &[], &["report"]);
+        assert_eq!(
+            report["coverage"],
+            if covered {
+                "selected_inputs"
+            } else {
+                "partial"
+            }
+        );
+        assert_eq!(report["total"]["tokens"], 30);
+    }
+}
+
+#[test]
+fn cache_and_reasoning_cannot_outgrow_their_parents_between_segments() {
+    for (field, before, after, valid) in [
+        ("cached_input_tokens", 50, 60, false),
+        ("cached_input_tokens", 50, 55, true),
+        ("reasoning_output_tokens", 5, 11, false),
+        ("reasoning_output_tokens", 5, 10, true),
+    ] {
+        for mixed_basis in [false, true] {
+            for order in [["tail", "head"], ["head", "tail"]] {
+                let tmp = tempdir().unwrap();
+                let root = tmp.path();
+                let row = |second, input, output, subtotal| {
+                    let mut r = input_output(second, input, output);
+                    r["payload"]["info"]["total_token_usage"][field] = json!(subtotal);
+                    if mixed_basis && second > 2 {
+                        r["payload"]["info"]["total_token_usage"]["total_tokens"] =
+                            json!(input + output);
+                    }
+                    r
+                };
+                let cache = field == "cached_input_tokens";
+                let (input, start, end) = if cache { (125, 20, 30) } else { (120, 25, 25) };
+                segment(
+                    root,
+                    "head",
+                    &[
+                        row(1, 100, if cache { 10 } else { 20 }, before),
+                        row(2, 120, 20, before),
+                    ],
+                );
+                segment(
+                    root,
+                    "tail",
+                    &[row(3, input, start, after), row(4, input + 20, end, after)],
+                );
+                run(root, &[], &["import", "--codex", order[0]]);
+                run(
+                    root,
+                    &[],
+                    &["import", "--codex", order[1], "--since", "2026-01-01"],
+                );
+                let report = run(root, &[], &["report"]);
+                assert_eq!(
+                    report["coverage"],
+                    if valid { "selected_inputs" } else { "partial" },
+                    "{field} {order:?} mixed={mixed_basis}"
+                );
+                assert_eq!(
+                    report["total"]["tokens"],
+                    if cache { 30 } else { 20 } * if valid { 2 } else { 1 }
+                );
+            }
+        }
+    }
+}
+fn replay_evidence(root: &Path, tail_cache: u64) {
+    let row = |second, input, output, cache: Option<u64>| {
+        let mut r = input_output(second, input, output);
+        let t = &mut r["payload"]["info"]["total_token_usage"];
+        t["total_tokens"] = json!(input + output);
+        t["cached_input_tokens"] = json!(cache);
+        r
+    };
+    segment(root, "sparse", &[row(1, 0, 0, None), row(2, 70, 10, None)]);
+    segment(
+        root,
+        "rich",
+        &[row(1, 0, 0, None), row(2, 70, 10, Some(20))],
+    );
+    segment(
+        root,
+        "tail",
+        &[row(2, 70, 10, Some(tail_cache)), row(3, 85, 15, Some(25))],
+    );
+}
+
+#[test]
+fn richer_replay_constrains_new_and_existing_neighbors_without_new_credit() {
+    for cache in [21, 20] {
+        for order in [
+            ["sparse", "rich", "tail"],
+            ["rich", "sparse", "tail"],
+            ["sparse", "tail", "rich"],
+            ["tail", "sparse", "rich"],
+        ] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path();
+            replay_evidence(root, cache);
+            for (i, name) in order.into_iter().enumerate() {
+                let since = format!("2025-12-0{}", i + 1);
+                let result = run(root, &[], &["import", "--codex", name, "--since", &since]);
+                if i == 1 && name != "tail" && order[0] != "tail" {
+                    assert_eq!(result["repeats"], 1);
+                    assert_eq!(run(root, &[], &["verify"])["tokens"], 80);
+                }
+            }
+            let report = run(root, &[], &["report"]);
+            let expected = if cache == 20 {
+                100
+            } else if order[2] == "tail" {
+                80
+            } else {
+                20
+            };
+            assert_eq!(report["total"]["tokens"], expected, "{order:?} {cache}");
+            assert_eq!(
+                report["coverage"],
+                if cache == 20 {
+                    "selected_inputs"
+                } else {
+                    "partial"
+                }
+            );
+            assert_eq!(run(root, &[], &["verify"])["tokens"], expected);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires AUE_TEST_POSTGRES_FILE pointing to a disposable PostgreSQL database"]
+fn hybrid_preserves_enriched_retries_across_receipts_migration_and_retention() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    replay_evidence(root, 21);
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    let store = [
+        "--postgres-file",
+        &uri,
+        "--account",
+        "enriched",
+        "--key-file",
+        "key",
+        "--installation",
+        "demo",
+        "--hybrid",
+    ];
+    for (name, since) in [
+        ("sparse", "2025-12-01"),
+        ("rich", "2025-12-02"),
+        ("sparse", "2025-12-03"),
+    ] {
+        run(root, &store, &["import", "--codex", name, "--since", since]);
+    }
+    let local = run(root, &store, &["verify"]);
+    assert_eq!(local["pending"], 2);
+    assert_eq!(local["tokens"], 80);
+    let path = root.join("history/ledger.sqlite");
+    let unacknowledged = fs::read(&path).unwrap();
+    assert_eq!(
+        run(root, &store, &["sync", "--batch-size", "1"])["acknowledged"],
+        2
+    );
+    fs::write(path, unacknowledged).unwrap();
+    assert_eq!(run(root, &store, &["sync"])["duplicate_receipts"], 2);
+    let shared = run(root, &store[..8], &["verify"]);
+    assert_eq!(shared["tokens"], 80);
+    assert_eq!(shared["digest"], local["digest"]);
+    let restored = [
+        "--history-dir",
+        "restored",
+        "--key-file",
+        "key",
+        "--account",
+        "enriched",
+        "--installation",
+        "restored",
+    ];
+    assert_eq!(
+        run(
+            root,
+            &store,
+            &[
+                "migrate",
+                "--history-dir",
+                "restored",
+                "--to",
+                "sqlite",
+                "--apply"
+            ]
+        )["matched"],
+        true
+    );
+    assert_eq!(run(root, &restored, &["verify"])["tokens"], 80);
+    let result = run(
+        root,
+        &restored,
+        &["retention", "--before", "2026-01-02", "--apply"],
+    );
+    assert_eq!(result["discarded_revisions"], 2);
+    run(
+        root,
+        &restored,
+        &["import", "--codex", "tail", "--since", "2025-12-04"],
+    );
+    assert_eq!(run(root, &restored, &["verify"])["tokens"], 0);
+    run(
+        root,
+        &store,
+        &["import", "--codex", "tail", "--since", "2025-12-04"],
+    );
+    run(root, &store, &["sync"]);
+    assert_eq!(run(root, &store[..8], &["verify"])["tokens"], 80);
+    assert_eq!(run(root, &store, &["report", "--fleet"])["conflicts"], 1);
+}
+
+#[test]
+fn complementary_retries_cannot_exceed_the_reported_total() {
+    for output in [20, 10] {
+        for order in [["input", "output"], ["output", "input"]] {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            for (i, side) in order.into_iter().enumerate() {
+                let mut start = point(1, 0);
+                start["payload"]["info"]["total_token_usage"]["output_tokens"] = Value::Null;
+                let mut end = point(2, 80);
+                let t = &mut end["payload"]["info"]["total_token_usage"];
+                if side == "input" {
+                    t["output_tokens"] = Value::Null;
+                    t["input_tokens"] = json!(70);
+                } else {
+                    t["output_tokens"] = json!(output);
+                }
+                segment(root, side, &[start, end]);
+                run(
+                    root,
+                    &[],
+                    &[
+                        "import",
+                        "--codex",
+                        side,
+                        "--since",
+                        &format!("2025-01-0{}", i + 1),
+                    ],
+                );
+            }
+            let v = run(root, &[], &["verify"]);
+            assert_eq!(v["tokens"], if output == 20 { 0 } else { 80 }, "{order:?}");
+            assert_eq!(v["conflicts"], u64::from(output == 20));
+        }
+    }
+}
+
+#[tokio::test]
+async fn verification_rejects_cleared_enrichment_conflict() {
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    replay_evidence(root, 21);
+    for (i, name) in ["sparse", "tail", "rich"].into_iter().enumerate() {
+        run(
+            root,
+            &[],
+            &[
+                "import",
+                "--codex",
+                name,
+                "--since",
+                &format!("2025-01-0{}", i + 1),
+            ],
+        );
+    }
+    assert_eq!(run(root, &[], &["verify"])["tokens"], 20);
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(root.join("history/ledger.sqlite")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sqlx::query("UPDATE aue_events SET conflicted=0 WHERE conflicted=1")
+            .execute(&mut db)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    db.close().await.unwrap();
+    assert!(!command(root, &[], &["verify"]).status.success());
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL"]
+fn weak_suppression_keeps_the_receivers_stronger_boundary() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    for retain in [false, true] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fixture(root);
+        replay_evidence(root, 21);
+        let sparse = replica(&uri, "a", "a");
+        let rich = replica(&uri, "b", "b");
+        let tail = replica(&uri, "c", "c");
+        for (store, name) in [(&sparse, "sparse"), (&rich, "rich")] {
+            run(root, store, &["import", "--codex", name]);
+            run(root, store, &["sync"]);
+        }
+        assert_eq!(run(root, &sparse[..8], &["verify"])["tokens"], 80);
+        if retain {
+            run(
+                root,
+                &sparse,
+                &["retention", "--before", "2026-01-02", "--apply"],
+            );
+        } else {
+            let view = run(root, &sparse, &["explain"]);
+            let id = view["sample"][0]["event"].as_str().unwrap();
+            run(
+                root,
+                &sparse,
+                &[
+                    "correct",
+                    "--event",
+                    id,
+                    "--revision",
+                    "1",
+                    "--delete",
+                    "--apply",
+                ],
+            );
+        }
+        let path = root.join("a/ledger.sqlite");
+        let before = fs::read(&path).unwrap();
+        run(root, &sparse, &["sync"]);
+        fs::write(path, before).unwrap();
+        assert_eq!(run(root, &sparse, &["sync"])["duplicate_receipts"], 1);
+        run(root, &tail, &["import", "--codex", "tail"]);
+        run(root, &tail, &["sync"]);
+        let verified = run(root, &sparse[..8], &["verify"]);
+        assert_eq!(verified["tokens"], 0);
+        assert_eq!(verified["conflicts"], 1);
     }
 }

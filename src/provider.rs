@@ -127,7 +127,7 @@ pub struct Context {
     #[serde(default)]
     pub version: Option<String>,
 }
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Workload {
     Fork,
@@ -327,7 +327,7 @@ impl Context {
         let header: Header = decode(row).inspect_err(|_| {
             self.cancel_pending_root();
             if agent == Agent::Codex
-                && decode::<Kind>(row).is_ok_and(|h| h.r#type == "session_meta")
+                && !decode::<Kind>(row).is_ok_and(|h| h.r#type != "session_meta")
             {
                 self.fork = true;
             }
@@ -592,11 +592,8 @@ impl Context {
         let mut recovering = false;
         let mut joining = false;
         if let Some(latest) = self.frontier {
-            let comparable = total
-                .basis()
-                .zip(latest.last.basis())
-                .filter(|((a, _), (b, _))| a == b);
-            let before = comparable.is_some_and(|((_, n), (_, m))| n < m)
+            let position = total.position_against(latest.last);
+            let before = position.is_some_and(|p| p.is_lt())
                 && match (observed, latest.timestamp()) {
                     (Some(t), Some(last)) => (t.unix_timestamp(), t.nanosecond()) <= last,
                     (None, None) => true,
@@ -606,7 +603,7 @@ impl Context {
             // baseline-only tail. Let the ledger check for prior credit.
             // A different breakdown at the same endpoint is evidence
             // for comparison, never a replacement for the shared baseline.
-            joining = base.is_some() && comparable.is_some_and(|((_, n), (_, m))| n == m);
+            joining = base.is_some() && position.is_some_and(|p| p.is_eq());
             recovering = before || joining;
             if !recovering {
                 base = Some(latest);
@@ -634,7 +631,7 @@ impl Context {
             let guard = span
                 .as_mut()
                 .ok_or(Failure::Excluded(Exclusion::InvalidTotal))?;
-            if total.basis().is_none_or(|(basis, _)| guard.basis != basis) {
+            if !total.supports_recovery(old.last, guard.basis) {
                 return Err(Failure::Excluded(Exclusion::InvalidTotal));
             }
             guard.recovered = true;

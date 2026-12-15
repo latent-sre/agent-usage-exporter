@@ -188,11 +188,31 @@ async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<M
             if selected < 1
                 || !matches!((deleted, conflict), (0, 0 | 1) | (1, 0))
                 || (fact.deleted && (deleted == 0 || (revision, &row.2) > (selected, &winner)))
-                || (deleted == 0
-                    && (revision > selected
-                        || (revision == selected && row.2 != winner && conflict == 0)))
+                || (deleted == 0 && revision > selected)
             {
                 return Err("incorrect revision selection".into());
+            }
+            if deleted == 0 && revision == selected && row.2 != winner && conflict == 0 {
+                // Only a strict evidence superset can supersede an otherwise
+                // identical observation without an accounting conflict.
+                let payload: String = sqlx::query_scalar(
+                    "SELECT payload FROM aue_revisions WHERE scope=$1 AND event_id=$2 AND revision=$3 AND digest=$4"
+                ).bind(scope).bind(&row.0).bind(selected).bind(&winner)
+                    .fetch_one(&mut *tx).await?;
+                let selected_fact: Fact = serde_json::from_str(&payload)?;
+                let span = selected_fact
+                    .span
+                    .as_ref()
+                    .ok_or("missing selected interval")?;
+                let check = intervals::Check::Verification;
+                if revision != 1
+                    || intervals::merge_replay(&fact, &selected_fact).as_ref()
+                        != Some(&selected_fact)
+                    || intervals::adjacent_conflict(tx, scope, &row.0, span, check).await?
+                    || cross_basis_overlap(tx, scope, &row.0, span, check).await?
+                {
+                    return Err("unresolved revision conflict".into());
+                }
             }
             if row.0 != after.0 {
                 distinct += 1;
@@ -642,7 +662,14 @@ pub(super) async fn evidence(
                     return Err("unprotected prior reservation".into());
                 }
                 if bounds == Some((span.start, span.end)) {
-                    retained.insert((span.session, span.basis, span.end), span);
+                    // Digest order is unrelated to evidence quality. A
+                    // weaker receipt must not replace the selected boundary.
+                    let key = (span.session, span.basis, span.end);
+                    if required {
+                        retained.insert(key, span);
+                    } else {
+                        retained.entry(key).or_insert(span);
+                    }
                 }
             }
         }
