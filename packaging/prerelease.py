@@ -170,7 +170,13 @@ def check_release(assets, draft):
 
 def publish(out, digest):
     remote = f"docker://{REGISTRY}"
-    if package_exists():
+    existing = package_exists()
+    # A first push has no remote tag list to check. Catch a missing login
+    # before staging a draft. Only the push can establish write access.
+    login = subprocess.run(["skopeo", "login", "--get-login", REGISTRY.split("/")[0]],
+                           capture_output=True)
+    require(login.returncode == 0 and login.stdout.strip(), "GHCR login required before publication")
+    if existing:
         require(VERSION not in json.loads(output("skopeo", "list-tags", remote))["Tags"],
                 "refusing to overwrite an existing image tag")
     # Stage as a draft first. A failed push must never announce a release.
