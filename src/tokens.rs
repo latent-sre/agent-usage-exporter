@@ -271,7 +271,52 @@ pub struct Span {
     #[serde(skip)]
     pub recovered: bool,
 }
+impl Span {
+    // Same field order as Totals::span. Incomplete copies may together
+    // supply both endpoints of a counter that neither could subtract.
+    pub fn endpoints(&self) -> [(i64, i64); 6] {
+        let mut fields = [(-1, -1); 6];
+        for (field, start, end) in std::iter::once((self.basis, self.start, self.end))
+            .chain(self.comparable.iter().copied())
+        {
+            if let Some(entry) = fields.get_mut(field as usize) {
+                *entry = (start, end);
+            }
+        }
+        fields
+    }
+
+    pub fn validate(&self) -> Result<(), Failure> {
+        let fields = self.endpoints();
+        let start = Totals::from_coordinates(fields.map(|(n, _)| n));
+        let end = Totals::from_coordinates(fields.map(|(_, n)| n));
+        start.validate()?;
+        end.validate()?;
+        end.difference(start)?;
+        Ok(())
+    }
+}
+
 impl Totals {
+    fn from_coordinates(fields: [i64; 6]) -> Self {
+        let [
+            total_tokens,
+            output_tokens,
+            input_tokens,
+            cached_input_tokens,
+            cache_write_input_tokens,
+            reasoning_output_tokens,
+        ] = fields.map(|n| u64::try_from(n).ok());
+        Self {
+            total_tokens,
+            output_tokens,
+            input_tokens,
+            cached_input_tokens,
+            cache_write_input_tokens,
+            reasoning_output_tokens,
+        }
+    }
+
     // Only infer zero for the complete, additive root shape seen in Codex.
     // A partial snapshot still needs an explicit baseline for later deltas.
     pub fn root_baseline(self, (seconds, nanos): (i64, u32)) -> Option<Baseline> {
@@ -390,6 +435,12 @@ impl Totals {
         {
             return Err(Failure::Invalid);
         }
+        self.validate_parts()
+    }
+
+    // Subtotals are lower bounds for absent parents. Missing fields stay
+    // unclassified, but cannot imply more usage than the reported total.
+    fn validate_parts(self) -> Result<(), Failure> {
         if self
             .cached_input_tokens
             .zip(self.input_tokens)
@@ -400,8 +451,13 @@ impl Totals {
                 .is_some_and(|(n, parent)| n > parent)
             || self
                 .input_tokens
+                .or(self.cached_input_tokens)
                 .unwrap_or(0)
-                .checked_add(self.output_tokens.unwrap_or(0))
+                .checked_add(
+                    self.output_tokens
+                        .or(self.reasoning_output_tokens)
+                        .unwrap_or(0),
+                )
                 .is_none_or(|sum| self.total_tokens.is_some_and(|n| sum > n))
         {
             return Err(Failure::Excluded(Exclusion::InvalidTotal));
@@ -416,14 +472,17 @@ impl Totals {
         let output = delta(old.output_tokens, self.output_tokens)?;
         let reasoning = delta(old.reasoning_output_tokens, self.reasoning_output_tokens)?;
         let reported = delta(old.total_tokens, self.total_tokens)?;
-        // A second copy can disagree only on a subtotal at the same total.
-        // Do not let it silently move the next interval's starting point.
-        if reported == Some(0)
-            && [cached, writes, reasoning]
-                .into_iter()
-                .flatten()
-                .any(|n| n > 0)
-        {
+        Self {
+            input_tokens: input,
+            output_tokens: output,
+            cached_input_tokens: cached,
+            cache_write_input_tokens: writes,
+            reasoning_output_tokens: reasoning,
+            total_tokens: reported,
+        }
+        .validate_parts()?;
+        // Cache writes have no verified subdivision but cannot grow at a fixed total.
+        if reported == Some(0) && writes.is_some_and(|n| n > 0) {
             return Err(Failure::Excluded(Exclusion::InvalidTotal));
         }
         // Nonzero cache writes have no verified subdivision in this mapping.

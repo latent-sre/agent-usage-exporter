@@ -312,7 +312,11 @@ fn bind_guards(fact: &mut Fact, guards: Vec<Span>) -> Result<()> {
             .chain(fact.retained.iter_mut().flatten())
             .find(|s| contains(s, &guard));
         if let Some(prior) = prior {
-            if (prior.start, prior.end) == (guard.start, guard.end) {
+            // An identical historical guard adds no evidence. It must still
+            // be suppressible after validation rules become stricter.
+            if (prior.start, prior.end) == (guard.start, guard.end)
+                && prior.comparable != guard.comparable
+            {
                 *prior = intervals::merge_span(prior, &guard)
                     .ok_or("contradictory retained interval")?;
             }
