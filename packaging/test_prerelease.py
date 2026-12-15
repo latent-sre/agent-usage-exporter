@@ -10,6 +10,7 @@ import prerelease as rc
 
 
 class Candidate(unittest.TestCase):
+    @patch.multiple(rc, VERSION="0.1.0-rc.1", TAG="v0.1.0-rc.1")
     def test_only_matching_successful_private_tag_build(self):
         rev = "a" * 40
         run = dict(event="push", head_branch=rc.TAG, path=rc.WORKFLOW, head_sha=rev,
@@ -28,6 +29,14 @@ class Candidate(unittest.TestCase):
             fixture[""]["visibility"] = "public"
             with self.assertRaisesRegex(ValueError, "private"):
                 rc.check_source(rev, run)
+
+    def test_reject_non_candidate_versions_before_remote_access(self):
+        for version in ("0.1.0", "0.1.0-dev", "0.2.0-rc.1"):
+            with self.subTest(version=version), patch.object(rc, "VERSION", version), \
+                    patch.object(rc, "repo") as repo:
+                with self.assertRaisesRegex(ValueError, "candidate"):
+                    rc.check_source("a" * 40, {})
+                repo.assert_not_called()
 
     def test_reject_public_package_before_any_write(self):
         user, package = rc.REPO.split("/")
