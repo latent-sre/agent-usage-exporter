@@ -208,8 +208,7 @@ async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<M
                 if revision != 1
                     || intervals::merge_replay(&fact, &selected_fact).as_ref()
                         != Some(&selected_fact)
-                    || intervals::adjacent_conflict(tx, scope, &row.0, span, check).await?
-                    || cross_basis_overlap(tx, scope, &row.0, span, check).await?
+                    || intervals::conflicts(tx, scope, &row.0, span, check).await?
                 {
                     return Err("unresolved revision conflict".into());
                 }

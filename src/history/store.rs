@@ -328,7 +328,7 @@ fn bind_guards(fact: &mut Fact, guards: Vec<Span>) -> Result<()> {
 // take another event's interval. The scope lock covers both operations.
 async fn reserve(db: &mut AnyConnection, scope: &str, id: &str, span: &Span) -> Result<bool> {
     let session = hex(span.session);
-    if super::cross_basis_overlap(db, scope, id, span, Check::Admission).await? {
+    if intervals::conflicts(db, scope, id, span, Check::Admission).await? {
         return Ok(false);
     }
     // Guards on a basis are disjoint. The first interval ending after
@@ -391,6 +391,17 @@ impl Writer<'_> {
             let mut canonical = fact.clone();
             let history = recovery::evidence(db, self.scope, self.secret, id).await?;
             bind_guards(&mut canonical, history.spans)?;
+            // A suppression clears the event's conflict flag. Even an
+            // already reserved range can now carry stronger endpoints.
+            for span in canonical
+                .span
+                .iter()
+                .chain(canonical.retained.iter().flatten())
+            {
+                if intervals::conflicts(db, self.scope, id, span, Check::Verification).await? {
+                    return Err("incompatible suppression boundary".into());
+                }
+            }
             payload = serde_json::to_string(&canonical)?;
             digest = fingerprint(self.secret, id, revision, &payload);
         } else if !fact.deleted {
@@ -514,9 +525,7 @@ impl Writer<'_> {
         let mut result = if let Some(span) = &enrichment {
             // The insert above retained the new evidence without replacing
             // the existing revision. Check both neighbors before selecting it.
-            let conflict = intervals::adjacent_conflict(db, self.scope, id, span, Check::Admission)
-                .await?
-                || cross_basis_overlap(db, self.scope, id, span, Check::Admission).await?;
+            let conflict = intervals::conflicts(db, self.scope, id, span, Check::Admission).await?;
             sqlx::query("UPDATE aue_events SET digest=$1,payload=$2,conflicted=$3 WHERE scope=$4 AND event_id=$5")
                 .bind(&digest).bind(&payload).bind(i64::from(conflict))
                 .bind(self.scope).bind(id).execute(&mut *db).await?;
@@ -545,8 +554,7 @@ impl Writer<'_> {
         if let Some(span) = &fact.span
             && matches!(result, Applied::New | Applied::Revised)
             && !fact.deleted
-            && (intervals::adjacent_conflict(db, self.scope, id, span, Check::Admission).await?
-                || !reserve(db, self.scope, id, span).await?)
+            && !reserve(db, self.scope, id, span).await?
         {
             sqlx::query("UPDATE aue_events SET conflicted=1 WHERE scope=$1 AND event_id=$2")
                 .bind(self.scope)

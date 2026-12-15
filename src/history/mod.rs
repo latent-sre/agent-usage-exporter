@@ -1,8 +1,7 @@
 //! Offline history. No path from these transactions to the live SDK instruments.
 mod changes;
-mod intervals;
-use intervals::cross_basis_overlap;
 mod demo;
+mod intervals;
 pub use changes::{Correct, Sync};
 pub use demo::demo;
 mod recovery;
