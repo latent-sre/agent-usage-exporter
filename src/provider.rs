@@ -110,6 +110,8 @@ pub fn key(secret: &Key, parts: &[&[u8]]) -> Key {
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Context {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<Service>,
     model: Model,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_at: Option<(i64, u32)>,
@@ -472,6 +474,7 @@ impl Context {
             parent_thread_id: Option<serde::de::IgnoredAny>,
             subagent_history_start_ordinal: Option<u64>,
             attached_thread: Option<bool>,
+            model_provider: Option<serde_json::Value>,
             history_mode: Option<String>,
             history_base: Option<HistoryBase>,
             forked_from_ordinal_exclusive: Option<u64>,
@@ -541,10 +544,12 @@ impl Context {
                     }
                     _ => None,
                 };
+                let provider = p.model_provider.map(|v| Service::parse(v.as_str()));
                 let unresolved = fork_evidence && child_after.is_none();
                 if self.session != Some(session) {
                     *self = Self {
                         session: Some(session),
+                        provider,
                         root_started: observed
                             .filter(|_| root)
                             .map(|t| (t.unix_timestamp(), t.nanosecond())),
@@ -559,6 +564,9 @@ impl Context {
                         version: self.version.clone(),
                         start: (!fork_evidence).then(|| key(secret, &[b"session-start", &session])),
                     });
+                }
+                if self.provider != provider {
+                    self.provider = Some(Service::Unknown);
                 }
                 self.fork |= unresolved
                     || self.child_after != child_after
@@ -693,7 +701,7 @@ impl Context {
             return Ok(Record::Ignore);
         }
         Ok(Record::Usage(Usage {
-            provider: None,
+            provider: self.provider,
             span,
             interval_start,
             workload: self.child_after.map(|_| Workload::Fork),

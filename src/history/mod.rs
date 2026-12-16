@@ -1,4 +1,5 @@
 //! Offline history. No path from these transactions to the live SDK instruments.
+mod attribution;
 mod changes;
 mod demo;
 mod intervals;

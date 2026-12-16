@@ -166,3 +166,61 @@ async fn multiple_pages_window_and_changed_evidence() {
         0
     );
 }
+
+use super::codex::fixture as codex;
+
+#[tokio::test]
+async fn routes_and_reassignment_keep_one_global_total() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut db = database(&root.join("PRIVATE.db")).await;
+    for provider in ["openai", "openrouter"] {
+        row_in(&mut db, provider, "other", 2000, provider, Some(3000)).await;
+    }
+    let [mut header, usage] = codex::first_turn("PRIVATE", START);
+    let write = |header: &Value, name: &str| {
+        fs::write(root.join(name),format!("{header}\n{{\"type\":\"turn_context\",\"payload\":{{\"model\":\"gpt-5\"}}}}\n{usage}\n")).unwrap();
+    };
+    header["payload"]["model_provider"] = json!("openai");
+    write(&header, "codex");
+    run(root, &["--codex", "codex"], IMPORT);
+    let report = run(root, &[], &["explain"]);
+    assert_eq!(report["by_provider"]["openai"], 1160);
+    assert_eq!(report["by_provider"]["openrouter"], 1080);
+    assert_eq!(report["by_model"]["gpt-5"], 2240);
+    let reference = report["sample"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["agent"] == "codex")
+        .unwrap()["event"]
+        .as_str()
+        .unwrap();
+    let before = run(root, &[], &["verify"]);
+    for alias in ["first", "second"] {
+        private(
+            root,
+            "mapping.toml",
+            &format!("[events.{reference}]\naccount='{alias}'\nbilling='subscription'\n"),
+        );
+        let grouped = run(root, &[], &["report", "--assignments", "mapping.toml"]);
+        assert_eq!(grouped["by_account"][alias], 80);
+        assert_eq!(grouped["by_account"]["unknown"], 2160);
+        assert_eq!(grouped["by_billing"]["subscription"], 80);
+        assert_eq!(grouped["by_provider"], report["by_provider"]);
+        assert_eq!(grouped["total"]["tokens"], 2240);
+        assert_eq!(run(root, &[], &["verify"]), before);
+    }
+    // Equal usage from a conflicting copy loses route certainty only.
+    header["payload"]["model_provider"] = json!("openrouter");
+    write(&header, "second");
+    run(root, &[], &["import", "--codex", "second"]);
+    let disputed = run(root, &[], &["report"]);
+    assert_eq!(disputed["by_provider"]["unknown"], 80);
+    sqlx::query("UPDATE session_message SET data=json_set(data,'$.model.providerID','PRIVATE') WHERE id='openai'").execute(&mut db).await.unwrap();
+    run(root, &[], IMPORT);
+    let unknown = run(root, &[], &["report"]);
+    assert_eq!(unknown["by_provider"]["unknown"], 1160);
+    assert_eq!(unknown["conflicts"], 0);
+    assert_eq!(run(root, &[], &["verify"])["tokens"], 2240);
+}

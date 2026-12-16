@@ -200,15 +200,23 @@ async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<M
                 ).bind(scope).bind(&row.0).bind(selected).bind(&winner)
                     .fetch_one(&mut *tx).await?;
                 let selected_fact: Fact = serde_json::from_str(&payload)?;
-                let span = selected_fact
-                    .span
-                    .as_ref()
-                    .ok_or("missing selected interval")?;
-                let check = intervals::Check::Verification;
+                let neighbor_conflict = match &selected_fact.span {
+                    Some(span) => {
+                        intervals::conflicts(
+                            tx,
+                            scope,
+                            &row.0,
+                            span,
+                            intervals::Check::Verification,
+                        )
+                        .await?
+                    }
+                    None => selected_fact.agent != Agent::Opencode,
+                };
                 if revision != 1
                     || intervals::merge_replay(&fact, &selected_fact).as_ref()
                         != Some(&selected_fact)
-                    || intervals::conflicts(tx, scope, &row.0, span, check).await?
+                    || neighbor_conflict
                 {
                     return Err("unresolved revision conflict".into());
                 }

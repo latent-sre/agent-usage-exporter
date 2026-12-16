@@ -354,7 +354,8 @@ codex = "codex"
         native(False)
     with sources[1].open("a") as out:
         print(json.dumps(dict(type="session_meta", timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                              payload=dict(id="demo", cli_version="0.177.3"))), file=out)
+                              payload=dict(id="demo", cli_version="0.177.3",
+                                           model_provider="openai" if args.opencode else None))), file=out)
         print(json.dumps(dict(type="turn_context", payload=dict(model="gpt-5"))), file=out)
         print(json.dumps(fixture(0, 120)[1]), file=out)
     # Warm up a previously absent Codex series, then measure the next 80.
@@ -438,9 +439,12 @@ codex = "codex"
         expected = {("opencode", "gpt-5", kind): 2 * count for kind, count in counts.items()}
         expected.update({("codex", "gpt-5", kind): 80 if kind == "output" else 0
                          for kind in ["input", "cache_read", "output", "reasoning"]})
+        routes.update({("codex", "gpt-5", "openai", kind): n
+                       for (agent, _, kind), n in expected.items() if agent == "codex"})
         check(1, "ai_tokens", expected)
         check(33, "ai_provider_tokens", routes, ("agent", "model", "provider", "type"))
-        assert sum(expected.values()) == 2240 and sum(routes.values()) == 2160
+        assert sum(expected.values()) == 2240 and sum(routes.values()) == 2240
+        assert sum(n for k, n in routes.items() if k[2] == "openai") == 1160
         # Import the same active WAL twice, then force fresh observations at
         # every sink. A new step would expose any history added to live usage.
         def history(*command):
@@ -450,6 +454,7 @@ codex = "codex"
             assert summary["accepted"] == accepted
             assert summary["inherited"] == 1
             assert history("verify")["tokens"] == 2240
+            assert history("report")["by_provider"] == {"openai": 1160, "openrouter": 1080}
         db.execute("INSERT INTO session_message VALUES ('new','other','assistant',2,?,?,?)",
                    (now, now, json.dumps(dict(data, time=dict(completed=time.time_ns() // 1_000_000)))))
         db.commit()

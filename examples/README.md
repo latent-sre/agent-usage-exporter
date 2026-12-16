@@ -46,7 +46,7 @@ Add `--headless` to replace the interactive agy fixture with a repeated final JS
 
 Run `python3 examples/verify.py --grafana-home /usr/share/grafana --opencode --alloy` with a v0.2 development build. The script creates a synthetic SQLite database in WAL mode and appends Codex JSONL. It requires no OpenCode installation or provider credentials.
 
-The original panel must show 2,160 OpenCode tokens and 80 Codex tokens for the same model. The OpenCode provider panel splits the 2,160 evenly between OpenAI and OpenRouter. A pre-fork copy contributes zero. Codex supplies no provider evidence in this example. The script checks both panels against the raw scrape, Prometheus and decoded OTLP HTTP and gRPC results. Never add the two panels together. The harness also imports both inputs twice during live collection. Expect 2,240 historical tokens after replay. A fresh OpenRouter completion then raises both the live and historical totals to 3,320, including Codex.
+The original panel must show 2,160 OpenCode tokens and 80 Codex tokens for the same model. The provider panel splits the 2,160 evenly between OpenAI and OpenRouter and adds 80 to OpenAI using explicit Codex session metadata. Expect 1,160 and 1,080. A pre-fork copy contributes zero. The script checks both panels against the raw scrape, Prometheus and decoded OTLP HTTP and gRPC results. Never add the two panels together. The harness also imports both inputs twice during live collection. Expect 2,240 historical tokens after replay. A fresh OpenRouter completion then raises both the live and historical totals to 3,320, including Codex.
 
 ### Restart recovery
 

@@ -480,7 +480,7 @@ impl Writer<'_> {
                         && let Some(merged) = intervals::merge_replay(&prior, &canonical)
                     {
                         canonical = merged;
-                        enrichment = canonical.span.clone();
+                        enrichment = Some(canonical.span.clone());
                     } else if revision == rev
                         && rev > 1
                         && let (Some(old), Some(new)) = (&prior.span, &mut canonical.span)
@@ -529,7 +529,12 @@ impl Writer<'_> {
         let mut result = if let Some(span) = &enrichment {
             // The insert above retained the new evidence without replacing
             // the existing revision. Check both neighbors before selecting it.
-            let conflict = intervals::conflicts(db, self.scope, id, span, Check::Admission).await?;
+            let conflict = match span {
+                Some(span) => {
+                    intervals::conflicts(db, self.scope, id, span, Check::Admission).await?
+                }
+                None => false,
+            };
             sqlx::query("UPDATE aue_events SET digest=$1,payload=$2,conflicted=$3 WHERE scope=$4 AND event_id=$5")
                 .bind(&digest).bind(&payload).bind(i64::from(conflict))
                 .bind(self.scope).bind(id).execute(&mut *db).await?;

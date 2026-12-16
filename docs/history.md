@@ -71,6 +71,20 @@ agent-usage-exporter correct --event "$EVENT" --revision 1 --output 90 --apply
 
 For this example the original time bucket now holds 1,090. A stale revision cannot replace the correction. The output field means the recorded output class, preserving a separate reasoning component if present. A `--delete` revision permanently suppresses the event on replay. Earlier normalized evidence remains in the private revision log. This is logical suppression. It does not securely erase history or backups.
 
+## Report-time assignments
+
+JSON reports include separate token totals by model, provider, billing method and account. Each view partitions the same usage. Missing evidence appears under `unknown`. A selected account scope appears as `configured`. To associate an event with a private alias, take its 64-character reference from `explain` and create an owner-only TOML file. Replace the example reference.
+
+```toml
+[events.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef]
+account = "work"
+billing = "subscription"
+```
+
+Run `report --assignments current.toml` and preview a reassignment with `report --assignments candidate.toml` in the same scope. Compare `assigned_events`, `by_account`, `by_billing` and the global total. Keep the desired file to reproduce the view. The file limit is 64 KiB. Use an opaque 1–32 character alias with ASCII letters, digits, underscores and hyphens. Omit billing when unknown or select `subscription`, `api`, `credits` or `local` only with independent evidence for the event. Only active matching references in this report contribute. This changes the grouping for that event across revisions. It never changes its storage scope, sync destination or live measurements. The API and CSV reject private overrides. The 50-sample explanation limit still applies.
+
+Upgrade peers before writing provider evidence. Earlier Codex checkpoints can lack session metadata. Reassess original sessions in a separate empty ledger. Replaying copies that differ only by service leaves valid usage intact and groups contradictory evidence under unknown. Keep the old ledger and key for rollback.
+
 ## Shared durability
 
 The [disposable conformance suite](../ci/verify-postgres) starts a temporary private PostgreSQL cluster on a Unix socket, then restarts with a loopback-only TLS listener and disposable credentials. Run it as a non-root user with PostgreSQL server tools on PATH. It runs the opt-in [database tests](../tests/history.rs) without contacting an existing database. The ordinary test suite exercises SQLite without PostgreSQL.

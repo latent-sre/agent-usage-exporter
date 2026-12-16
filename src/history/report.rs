@@ -11,6 +11,9 @@ enum Format {
 pub struct Report {
     #[command(flatten)]
     storage: Storage,
+    /// Private per-event account and billing assignments for JSON reports.
+    #[arg(long)]
+    assignments: Option<PathBuf>,
     /// Optional private offline price file.
     #[arg(long)]
     prices: Option<PathBuf>,
@@ -78,6 +81,11 @@ impl Report {
         Ok(())
     }
     async fn render(&self, explain: bool) -> Result<String> {
+        if self.assignments.is_some() && !matches!(self.format, Format::Json) {
+            return Err("use JSON for assignments".into());
+        }
+        let assignments = attribution::Assignments::load(self.assignments.as_deref())?;
+        let mut breakdown = attribution::Breakdown::default();
         let prices = crate::prices::Book::load(self.prices.as_deref())?;
         let zone = TimeZone::get(&self.zone)?;
         let today = Timestamp::now().to_zoned_datetime(zone.clone()).date();
@@ -133,7 +141,7 @@ impl Report {
                     continue;
                 }
                 if explain && sample.len() < 50 {
-                    sample.push(serde_json::json!({"event":after,"revision":rev,"at":fact.at,"conflict":conflict!=0,"parser":fact.parser,"project":fact.project,"task":fact.task,"workload":fact.workload,"provider":fact.provider}));
+                    sample.push(serde_json::json!({"event":after,"agent":fact.agent,"revision":rev,"at":fact.at,"conflict":conflict!=0,"parser":fact.parser,"project":fact.project,"task":fact.task,"workload":fact.workload,"provider":fact.provider}));
                 }
                 if conflict != 0 {
                     conflicts += 1;
@@ -161,6 +169,7 @@ impl Report {
                     .or_default()
                     .add(&fact, rate)?;
                 total.add(&fact, rate)?;
+                breakdown.add(&after, &fact, &assignments, self.storage.account.is_some())?;
             }
         }
         let coverage:(i64,i64,i64,i64,i64,i64)=sqlx::query_as(
@@ -208,6 +217,11 @@ impl Report {
                     "scope":if shared{"shared"}else{"local"},
                     "total":total,
                     "groups":rows,
+                    "by_provider":breakdown.provider,
+                    "by_model":breakdown.model,
+                    "by_billing":breakdown.billing,
+                    "by_account":breakdown.account,
+                    "assigned_events":breakdown.assigned,
                     "unknown_time":unknown_time,
                     "excluded_undated":bounded,
                     "conflicts":conflicts,
@@ -260,6 +274,9 @@ impl Api {
         use std::sync::Arc;
         use tokio::sync::Semaphore;
         let token = crate::access::Bearer::read(&self.token_file)?;
+        if self.report.assignments.is_some() {
+            return Err("private assignments are CLI-only".into());
+        }
         self.report.daily = true;
         if !matches!(self.report.format, Format::Json) {
             return Err("JSON only".into());
