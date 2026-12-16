@@ -76,6 +76,18 @@ The promotion job uses the repository's [temporary GitHub token](https://docs.gi
 
 On a failure, check for a partial draft or uploaded image before retrying. Do not overwrite a version. A failed consumer check after publication requires review of both destinations. Withdraw faulty releases only with owner approval.
 
+### Recover a private v0.1.0 draft
+
+If an upload succeeded but publication stopped, keep the tag and image unchanged. Inspect the draft and the original tag run. Compare the downloaded files with a fresh local assembly. Use the same Skopeo version as the promotion runner. Different versions can encode the OCI index differently. In the RC1 trial, Ubuntu 24.04 Skopeo 1.13.3 reproduced all 12 draft files exactly. A local 1.21.0 development build changed `IMAGE` and its checksum. The native and Docker archives matched in both cases.
+
+For an existing matching draft **and** a complete registry upload, use the original tag run ID with the explicit recovery operation.
+
+```sh
+gh workflow run private-release.yml --ref main -f tag_run="$RUN" -f finish_draft=true
+```
+
+Recovery performs no image push or asset upload. It checks that the tag is an ancestor of current main, with changes allowed only to the promotion workflow, tool, tests and this procedure. It verifies the original artifact and draft digests, authenticated registry access, denied anonymous access, private repository and exact uploaded image digest before marking the draft as a prerelease. Missing files, a moved tag, changed application or build workflow, and mismatched digests must stop publication. The read-only jobs compare the downloaded revision with the tag commit.
+
 ### Local verification and promotion
 
 Local verification needs Python 3.11+, Git, GNU coreutils, an authenticated GitHub CLI with asset digest support and Skopeo with OCI index support. Use a new directory outside the checkout. The [promotion tool](../packaging/prerelease.py) also supports local publication for an authorized maintainer. Use the local path for signed candidates starting at v0.2.0 RC1.

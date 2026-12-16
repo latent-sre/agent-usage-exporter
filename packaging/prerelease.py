@@ -46,13 +46,25 @@ def repo(path=""):
     return json.loads(api(f"repos/{REPO}{path}"))
 
 
-def check_source(revision, run):
+def check_recovery_diff(revision, head):
+    # Recovery may fix the promotion tool after a tag build. Do not allow a
+    # different application, build pipeline, version or changelog to use it.
+    require(re.fullmatch(r"[0-9a-f]{40}", revision) and re.fullmatch(r"[0-9a-f]{40}", head),
+            "expected full commit IDs")
+    output("git", "merge-base", "--is-ancestor", revision, head)
+    paths = output("git", "diff", "--no-renames", "--name-only", "-z", revision, head, "--")
+    allowed = {b".github/workflows/private-release.yml", b"packaging/prerelease.py",
+               b"packaging/test_prerelease.py", b"docs/release.md"}
+    require(set(paths.split(b"\0")) - {b""} <= allowed, "changes outside release automation")
+
+
+def check_source(revision, run, *, current_main=None):
     require(re.fullmatch(r"0\.[12]\.0-rc\.[1-9][0-9]*", VERSION), "expected a v0.1 or v0.2 candidate")
     project = repo()
     require(project["full_name"] == REPO and project["visibility"] == "private",
             "private repository required")
-    require(repo("/commits/main")["sha"] == revision == repo(f"/commits/tags/{TAG}")["sha"],
-            "tag, main and checkout must match")
+    require(repo("/commits/main")["sha"] == (current_main or revision)
+            and repo(f"/commits/tags/{TAG}")["sha"] == revision, "unexpected tag or main commit")
     require(run["event"] == "push" and run["head_branch"] == TAG
             and run["path"] == WORKFLOW and run["head_sha"] == revision
             and run["head_repository"]["full_name"] == REPO
@@ -167,8 +179,9 @@ def check_anonymous_pull():
         with urlopen(url, timeout=20):
             raise ValueError("refusing package with anonymous pull access")
     except HTTPError as error:
-        require(error.code == 403 and any(e.get("code") == "DENIED"
-                                         for e in json.load(error).get("errors", [])),
+        # GHCR returns DENIED before first push and UNAUTHORIZED for a private image.
+        denial = {401: "UNAUTHORIZED", 403: "DENIED"}.get(error.code)
+        require(denial and [e.get("code") for e in json.load(error).get("errors", [])] == [denial],
                 "could not verify GHCR access restrictions")
 
 
@@ -236,16 +249,22 @@ def publish(out, digest):
     check_release(out / "assets", draft=True)
     subprocess.run(["skopeo", "copy", "--all", "--preserve-digests",
                     f"oci:{out / 'oci'}", f"{remote}:{VERSION}"], check=True)
+    finish_draft(out / "assets", digest)
+
+
+def finish_draft(assets, digest):
+    check_release(assets, draft=True)
     require(package_exists() and repo()["visibility"] == "private", "recheck visibility")
-    raw = output("skopeo", "inspect", "--raw", f"{remote}:{VERSION}")
+    raw = output("skopeo", "inspect", "--raw", f"docker://{REGISTRY}:{VERSION}")
     require(f"sha256:{sha(raw)}" == digest, "registry digest mismatch")
-    subprocess.run([*release, "edit", TAG, *project, "--draft=false", "--prerelease",
-                    "--latest=false"], check=True)
-    check_release(out / "assets", draft=False)
+    subprocess.run(["gh", "release", "edit", TAG, "--repo", f"github.com/{REPO}",
+                    "--draft=false", "--prerelease", "--latest=false"], check=True)
+    check_release(assets, draft=False)
 
 
 def main():
-    if os.environ.get("GITHUB_ACTIONS") == "true" and ("--publish" in sys.argv or "--check-registry" in sys.argv):
+    operations = {"--publish", "--finish-draft", "--check-registry"}
+    if os.environ.get("GITHUB_ACTIONS") == "true" and operations.intersection(sys.argv):
         check_dispatch(os.environ, output("git", "rev-parse", "HEAD").decode().strip())
     if sys.argv[1:] == ["--check-registry"]:
         require(repo()["visibility"] == "private", "private repository required")
@@ -261,15 +280,23 @@ def main():
     if signed:
         parser.add_argument("--key", type=Path, required=True)
         parser.add_argument("--signers", type=Path, required=True)
-    parser.add_argument("--publish", action="store_true", help="write GHCR and GitHub prerelease")
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--publish", action="store_true", help="write GHCR and GitHub prerelease")
+    if not signed:
+        operation.add_argument("--finish-draft", action="store_true",
+                               help="publish an exact existing private draft and verify its uploaded image")
     args = parser.parse_args()
     os.umask(0o077)
     require(not output("git", "status", "--porcelain"), "clean checkout required")
     if signed:
         require(args.key.is_file() and args.signers.is_file(), "signing key and trusted signers required")
-    revision = output("git", "rev-parse", "HEAD").decode().strip()
+    head = output("git", "rev-parse", "HEAD").decode().strip()
     run = repo(f"/actions/runs/{args.run}")
-    check_source(revision, run)
+    recovery = not signed and args.finish_draft
+    revision = run["head_sha"] if recovery else head
+    check_source(revision, run, current_main=head)
+    if recovery:
+        check_recovery_diff(revision, head)
     artifacts = repo(f"/actions/runs/{args.run}/artifacts")["artifacts"]
     out = args.directory.resolve()
     require(not out.is_relative_to(ROOT), "use a new directory outside the repository")
@@ -284,11 +311,14 @@ def main():
     if signed:
         sign(assets, args.key, args.signers)
     subprocess.run(["sha256sum", "--check", "--strict", "SHA256SUMS"], cwd=assets, check=True)
-    if args.publish:
+    if args.publish or recovery:
         latest = repo(f"/actions/runs/{args.run}")
-        check_source(revision, latest)
+        check_source(revision, latest, current_main=head)
         require(latest["run_attempt"] == run["run_attempt"], "workflow ran again during preparation")
-        publish(out, digest)
+        if recovery:
+            finish_draft(assets, digest)
+        else:
+            publish(out, digest)
     else:
         status = "signed" if signed else "unsigned"
         print(f"Verified checksums for {status} candidate. No release or registry writes.")
