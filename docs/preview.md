@@ -84,7 +84,7 @@ Use a trusted local filesystem with stable names and no symlinks. Give the reade
 
 Wait for `ai_collector_up{agent="opencode"} 1`. Existing settled messages establish the baseline. A new completed message should increase [live tokens](metrics.md#token-consumption) once. A restart with the same path, device and inode can recover unseen completions from the last committed scan start up to process startup. They appear only in the [recovery counters](metrics.md#restart-recovery). A replacement starts a new baseline.
 
-The reader checks for changes at most twice per second between scans. It pages through 128 new assistant rows at a time, revisits up to 512 unfinished rows on changes and rescans after overflow or a changed tail ID. It assumes new rows append and completed usage stays final. It can miss in-place revisions of settled messages, backdated inserts and edits to previously rejected rows until a rescan. A conflicting replay increments discrepancies without revising live totals. There is no OpenCode history import, quota, pricing or payer attribution yet.
+The reader checks for changes at most twice per second between scans. It pages through 128 new assistant rows at a time, revisits up to 512 unfinished rows on changes and rescans after overflow or a changed tail ID. It assumes new rows append and completed usage stays final. It can miss in-place revisions of settled messages, backdated inserts and edits to previously rejected rows until a rescan. A conflicting replay increments discrepancies without revising live totals. The database supplies no quota or payer evidence. See the separate [Go quota input](#opencode-go-quota).
 
 ## Configuration and coverage
 
@@ -300,3 +300,19 @@ To add a standard session directory instead of a file, substitute `configure cla
 Source paths are relative to the config directory. Claude appends one selection, Codex replaces the selected file and interactive agy also needs `--conversation`. A native writer for the same provider blocks passive selection. Preview is the default. Application rewrites the typed TOML, which reformats it and removes comments. Keep the private `.rollback` file for one pending change. It preserves the exact original bytes. Rollback refuses to replace any subsequent edit. To keep a verified change, archive the rollback file privately before another change. Restart the service to pick up new settings.
 
 Trace and log processing stay disabled. The only exposed OTLP service is MetricsService. There is no receiver, persistence or forwarding path for either signal. A future opt-in implementation would require independent enablement and credentials, an allowlist for typed measurements with content excluded before queuing, coverage and rejection counters per signal, and a privacy replay against both transports. A metrics mapping cannot authorize either signal.
+
+## OpenCode Go quota
+
+OpenCode's [Go usage endpoint](https://opencode.ai/docs/console/go/#usage) reports three separate meters for one subscription. The exporter makes **no request**. An operator who already obtains a fresh successful response can pipe its JSON directly to `agent-usage-exporter opencode-quota --directory go`. Keep the requesting tool, access key and provider response outside exporter configuration and logs. Check the request status before capture. Never pipe an authentication file. Use one ordered feed per private directory.
+
+For a synthetic trial with an [OpenCode database](#opencode-live-input), set `opencode_quota_dir = "go"` next to `opencode_db` at the top of the profile. From that directory on Linux run the following commands.
+
+```sh
+reset=$(date -u -d '+1 hour' +%FT%TZ)
+printf '{"usage":{"rolling":{"status":"ok","percent":30,"resetsAt":"%s"},"weekly":{"status":"rate-limited","percent":100,"resetsAt":"%s"},"monthly":{"status":"ok","percent":50,"resetsAt":"%s"}}}\n' "$reset" "$reset" "$reset" |
+  agent-usage-exporter opencode-quota --directory go
+agent-usage-exporter doctor
+agent-usage-exporter serve --config exporter.toml
+```
+
+The [quota gauges](metrics.md#opencode-go) should show 70%, 0% and 50% remaining. The [stack exercise](../examples/README.md#opencode-and-codex) uses this shape. Authentication, account entitlement and actual reset transitions remain untested. A ChatGPT sign-in has different limits. Go can also fall back to a separate balance, so an exhausted window cannot establish that a request failed. To roll back, remove the quota setting and stop the feed. Retire its dedicated directory when changing accounts.

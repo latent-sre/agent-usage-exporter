@@ -25,7 +25,7 @@ Repository fixtures are synthetic. See the [installed CLI checks](qualification.
 | Claude Code JSONL and [monitoring documentation](https://code.claude.com/docs/en/monitoring-usage), [installed CLI check](qualification.md#installed-cli-checks) | Request and message identity, optional sidechain flag, four token classes, native token sums | No identity from a transcript path or automatic provider configuration |
 | Codex fixture version 0.177.3 and [source snapshot 640a5d9](https://github.com/openai/codex/blob/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/rollout/src/recorder_tests.rs#L806-L876) | Active and archived running totals, paginated forks, lifecycle, quota, turn histogram sums | A paginated child must match the parent, history-base cutoff, logical cutoff and header ordinal. Only rows above the boundary qualify. The first child total establishes a new baseline. Legacy forks and ambiguous reverts remain excluded |
 | agy [headless documentation](https://antigravity.google/docs/cli/headless/) and [interactive trial](../trials/parser-comparison/README.md), [1.5.29 print-mode check](qualification.md#antigravity-cli-provider-check) | Selected transcript steps or one final result per fresh conversation, optional [status line quota](#antigravity-quota) | No provider-native OTLP proof or database reader. Repeated changed results remain ambiguous |
-| [OpenCode 2.5.1](../trials/parser-comparison/README.md#opencode-live-reader), Linux x86-64 | Synthetic completed assistant messages, live SQLite commits, fork exclusion, restart and provider breakdown | Explicit [local database](preview.md#opencode-live-input) only. No live account, history, quota or price verification |
+| [OpenCode 2.5.1](../trials/parser-comparison/README.md#opencode-live-reader), Linux x86-64 | Synthetic completed assistant messages, live SQLite commits, fork exclusion, restart and provider breakdown | Explicit [local database](preview.md#opencode-live-input) only. No live account or price verification. Quota requires a separate input |
 | GenAI revision 203e363 | Explicit inference counters with inclusive parents | No automatic fallback to legacy histograms |
 
 These are candidate sources for version-specific tests. Publish verified support by feature, CLI version and collection mode. Never infer support for every instrument from the presence of a source.
@@ -35,7 +35,7 @@ These are candidate sources for version-specific tests. Publish verified support
 | `claude` | Recursive usage records and native OTLP | Optional status line snapshots | Native active time, code changes, commits, pull requests and permission decisions |
 | `codex` | Current and archived sessions, turn deltas and native OTLP | Rate-limit snapshots and supported app-server interfaces | Request and turn durations, retries, errors and model changes |
 | `agy` | Interactive step records or headless usage for the same run | Quota command and optional status line snapshots | Agent state and subagent observations |
-| `opencode` | Completed assistant messages from one SQLite file | Unknown | Validate quota independently of sign-in and cost |
+| `opencode` | Completed assistant messages from one SQLite file | [Go usage response](#opencode-go) | Other plans and context remain unverified |
 | `generic` | Versioned OTel mappings with declared units | Only explicit mapped readings | Approved structured instruments |
 
 Select one live writer per measure as described in [telemetry](telemetry.md). All agent families below apply only to verified inputs in this matrix. The exporter supplies its own health, delivery and storage measurements. Keep a specific capability disabled when the source lacks the needed evidence.
@@ -135,6 +135,12 @@ Every series uses the same identity. `scope` is a configured non-identifying ali
 | `ai_quota_limit_units{agent="generic",scope="local",bucket="pool_b",window="weekly",unit="credits"} 200` | G | Confirmed ceiling in the same bounded unit |
 
 Keep reset time out of labels. Expire readings on the earlier of the reset boundary and the configured freshness deadline. Compute a ratio from absolute units only with a known positive matching denominator. Keep independent model, shared and purchased pools separate. Test four buckets across two window values, including a weekly primary, stale data, a temporary dip and a subsequent reset.
+
+#### OpenCode Go
+
+The optional [capture helper](preview.md#opencode-go-quota) accepts one complete [Go response](https://opencode.ai/docs/console/go/#usage). Rolling, weekly and monthly used percentages must be whole numbers in 0–100. Require `ok` below 100 and `rate-limited` at 100. Validate all reset instants before atomic replacement. Only normalized percentages, reset seconds and local observation times enter the private file. The provider supplies no observation timestamp. An identical meter keeps its own age, so repainting a response cannot renew it. A different delayed response can look newer. Never replay archived responses into this input.
+
+For example, 30% used gives `ai_quota_remaining_ratio{agent="opencode",bucket="go_rolling",scope="local",window="five_hour"} 0.7` and an OTLP gauge of the same name and attributes with unit `1`. The other buckets are `go_weekly` / `weekly` and `go_monthly` / `monthly`. The duration gauge supplies 18,000 and 604,800 seconds for the first two. Omit monthly duration because the billing cycle start is unknown. Each meter expires at its reset or TTL, whichever comes first. No cost, token count or database route determines the reading.
 
 #### Antigravity quota
 

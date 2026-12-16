@@ -107,6 +107,9 @@ pub struct Serve {
     /// Private snapshot directory for one Antigravity CLI account.
     #[arg(long)]
     pub agy_quota_dir: Option<PathBuf>,
+    /// Private snapshot directory for one OpenCode Go subscription.
+    #[arg(long)]
+    pub opencode_quota_dir: Option<PathBuf>,
     /// Quota freshness in seconds. Readings also expire at their reset.
     #[arg(long, default_value_t = 300)]
     #[schemars(range(min = 1, max = 86400))]
@@ -142,6 +145,7 @@ impl Default for Serve {
             codex_quota: false,
             claude_quota_dir: None,
             agy_quota_dir: None,
+            opencode_quota_dir: None,
             quota_ttl: 300,
             otlp_http: None,
             otlp_grpc: None,
@@ -224,6 +228,7 @@ fn resolve(path: &Path, contents: &str) -> Check<Serve> {
         .chain(&mut s.watch.agy_root)
         .chain(&mut s.claude_quota_dir)
         .chain(&mut s.agy_quota_dir)
+        .chain(&mut s.opencode_quota_dir)
         .chain(&mut s.opencode_db)
         .chain(&mut s.prices)
         .chain(&mut s.receiver_token_file)
@@ -255,6 +260,17 @@ impl Serve {
             || (!native && self.native_mapping.is_some())
         {
             return Err("Select receiver ports and a private receiver token together.");
+        }
+        if let Some(dir) = &self.opencode_quota_dir {
+            if self.opencode_db.is_none() {
+                return Err("Select an OpenCode database before enabling Go quota.");
+            }
+            if dir == &self.state_dir
+                || Some(dir) == self.agy_quota_dir.as_ref()
+                || Some(dir) == self.claude_quota_dir.as_ref()
+            {
+                return Err("Use separate state and provider quota directories.");
+            }
         }
         if let Some(dir) = &self.agy_quota_dir {
             if dir == &self.state_dir || Some(dir) == self.claude_quota_dir.as_ref() {
@@ -370,6 +386,11 @@ impl Serve {
         if let Some(dir) = &self.agy_quota_dir {
             let valid = crate::quota::status::check::<crate::quota::agy::Snapshot>(dir);
             println!("agy quota readable={valid}");
+            ok &= valid;
+        }
+        if let Some(dir) = &self.opencode_quota_dir {
+            let valid = crate::quota::status::check::<crate::quota::opencode::Snapshot>(dir);
+            println!("opencode go quota readable={valid}");
             ok &= valid;
         }
         if let Some(db) = &self.opencode_db {

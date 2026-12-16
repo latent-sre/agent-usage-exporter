@@ -336,6 +336,7 @@ claude = ["claude"]
           INSERT INTO session_v2 VALUES ('child',2000,'PRIVATE'),('other',1000,NULL);
         """)
         config.write_text(f"""opencode_db = "PRIVATE.db"
+opencode_quota_dir = "go"
 port = {scrape}
 scrape_token_file = "scrape-token"
 otlp_http = {http}
@@ -421,6 +422,22 @@ codex = "codex"
     if args.opencode:
         # The routes come from the recorded model, independent of the model ID.
         start_time = time.monotonic()
+        reset = int(time.time()) + 3600
+        deadline = datetime.datetime.fromtimestamp(reset, datetime.timezone.utc).isoformat()
+        meters = {"rolling": ("five_hour", 30), "weekly": ("weekly", 100), "monthly": ("monthly", 50)}
+        payload = {"usage": {key: dict(status="rate-limited" if pct == 100 else "ok",
+                                       percent=pct, resetsAt=deadline)
+                             for key, (_, pct) in meters.items()}, "account": "PRIVATE"}
+        subprocess.run([initial, "opencode-quota", "--directory", work / "go"],
+                       input=json.dumps(payload).encode(), check=True)
+        remaining = {("opencode", "go_" + key, "local", window): (100 - pct) / 100 if pct < 100 else 0
+                     for key, (window, pct) in meters.items()}
+        dims = ("agent", "bucket", "scope", "window")
+        check(8, "ai_quota_remaining_ratio", remaining, dims, gauge=True)
+        check(None, "ai_quota_reset_timestamp_seconds", dict.fromkeys(remaining, reset), dims, gauge=True)
+        check(None, "ai_quota_window_duration_seconds",
+              {k: 18000 if k[-1] == "five_hour" else 604800 for k in remaining if k[-1] != "monthly"},
+              dims, gauge=True)
         counts = dict(input=400, output=50, reasoning=30, cache_read=600, cache_write=0)
         now = time.time_ns() // 1_000_000
         for mid, sid, created, route in [("copy", "child", 1999, "openai"),

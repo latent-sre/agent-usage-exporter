@@ -54,7 +54,7 @@ impl Saved {
             agent: Agent::Claude,
             bucket,
             window,
-            duration,
+            duration: Some(duration),
             observed,
             reset: Some(self.resets_at),
             balance: Balance::Ratio((100.0 - self.used_percentage) / 100.0),

@@ -144,7 +144,7 @@ impl status::Snapshot for Snapshot {
                 agent: Self::AGENT,
                 bucket,
                 window,
-                duration,
+                duration: Some(duration),
                 observed,
                 reset: s.reset,
                 balance: s.balance,
