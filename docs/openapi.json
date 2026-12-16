@@ -46,7 +46,7 @@
             "type": "object", "required": ["date","agent","model","usage"],
             "properties": {
               "date": {"type": "string", "format": "date"},
-              "agent": {"enum": ["claude","codex","agy"]},
+              "agent": {"enum": ["claude","codex","agy","opencode"]},
               "model": {"type": "string"},
               "usage": {"$ref": "#/components/schemas/Usage"}
             }
