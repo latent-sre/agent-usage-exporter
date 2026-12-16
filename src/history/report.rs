@@ -229,6 +229,20 @@ impl Report {
                 .fetch_optional(&mut *tx)
                 .await?
                 .is_none());
+        // An equality conflict can dispute the date itself. The selected
+        // payload's timestamp cannot exclude the other revision from a bill.
+        // Preserve the ordinary report's interval-scoped counters separately.
+        let disputed: i64 = if statement.is_some() {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM aue_events WHERE scope=$1
+                 AND (conflicted<>0 OR (deleted<>0 AND happened IS NULL))",
+            )
+            .bind(scope)
+            .fetch_one(&mut *tx)
+            .await?
+        } else {
+            0
+        };
         let mut unresolved_prefixes = coverage.4 as u64;
         let mut unsettled = false;
         let reasons = if explain || statement.is_some() {
@@ -307,13 +321,14 @@ impl Report {
                         && unresolved_prefixes == 0
                         && total.incomplete_events == 0
                         && total.unpriced_tokens == 0
-                        && conflicts == 0
+                        && disputed == 0
                         && unknown_time == 0
                         && coverage.1 == 0
                         && coverage.2 == 0
                         && deleted == 0;
                     report["financial"] =
                         statement.compare(total.estimated_nano_usd.filter(|_| comparable))?;
+                    report["financial"]["disputed_or_undated_suppressions"] = disputed.into();
                     report["financial"]["unsettled_usage"] = unsettled.into();
                     report["financial"]["unresolved_baselines"] = unresolved_prefixes.into();
                     report["financial"]["scanner_evidence_available"] = local_evidence.into();

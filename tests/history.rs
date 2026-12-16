@@ -1738,21 +1738,24 @@ entries=[{{id="a",kind="charge",nano_usd=0}},{{id="b",kind="subscription",nano_u
 "#
             ),
         );
-        let r = run(
-            root,
-            &scope,
-            &[
-                "report",
-                "--since",
-                "2026-03-08",
-                "--until",
-                "2026-03-09",
-                "--prices",
-                "rates",
-                "--statement",
-                "bill",
-            ],
-        );
+        let report = || {
+            run(
+                root,
+                &scope,
+                &[
+                    "report",
+                    "--since",
+                    "2026-03-08",
+                    "--until",
+                    "2026-03-09",
+                    "--prices",
+                    "rates",
+                    "--statement",
+                    "bill",
+                ],
+            )
+        };
+        let r = report();
         assert_eq!(r["total"]["unpriced_tokens"], 0);
         assert_eq!(r["total"]["estimated_nano_usd"], 1000000);
         assert_eq!(
@@ -1768,6 +1771,29 @@ entries=[{{id="a",kind="charge",nano_usd=0}},{{id="b",kind="subscription",nano_u
             },
             "{missing}"
         );
+        if missing == "none" {
+            // Neither order of competing dates can establish that the
+            // request is safely outside the billed interval.
+            for (n, first) in [None, Some("2026-04-01T00:00:00Z")].into_iter().enumerate() {
+                let mut one = row.clone();
+                one["requestId"] = json!(format!("dispute-{n}"));
+                one["timestamp"] = json!(first);
+                let mut two = one.clone();
+                two["message"]["usage"]["output_tokens"] = json!(90);
+                two["timestamp"] = Value::Null;
+                let name = format!("uncertain-{n}");
+                fs::write(root.join(&name), format!("{one}\n{two}\n")).unwrap();
+                run(root, &scope, &["import", "--claude", &name]);
+                let disputed = report();
+                assert_eq!(disputed["total"]["tokens"], 80);
+                assert_eq!(disputed["conflicts"], 0);
+                assert_eq!(
+                    disputed["financial"]["disputed_or_undated_suppressions"],
+                    n + 1
+                );
+                assert!(disputed["financial"]["estimate_minus_net_nano_usd"].is_null());
+            }
+        }
     }
 }
 
