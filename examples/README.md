@@ -42,6 +42,12 @@ On Linux with Bubblewrap, Python 3 and unprivileged network namespaces available
 
 Add `--headless` to replace the interactive agy fixture with a repeated final JSON result. Expect 1,000 input, 600 cache reads, 21 output and 10 reasoning. That gives 1,631 classified and a separate reported total of 1,031 with no unclassified remainder.
 
+### OpenCode and Codex
+
+Run `python3 examples/verify.py --grafana-home /usr/share/grafana --opencode --alloy` with a v0.2 development build. The script creates a synthetic SQLite database in WAL mode and appends Codex JSONL. It requires no OpenCode installation or provider credentials.
+
+The original panel must show 2,160 OpenCode tokens and 80 Codex tokens for the same model. The OpenCode provider panel splits the 2,160 evenly between OpenAI and OpenRouter. A pre-fork copy contributes zero. Codex supplies no provider evidence in this example. The script checks both panels against the raw scrape, Prometheus and decoded OTLP HTTP and gRPC results. Never add the two panels together.
+
 ### Restart recovery
 
 Run `python3 examples/verify.py --grafana-home /usr/share/grafana --recovery` in the isolated environment above. After the regular file checks, the script stops the exporter, appends duplicate synthetic usage while it is offline and restarts with the same checkpoints. The recovery panels should show 1,105 Claude tokens, 37 Codex tokens and 531 agy tokens, with zero live usage. One undated and one stale Claude row remain excluded. The script compares both [recovery metrics](../docs/metrics.md#restart-recovery) across all five destinations. This mode also checks the restored Antigravity amount. When that bucket switches to a fraction and another is disabled, the ratio panel changes and the last absolute gauge disappears across all five destinations. The test also drops a known reset at an unchanged weekly balance and checks that only the reset disappears. A replacement Codex file carries a fork cutoff but omits its parent ID. Its copied 80 → 100 snapshots must produce two inheritance exclusions, zero additional usage and no restored Codex quota at all five destinations. The next fixture establishes a parent baseline of 80 and appends a truncated fork header. Totals of 100 and 115 must add two more exclusions, no live tokens and no child quota. The test uses file readers and ends automatically.

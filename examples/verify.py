@@ -6,6 +6,7 @@ import os
 import secrets
 import shutil
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -325,10 +326,29 @@ claude = ["claude"]
 {agy_source}
 {codex_source}
 """)
+    if args.opencode:
+        db = sqlite3.connect(work / "PRIVATE.db")
+        db.executescript("""
+          PRAGMA journal_mode=WAL;
+          CREATE TABLE session_v2(id TEXT PRIMARY KEY, time_created INTEGER, fork_session_id TEXT);
+          CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,
+            time_created INTEGER,time_updated INTEGER,data TEXT);
+          INSERT INTO session_v2 VALUES ('child',2000,'PRIVATE'),('other',1000,NULL);
+        """)
+        config.write_text(f"""opencode_db = "PRIVATE.db"
+port = {scrape}
+scrape_token_file = "scrape-token"
+otlp_http = {http}
+otlp_grpc = {grpc}
+poll_ms = 100
+export_ms = 500
+[sources]
+codex = "codex"
+""")
     initial = (args.upgrade_from or args.binary).resolve()
     start("exporter.log", str(initial), "serve", "--config", "exporter.toml")
     wait(lambda: sum(line.startswith("ai_collector_up{") and line.endswith(" 1")
-                     for line in read(metrics, token=scrape_token).splitlines()) == 3, "sources")
+                     for line in read(metrics, token=scrape_token).splitlines()) == (2 if args.opencode else 3), "sources")
     origin = time.time_ns()
     if args.native:
         native(False)
@@ -338,7 +358,9 @@ claude = ["claude"]
         print(json.dumps(dict(type="turn_context", payload=dict(model="gpt-5"))), file=out)
         print(json.dumps(fixture(0, 120)[1]), file=out)
     # Warm up a previously absent Codex series, then measure the next 80.
-    if not codex_native:
+    if args.opencode:
+        append(fixture(0, 200))
+    elif not codex_native:
         append(fixture(0, 121))
     dashboard = wait(lambda: json.loads(read(ui + "/api/dashboards/uid/agent-live"))["dashboard"],
                      "provisioned dashboard")
@@ -395,6 +417,35 @@ claude = ["claude"]
                          ("HTTP", lambda: collector("http")), ("gRPC", lambda: collector("grpc"))]:
             wait(fn, family + " at " + name)
             print(family, name, "matched", round(time.monotonic() - start_time, 2), "s", flush=True)
+
+    if args.opencode:
+        # The routes come from the recorded model, independent of the model ID.
+        start_time = time.monotonic()
+        counts = dict(input=400, output=50, reasoning=30, cache_read=600, cache_write=0)
+        now = time.time_ns() // 1_000_000
+        for mid, sid, created, route in [("copy", "child", 1999, "openai"),
+                                          ("direct", "child", 2100, "openai"),
+                                          ("routed", "other", 2100, "openrouter")]:
+            data = dict(time=dict(created=created, completed=now),
+                        model=dict(id="gpt-5", providerID=route),
+                        content=[dict(text="PRIVATE")],
+                        tokens=dict(input=400, output=50, reasoning=30, cache=dict(read=600, write=0)))
+            db.execute("INSERT INTO session_message VALUES (?,?, 'assistant',1,?,?,?)",
+                       (mid, sid, created, now, json.dumps(data)))
+        db.commit()
+        routes = {("opencode", "gpt-5", provider, kind): count
+                  for provider in ["openai", "openrouter"] for kind, count in counts.items()}
+        expected = {("opencode", "gpt-5", kind): 2 * count for kind, count in counts.items()}
+        expected.update({("codex", "gpt-5", kind): 80 if kind == "output" else 0
+                         for kind in ["input", "cache_read", "output", "reasoning"]})
+        check(1, "ai_tokens", expected)
+        check(33, "ai_provider_tokens", routes, ("agent", "model", "provider", "type"))
+        assert sum(expected.values()) == 2240 and sum(routes.values()) == 2160
+        for name in ("http", "grpc"):
+            assert b"PRIVATE" not in (work / (name + ".jsonl")).read_bytes()
+        db.close()
+        print("Verified OpenCode +1080 per route and independent Codex +80.", flush=True)
+        return
 
     agy_model = "unknown" if args.headless else "gemini-4-neon-high"
     agy_total = 1631 if args.headless else 531
@@ -702,11 +753,15 @@ if __name__ == "__main__":
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--native", nargs="?", const="claude", choices=["claude", "codex"])
     parser.add_argument("--hold", action="store_true")
+    parser.add_argument("--opencode", action="store_true",
+                        help="exercise two OpenCode providers with the same model alongside Codex")
     parser.add_argument("--recovery", action="store_true",
                         help="restart the file exporter and verify recovery separately from live usage")
     parser.add_argument("--upgrade-from", type=Path,
                         help="start recovery test with a previous executable before switching to --binary")
     args = parser.parse_args()
+    if args.opencode and (args.recovery or args.native or args.headless or args.hold):
+        parser.error("--opencode requires the automated OpenCode and Codex file test")
     if args.upgrade_from and not args.recovery:
         parser.error("--upgrade-from requires --recovery")
     if args.recovery and (args.native or args.headless or args.hold):

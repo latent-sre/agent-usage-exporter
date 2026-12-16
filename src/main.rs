@@ -9,6 +9,7 @@ mod config;
 mod history;
 mod mapping;
 mod metrics;
+mod opencode;
 mod output;
 mod prices;
 mod provider;
@@ -107,6 +108,9 @@ enum Command {
         /// Select a standard session directory. Repeat for multiple agents.
         #[arg(long, value_enum)]
         watch: Vec<Agent>,
+        /// An explicit OpenCode SQLite file, relative to the configuration directory.
+        #[arg(long)]
+        opencode_db: Option<PathBuf>,
         #[command(flatten)]
         inputs: Inputs,
     },
@@ -242,7 +246,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 .then_some(())
                 .ok_or("Select readable regular files without symlinks.");
         }
-        Command::Init { config, watch, inputs } => return config::init(&config, inputs, watch),
+        Command::Init { config, watch, inputs, opencode_db } => return config::init(&config, inputs, watch, opencode_db),
         Command::Configure(args) => {
             return args.run().map_err(|_| {
                 "Check source, provider mode and private config. Preserve existing rollback and concurrent edits."
@@ -345,6 +349,11 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             metrics.version(source.agent(), version)
         }
         metrics.scan(source.agent(), 0, 0, 0, 0, &Default::default())
+    }
+    let mut opencode = args.opencode_db.map(opencode::Source::new);
+    if opencode.is_some() {
+        metrics.enable_source(Agent::Opencode, false, true);
+        metrics.scan(Agent::Opencode, 0, 0, 0, 0, &Default::default());
     }
     let ready = Arc::new(AtomicBool::default());
     let check_ready = ready.clone();
@@ -461,6 +470,11 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                     native == Some(agent),
                 )
             }
+        }
+        if let Some(source) = &mut opencode {
+            let status = source.poll(&mut state, &metrics).await;
+            usable &= status.ready;
+            busy |= status.more;
         }
         recovering &= more_recovery;
         ready.store(usable, Ordering::Relaxed);

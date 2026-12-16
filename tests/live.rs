@@ -2056,3 +2056,6 @@ mod recovery;
 mod agy_quota;
 #[path = "live/claude_quota.rs"]
 mod claude_quota;
+
+#[path = "live/opencode.rs"]
+mod opencode;

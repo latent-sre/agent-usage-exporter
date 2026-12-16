@@ -62,6 +62,9 @@ pub struct Serve {
     #[arg(skip = 1u32)]
     #[schemars(range(min = 1, max = 1))]
     pub version: u32,
+    /// One explicitly selected OpenCode session SQLite database (read-only).
+    #[arg(long)]
+    pub opencode_db: Option<PathBuf>,
     /// Private offline USD rate table. No prices are fetched.
     #[arg(long)]
     pub prices: Option<PathBuf>,
@@ -128,6 +131,7 @@ impl Default for Serve {
             version: 1,
             config: None,
             prices: None,
+            opencode_db: None,
             inputs: Inputs::default(),
             watch: Default::default(),
             state_dir: "state".into(),
@@ -156,9 +160,15 @@ pub struct Access {
     pub receiver: Option<Bearer>,
 }
 
-pub fn init(path: &Path, inputs: Inputs, watch: Vec<Agent>) -> Check<()> {
+pub fn init(
+    path: &Path,
+    inputs: Inputs,
+    watch: Vec<Agent>,
+    opencode_db: Option<PathBuf>,
+) -> Check<()> {
     let mut settings = Serve {
         inputs,
+        opencode_db,
         ..Serve::default()
     };
     if !watch.is_empty() {
@@ -214,6 +224,7 @@ fn resolve(path: &Path, contents: &str) -> Check<Serve> {
         .chain(&mut s.watch.agy_root)
         .chain(&mut s.claude_quota_dir)
         .chain(&mut s.agy_quota_dir)
+        .chain(&mut s.opencode_db)
         .chain(&mut s.prices)
         .chain(&mut s.receiver_token_file)
         .chain(&mut s.scrape_token_file)
@@ -304,8 +315,15 @@ impl Serve {
         {
             return Err("Choose files or one watch root per provider.");
         }
-        if count > 32 || (count == 0 && !native && self.watch.selected().next().is_none()) {
-            return Err("Select a watch root, up to 32 files or a native receiver.");
+        if count > 32
+            || (count == 0
+                && !native
+                && self.opencode_db.is_none()
+                && self.watch.selected().next().is_none())
+        {
+            return Err(
+                "Select a watch root, up to 32 files, an OpenCode database or a native receiver.",
+            );
         }
         let credential = |path: &Option<PathBuf>| {
             path.as_deref()
@@ -353,6 +371,11 @@ impl Serve {
             let valid = crate::quota::status::check::<crate::quota::agy::Snapshot>(dir);
             println!("agy quota readable={valid}");
             ok &= valid;
+        }
+        if let Some(db) = &self.opencode_db {
+            let status = crate::opencode::inspect(db).await;
+            println!("opencode database status={status}");
+            ok &= status == "supported";
         }
         for (agent, path) in self.watch.selected() {
             let check = crate::watch::inspect(agent, path);
@@ -476,6 +499,7 @@ impl Configure {
                         }
                         current.inputs.claude.push(source)
                     }
+                    Agent::Opencode => return Err("Select an explicit database".into()),
                     Agent::Codex => current.inputs.codex = Some(source),
                     Agent::Agy => {
                         current.inputs.agy = Some(source);

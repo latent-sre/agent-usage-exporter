@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — v0.2
+
+- Add opt-in [OpenCode live collection](docs/preview.md#opencode-live-input) for one local SQLite database. Track completed assistant usage, exclude inherited fork messages and separate restart recovery from live activity.
+- Preserve the existing token labels and show the [provider breakdown](docs/metrics.md#token-consumption) in its own Grafana panel. OpenCode 2.5.1 verification used synthetic records. OpenCode quota, costs and history imports remain open.
+
 ## [0.1.0-rc.1](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.1.0-rc.1) (private prerelease, 2026-12-16)
 
 Agent Usage Exporter reports coding agent usage locally and exports it to Prometheus, Grafana and OTLP collectors. Linux amd64 and arm64 are the initial binary and container targets.

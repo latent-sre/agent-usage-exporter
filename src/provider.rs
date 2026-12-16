@@ -9,6 +9,8 @@ pub enum Agent {
     Claude,
     Codex,
     Agy,
+    #[value(skip)] // Only --opencode-db, never a file alias or watch root.
+    Opencode,
 }
 impl Agent {
     pub fn name(self) -> &'static str {
@@ -16,6 +18,7 @@ impl Agent {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Agy => "agy",
+            Self::Opencode => "opencode",
         }
     }
 }

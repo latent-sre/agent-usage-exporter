@@ -22,19 +22,27 @@ const LIMIT: usize = 1024 * 1024;
 const BATCH: usize = 512;
 
 pub fn open(path: &Path) -> io::Result<File> {
-    let file = walk(path, false)?;
+    let file = walk(path, OFlags::RDONLY)?;
     if !file.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     Ok(file)
 }
 pub fn directory(path: &Path) -> io::Result<File> {
-    walk(path, true)
+    walk(path, OFlags::RDONLY | OFlags::DIRECTORY)
 }
-fn walk(path: &Path, directory: bool) -> io::Result<File> {
+// Do not open and close a second data descriptor for a database while
+// SQLite holds process-wide POSIX locks. O_PATH only references the name.
+pub(crate) fn metadata(path: &Path) -> io::Result<std::fs::Metadata> {
+    let meta = walk(path, OFlags::PATH)?.metadata()?;
+    if !meta.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(meta)
+}
+fn walk(path: &Path, access: OFlags) -> io::Result<File> {
     let mut parts = path.components().peekable();
     let mut dir = None;
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
     while let Some(part) = parts.next() {
         if part == Component::ParentDir {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -43,10 +51,8 @@ fn walk(path: &Path, directory: bool) -> io::Result<File> {
             // Traverse a search-only parent without listing it. DIRECTORY
             // rejects a symlink descriptor even with PATH and NOFOLLOW.
             OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY
-        } else if directory {
-            flags | OFlags::DIRECTORY
         } else {
-            flags
+            access | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK
         };
         let fd = match dir {
             None => openat(CWD, part.as_os_str(), flags, Mode::empty())?,
@@ -126,6 +132,45 @@ fn guard(file: &mut File, offset: u64, secret: &Key) -> io::Result<Key> {
     file.read_exact(&mut buf[..len as usize])?;
     Ok(key(secret, &[&buf[..len as usize]]))
 }
+#[derive(PartialEq)]
+pub(crate) enum Reservation {
+    New,
+    Duplicate,
+    Conflict,
+}
+
+impl Batch {
+    pub(crate) async fn reserve(
+        &mut self,
+        db: &mut sqlx::SqliteConnection,
+        id: Key,
+        evidence: Key,
+    ) -> Result<Reservation> {
+        let insert = sqlx::query("INSERT INTO seen VALUES(?,?) ON CONFLICT(id) DO NOTHING")
+            .bind(id.to_vec())
+            .bind(evidence.to_vec())
+            .execute(&mut *db)
+            .await?;
+        if insert.rows_affected() != 0 {
+            return Ok(Reservation::New);
+        }
+        let old: Vec<u8> = sqlx::query_scalar("SELECT evidence FROM seen WHERE id=?")
+            .bind(id.to_vec())
+            .fetch_one(db)
+            .await?;
+        if old == evidence {
+            self.duplicates += 1;
+            Ok(Reservation::Duplicate)
+        } else {
+            *self
+                .exclusions
+                .entry(Exclusion::ConflictingEvidence)
+                .or_default() += 1;
+            Ok(Reservation::Conflict)
+        }
+    }
+}
+
 impl Source {
     pub fn new(agent: Agent, path: PathBuf, scope: &str, secret: &Key) -> Self {
         let headless = agent == Agent::Agy && scope.is_empty();
@@ -457,7 +502,7 @@ impl Source {
         }
         let mut accepted = Vec::new();
         let mut activity = Vec::new();
-        for (kind, id, live) in batch.activity {
+        for (kind, id, live) in std::mem::take(&mut batch.activity) {
             let result = sqlx::query("INSERT INTO seen VALUES(?,?) ON CONFLICT(id) DO NOTHING")
                 .bind(id.to_vec())
                 .bind(Vec::<u8>::new())
@@ -469,27 +514,9 @@ impl Source {
                 activity.push(kind)
             }
         }
-        for (usage, live) in batch.usage {
+        for (usage, live) in std::mem::take(&mut batch.usage) {
             let evidence = usage.tokens.evidence(&state.secret, usage.model.name());
-            let insert = sqlx::query("INSERT INTO seen VALUES(?,?) ON CONFLICT(id) DO NOTHING")
-                .bind(usage.id.to_vec())
-                .bind(evidence.to_vec())
-                .execute(&mut *tx)
-                .await?;
-            if insert.rows_affected() == 0 {
-                let old: Vec<u8> = sqlx::query_scalar("SELECT evidence FROM seen WHERE id=?")
-                    .bind(usage.id.to_vec())
-                    .fetch_one(&mut *tx)
-                    .await?;
-                if old == evidence {
-                    batch.duplicates += 1
-                } else {
-                    *batch
-                        .exclusions
-                        .entry(Exclusion::ConflictingEvidence)
-                        .or_default() += 1
-                }
-            } else if writer {
+            if batch.reserve(&mut tx, usage.id, evidence).await? == Reservation::New && writer {
                 accepted.push((usage, live))
             }
         }

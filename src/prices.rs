@@ -37,7 +37,8 @@ impl Book {
             return Err("Unsupported table version, currency or size.");
         }
         for (i, r) in book.rates.iter().enumerate() {
-            if r.from >= r.until
+            if r.agent == Agent::Opencode
+                || r.from >= r.until
                 || Model::parse(Some(&r.model)) == Model::Unknown
                 || r.nano_usd.is_empty()
                 || r.nano_usd.keys().any(|k| {

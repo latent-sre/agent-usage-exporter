@@ -59,6 +59,33 @@ Discovery checks directory entries and opens matching files read-only to check a
 
 The discovery report includes absent agents and can succeed even with no matches. Use `doctor` to require access to the configured sources. For containers, mount only the chosen session directories read-only and give the exporter its own private writable config and state directories. Set `HOME` to the synthetic home inside the container or use explicit roots. The [image test](../ci/demo-smoke) demonstrates these mounts with synthetic inputs.
 
+## OpenCode live input
+
+Use a v0.2 development build on Linux. The [OpenCode 2.5.1 trial](../trials/parser-comparison/README.md#opencode-live-reader) used synthetic records in a database created by the CLI. To try the [disposable Grafana example](../examples/README.md#opencode-and-codex), no personal database or login is needed.
+
+For an authorized local installation, locate the database with [`opencode debug paths db`](https://opencode.ai/docs/cli/). Keep the result private. In a new private directory, provide the selected absolute filename as `OPENCODE_FILE` and run the following with the development executable on PATH.
+
+```sh
+umask 077
+agent-usage-exporter init --opencode-db "${OPENCODE_FILE:?select the database first}"
+agent-usage-exporter doctor
+agent-usage-exporter serve --config exporter.toml
+```
+
+For an existing private profile, put `opencode_db = "usage.db"` above the first TOML section and replace the example filename. Relative names use the configuration directory. For a one-off run use `serve --opencode-db FILE`. Discovery never selects a database. Keep state separate from OpenCode. Remove this setting before rolling back to RC1.
+
+| Check | Meaning |
+| --- | --- |
+| `opencode database status=supported` | The required session tables and columns are present. Check token health after the first completion |
+| `unsupported-schema` | The expected message or session layout is missing. Check the CLI version and selected file |
+| `unavailable` | Check access to the database and any SQLite sidecars. Retry after a writer transition. Never delete sidecars to clear an error |
+
+Use a trusted local filesystem with stable names and no symlinks. Give the reader access to the database and its active [write-ahead log and shared memory files](https://www.sqlite.org/wal.html#read_only_databases). An isolated copy of the main file can miss commits. With no sidecars the reader assumes a clean snapshot and checks the file identity, size, change time and sidecar presence again before applying a page. A change discards the page and triggers a retry. Avoid concurrent file restores or filesystems with unreliable change times. The SQL projection returns only accounting fields. The database itself may contain private conversations.
+
+Wait for `ai_collector_up{agent="opencode"} 1`. Existing settled messages establish the baseline. A new completed message should increase [live tokens](metrics.md#token-consumption) once. A restart with the same path, device and inode can recover unseen completions from the last committed scan start up to process startup. They appear only in the [recovery counters](metrics.md#restart-recovery). A replacement starts a new baseline.
+
+The reader checks for changes at most twice per second between scans. It pages through 128 new assistant rows at a time, revisits up to 512 unfinished rows on changes and rescans after overflow or a changed tail ID. It assumes new rows append and completed usage stays final. It can miss in-place revisions of settled messages, backdated inserts and edits to previously rejected rows until a rescan. A conflicting replay increments discrepancies without revising live totals. There is no OpenCode history import, quota, pricing or payer attribution yet.
+
 ## Configuration and coverage
 
 Run `agent-usage-exporter serve --help`. The listener is IPv4 loopback only. Use one private state directory per profile on a trusted local filesystem. The process creates the final directory, requires mode 0700 and takes an exclusive lock. Keep its parent private. Local users who can reach the scrape port can read the metrics. Do not share the host network namespace with untrusted users.
