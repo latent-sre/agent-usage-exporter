@@ -1,0 +1,116 @@
+name: Private release
+on:
+  workflow_dispatch:
+    inputs:
+      tag_run:
+        description: Successful tag push run ID to publish. Leave empty for registry preflight only.
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: private-release
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: >-
+      github.repository == 'latent-sre/agent-usage-exporter' &&
+      github.event.repository.private && github.ref == 'refs/heads/main' &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install OCI tooling
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends skopeo
+      - name: Check access or promote both verified tag artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_RUN: ${{ inputs.tag_run }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -z "$TAG_RUN" || "$TAG_RUN" =~ ^[1-9][0-9]*$ ]]
+          private=$(mktemp -d)
+          trap 'rm -r -- "$private"' EXIT
+          export REGISTRY_AUTH_FILE="$private/auth.json"
+          printf '%s' "$GH_TOKEN" | skopeo login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          if [[ -z "$TAG_RUN" ]]; then
+            python3 -B packaging/prerelease.py --check-registry
+          else
+            python3 -B packaging/prerelease.py "$TAG_RUN" "$private/out" --publish
+          fi
+
+  download:
+    needs: promote
+    if: inputs.tag_run != ''
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download private assets and pull the published image by digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          [[ "$version" =~ ^0\.1\.0-rc\.[1-9][0-9]*$ ]]
+          mkdir -m 700 "$RUNNER_TEMP/download"
+          cd "$RUNNER_TEMP/download"
+          gh release download "v$version" --repo "$GITHUB_REPOSITORY"
+          sha256sum --strict --check SHA256SUMS
+          test "$(cat VERSION)" = "$version"
+          test "$(cat REVISION)" = "$GITHUB_SHA"
+          image=$(cat IMAGE)
+          [[ "$image" =~ ^ghcr\.io/latent-sre/agent-usage-exporter@sha256:[a-f0-9]{64}$ ]]
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          trap 'rm -r -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker pull "$image"
+      - name: Exercise both installed formats without credentials
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/download"
+          image=$(cat IMAGE)
+          test "$(docker image inspect --format '{{.Architecture}}' "$image")" = "$ARCH"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$GITHUB_SHA"
+          mkdir candidate
+          tar -xzf "ai-exporter-linux-$ARCH.tar.gz" -C candidate
+          test "$(candidate/agent-usage-exporter --version)" = "agent-usage-exporter $(cat VERSION)"
+          candidate/agent-usage-exporter demo > native.json
+          docker run --pull=never --rm --network none --read-only --tmpfs /tmp:mode=1777,size=16m "$image" demo > image.json
+          python3 - <<'PY'
+          import json
+          for name in ("native.json", "image.json"):
+              with open(name) as stream:
+                  result = json.load(stream)
+              assert result["synthetic"] and result["events"] == 32 and result["tokens"] == 33511
+              print(name, "verified 32 synthetic events and 33511 tokens")
+          PY

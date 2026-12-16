@@ -72,7 +72,7 @@ The notice generator groups identical license texts from the locked target graph
 
 To reproduce locally on Linux amd64, install rustup, a C toolchain, musl-tools, Python 3.11+, umoci, Skopeo and Syft. Run `./ci/verify`, `./ci/package-linux` and `./ci/build-metadata` on a clean checkout of the same revision. Packages appear in `target/delivery/<arch>/`. On a native arm64 host use the same packaging and metadata scripts with the arm64 Syft tool from `ci/install-tools NEW_DIRECTORY metadata`. An amd64 host with a configured arm64 musl cross-toolchain and qemu-aarch64 can run `./ci/package-linux arm64` and `./ci/build-metadata arm64` for an emulated smoke check. [Dependabot](.github/dependabot.yml) checks the application Cargo project, GitHub Actions and Docker weekly. Keep changes to historical trials intentional.
 
-Use the [private candidate procedure](docs/release.md#maintainer-procedure) for checksums, version-specific signing requirements and promotion from an approved tag build. The release tool keeps write access and signing keys outside CI.
+Use the [private candidate procedure](docs/release.md#maintainer-procedure) for checksums, version-specific signing requirements and promotion from an approved tag build. The [separate private release workflow](.github/workflows/private-release.yml) grants release and package write access only to an owner-dispatched promotion job from `main`. Signing keys stay outside GitHub Actions.
 
 ### Maintainer setup
 
