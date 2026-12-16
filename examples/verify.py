@@ -443,6 +443,40 @@ codex = "codex"
         assert sum(expected.values()) == 2240 and sum(routes.values()) == 2160
         for name in ("http", "grpc"):
             assert b"PRIVATE" not in (work / (name + ".jsonl")).read_bytes()
+        if args.recovery:
+            # Keep the WAL writer open while the exporter is stopped. Reuse
+            # the committed database, checkpoint directory and collectors.
+            original = processes[-1]
+            original.terminate()
+            assert original.wait(timeout=8) == 0
+
+            def complete(mid):
+                at = time.time_ns() // 1_000_000
+                event = dict(data, model=dict(id="gpt-5", providerID="openai"),
+                             time=dict(created=at, completed=at))
+                db.execute("INSERT INTO session_message VALUES (?,?, 'assistant',1,?,?,?)",
+                           (mid, "other", at, at, json.dumps(event)))
+                db.commit()
+
+            complete("offline")
+            start("resumed.log", str(args.binary.resolve()), "serve", "--config", "exporter.toml")
+            start_time = time.monotonic()
+            check(31, "ai_recovered_tokens", {("opencode",): 1080, ("codex",): 0}, ("agent",))
+            check(32, "ai_collector_recovery_records",
+                  {(agent, result): int(agent == "opencode" and result == "recovered")
+                   for agent in ("codex", "opencode")
+                   for result in ("recovered", "undated", "outside_window")}, ("agent", "result"))
+            zero = {key: 0 for key in expected if key[0] == "opencode"}
+            check(1, "ai_tokens", zero)
+            check(33, "ai_provider_tokens", {key: 0 for key in routes if key[0] == "opencode"},
+                  ("agent", "model", "provider", "type"))
+            complete("fresh")
+            check(1, "ai_tokens", {k: counts[k[-1]] for k in zero})
+            check(33, "ai_provider_tokens",
+                  {key: counts[key[-1]] if key[2] == "openai" else 0
+                   for key in routes if key[0] == "opencode"}, ("agent", "model", "provider", "type"))
+            check(31, "ai_recovered_tokens", {("opencode",): 1080, ("codex",): 0}, ("agent",))
+            print("OpenCode recovered 1080 with zero live, then added one fresh 1080.", flush=True)
         db.close()
         print("Verified OpenCode +1080 per route and independent Codex +80.", flush=True)
         return
@@ -760,7 +794,7 @@ if __name__ == "__main__":
     parser.add_argument("--upgrade-from", type=Path,
                         help="start recovery test with a previous executable before switching to --binary")
     args = parser.parse_args()
-    if args.opencode and (args.recovery or args.native or args.headless or args.hold):
+    if args.opencode and (args.native or args.headless or args.hold):
         parser.error("--opencode requires the automated OpenCode and Codex file test")
     if args.upgrade_from and not args.recovery:
         parser.error("--upgrade-from requires --recovery")

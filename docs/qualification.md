@@ -189,3 +189,18 @@ Keep existing checkpoints. Prior facts retain their original breakdown. Reading 
 On 2026-12-12, the Linux amd64 build at `306d13b` observed one fresh Antigravity CLI 1.5.29 print-mode turn using a synthetic prompt. The completed planner step and final result agreed on inclusive output. The watched transcript, authenticated scrape, Alloy, Prometheus and provisioned Grafana query all matched that increment. The transcript did not provide the full input breakdown.
 
 A separate isolated process replayed the final JSON result twice. The scrape and decoded cumulative OTLP/HTTP and OTLP/gRPC points matched the reported input, output and total once. These are alternative representations of the same turn. Never sum them. No provider-native OTLP signal, multi-turn recovery or other CLI version was tested.
+
+## OpenCode operating checks
+
+On 2026-12-16 UTC the Linux amd64 release build of `61ccd6d` with Rust 1.100.1 ran on the 10-vCPU VM in an isolated network namespace. The [load exercise](../examples/opencode-load.py) creates a synthetic SQLite WAL database. Run `python3 examples/opencode-load.py target/release/agent-usage-exporter` in a disposable Linux environment. No agent login or existing database is required.
+
+| Test | One warm-cache run |
+| --- | --- |
+| Start with 4,096 settled rows, about 2 KiB of text each | Reader up and zero live credit after 273 ms |
+| Five idle seconds with 50 ms exporter polling and a 500 ms database minimum | 0.2% of one core, zero additional Linux read characters |
+| Complete 600 unfinished rows in place, exceeding the 512-row tracking limit | 30,000 output tokens visible in 560 ms from commit |
+| Remove and restore the closed database, then append one step | Reader down then up. Output held at 30,000 and advanced to 30,050. Sampled peak RSS 16,128 KiB |
+
+A separate [stack restart](../examples/README.md#opencode-and-codex) kept the WAL writer open. After a single offline completion the scrape, Prometheus via Alloy, Grafana queries and both decoded OTLP transports showed 1,080 recovered and zero live. The next completion added 1,080 live without changing recovery. This used Grafana 13.4.0, Prometheus 3.17.0, Alloy 1.22.1 and Collector 0.167.0.
+
+The [OpenCode 2.5.1 CLI statistics comparison](../trials/parser-comparison/README.md#opencode-fork-and-provider-trial) used synthetic rows on Linux x86-64. The load and restart fixtures use its relevant table layout. Coverage includes disjoint token classes, service and model labels, inherited copies, in-place completion and downtime. There was no authenticated inference, production change, receipt guarantee or observation of real billing. See [live reader limits](preview.md#opencode-live-input) for settled edits, file replacement and sidecars. These single runs include polling delay and exclude browser refresh.
