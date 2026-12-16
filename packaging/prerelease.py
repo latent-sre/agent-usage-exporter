@@ -8,8 +8,11 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
+from urllib.error import HTTPError
+from urllib.request import urlopen
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -146,7 +149,44 @@ def sign(assets, key, signers):
                    input=(assets / "SHA256SUMS").read_bytes(), check=True)
 
 
+def check_dispatch(env, revision):
+    owner = REPO.split("/")[0]
+    require(re.fullmatch(r"0\.1\.0-rc\.[1-9][0-9]*", VERSION)
+            and env.get("GITHUB_REPOSITORY") == REPO and env.get("GITHUB_SHA") == revision
+            and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+            and env.get("GITHUB_REF") == "refs/heads/main"
+            and env.get("GITHUB_ACTOR") == owner and env.get("GITHUB_TRIGGERING_ACTOR") == owner,
+            "only an owner dispatch on main can promote a private v0.1.0 candidate")
+
+
+def check_anonymous_pull():
+    # GHCR allows anonymous pulls of public images. Check the exact repository
+    # without sending the workflow credential. Network failures cannot prove privacy.
+    url = f"https://ghcr.io/token?service=ghcr.io&scope=repository:{REPO}:pull"
+    try:
+        with urlopen(url, timeout=20):
+            raise ValueError("refusing package with anonymous pull access")
+    except HTTPError as error:
+        require(error.code == 403 and any(e.get("code") == "DENIED"
+                                         for e in json.load(error).get("errors", [])),
+                "could not verify GHCR access restrictions")
+
+
+def actions_package_exists():
+    # A repository installation token cannot enumerate the owner's /user/packages.
+    # Use the authenticated registry and require an explicit absence on first push.
+    check_anonymous_pull()
+    result = subprocess.run(["skopeo", "list-tags", f"docker://{REGISTRY}"], capture_output=True)
+    if result.returncode:
+        require(b"name unknown" in result.stderr.lower(), "cannot determine existing GHCR tags")
+        return False
+    require(isinstance(json.loads(result.stdout)["Tags"], list), "invalid tag list")
+    return True
+
+
 def package_exists():
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return actions_package_exists()
     owner, name = REPO.split("/")
     require(json.loads(api("user"))["login"] == owner, "package owner account required")
     pages = json.loads(api("user/packages?package_type=container&per_page=100", "--paginate", "--slurp"))
@@ -168,7 +208,7 @@ def check_release(assets, draft):
     require(remote == local, "release asset digest mismatch")
 
 
-def publish(out, digest):
+def check_registry():
     remote = f"docker://{REGISTRY}"
     existing = package_exists()
     # A first push has no remote tag list to check. Catch a missing login
@@ -179,10 +219,17 @@ def publish(out, digest):
     if existing:
         require(VERSION not in json.loads(output("skopeo", "list-tags", remote))["Tags"],
                 "refusing to overwrite an existing image tag")
+
+
+def publish(out, digest):
+    check_registry()
+    remote = f"docker://{REGISTRY}"
     # Stage as a draft first. A failed push must never announce a release.
     release = ["gh", "release"]
     project = ["--repo", f"github.com/{REPO}"]
     notes = (ROOT / "CHANGELOG.md").read_text().replace("private candidate, unreleased", "private candidate")
+    notes = notes.replace("](docs/", f"](https://github.com/{REPO}/blob/{TAG}/docs/")
+    notes = notes.replace("](examples/", f"](https://github.com/{REPO}/blob/{TAG}/examples/")
     subprocess.run([*release, "create", TAG, *project, "--draft", "--prerelease", "--verify-tag",
                     "--title", TAG, "--notes-file", "-", *sorted((out / "assets").iterdir())],
                    input=notes.encode(), check=True)
@@ -198,6 +245,13 @@ def publish(out, digest):
 
 
 def main():
+    if os.environ.get("GITHUB_ACTIONS") == "true" and ("--publish" in sys.argv or "--check-registry" in sys.argv):
+        check_dispatch(os.environ, output("git", "rev-parse", "HEAD").decode().strip())
+    if sys.argv[1:] == ["--check-registry"]:
+        require(repo()["visibility"] == "private", "private repository required")
+        check_registry()
+        print("Registry preflight passed. No write attempted.")
+        return
     # Only this release line is exempt. The operator cannot override the
     # policy for a later candidate by omitting a key or passing a switch.
     signed = not re.fullmatch(r"0\.1\.0-rc\.[1-9][0-9]*", VERSION)

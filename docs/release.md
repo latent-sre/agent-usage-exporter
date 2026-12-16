@@ -63,9 +63,24 @@ For an offline install, load the verified `ai-exporter-linux-amd64.docker.tar` a
 
 ## Maintainer procedure
 
-**Unverified against live release endpoints.** Keep the repository and package private. The [build workflow](../.github/workflows/verify.yml) retains artifacts for 14 days. It has read-only repository access and cannot publish. The [promotion tool](../packaging/prerelease.py) runs locally. It creates no tag and never needs a signing key in Actions.
+Keep the repository and package private. The read-only [build workflow](../.github/workflows/verify.yml) retains artifacts for 14 days. A separate [Private release workflow](../.github/workflows/private-release.yml) promotes a verified v0.1.0 candidate on an explicit owner dispatch from `main`. A merge or tag alone never publishes a release.
 
-Check package access **before tagging**. The following read-only checks require the owner account, [package metadata access](https://docs.github.com/en/rest/packages/packages#list-packages-for-the-authenticated-users-namespace) and a [stored Skopeo login](https://github.com/containers/skopeo/blob/main/docs/skopeo-login.1.md) for GHCR. They do not prove write access.
+### Owner dispatch for v0.1.0
+
+1. Confirm authorization for the private release and check the version, changelog and successful `main` build. Use a clean checkout. Check the registry first with **Actions → Private release → Run workflow** on `main` and leave the tag run field empty. The equivalent CLI invocation is `gh workflow run private-release.yml --ref main`. Confirm the promotion job ran and passed. This checks access without writing a release or image. Only a successful upload proves write permission.
+2. Push the approved version tag at the exact successful `main` commit. Wait for both native architecture jobs in the **Exporter** tag push run. Use its numeric ID as `RUN`. Rerun the entire build if necessary so both artifacts come from the same attempt.
+3. Prepare the [local verification](#local-verification-and-promotion) without publishing. Inspect the revision, assets and recorded digest. To publish, run `gh workflow run private-release.yml --ref main -f tag_run="$RUN"` or enter the same run ID in the workflow form. Supplying an ID authorizes publication of that verified build.
+4. Confirm both independent download jobs succeed. On native Linux amd64 and arm64 they validate the release checksums and revision, pull GHCR by digest and run both demos. Verify the [consumer download](#unsigned-v010-candidates) with a separate authenticated client.
+
+The promotion job uses the repository's [temporary GitHub token](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-in-a-github-actions-workflow) with artifact read, release write and package write permissions. It checks for denied anonymous pulls, checks existing authenticated tags and refuses to replace an image version. It verifies draft asset digests before copying the two-platform OCI index. The remote digest, authenticated registry access, denial of anonymous pulls and private repository visibility must all pass before announcing the prerelease. The download jobs use read-only tokens. No personal package token or signing key is stored in Actions.
+
+On a failure, check for a partial draft or uploaded image before retrying. Do not overwrite a version. A failed consumer check after publication requires review of both destinations. Withdraw faulty releases only with owner approval.
+
+### Local verification and promotion
+
+Local verification needs Python 3.11+, Git, GNU coreutils, an authenticated GitHub CLI with asset digest support and Skopeo with OCI index support. Use a new directory outside the checkout. The [promotion tool](../packaging/prerelease.py) also supports local publication for an authorized maintainer. Use the local path for signed candidates starting at v0.2.0 RC1.
+
+For local publication only, check package access **before tagging**. The following read-only checks require the owner account, [package metadata access](https://docs.github.com/en/rest/packages/packages#list-packages-for-the-authenticated-users-namespace) and a [stored Skopeo login](https://github.com/containers/skopeo/blob/main/docs/skopeo-login.1.md) for GHCR. They do not prove write access.
 
 ```sh
 set -eu
@@ -94,7 +109,7 @@ python3 -B packaging/prerelease.py "$RUN" "$HOME/v0.2-rc1-check" --key "$KEY" --
 
 Inspect `assets/` and run the matching install checks above against it. Both paths verify the repository, tag, workflow, artifact ZIP digests, checksums, revision, target, lock digest and provenance. Both assemble the two tested Docker archives into a multi-platform OCI index without rebuilding. Signed candidates also include a detached signature covering the manifest and its image digest.
 
-4. For an approved publication, use the package owner account for GitHub CLI with release write and package read permissions, and authenticate Skopeo separately for GHCR package writes. Ensure exclusive control of the version tag and visibility during publication. Repeat the matching preparation command with a new output directory and add `--publish`. Keep both signing options for v0.2.0. This invocation repeats preparation, creates a draft, checks its asset digests, copies the OCI index and verifies the remote digest and private visibility before publishing the GitHub prerelease. It does not set a floating `latest` tag.
+4. For an approved local publication, use the package owner account for GitHub CLI with release write and package read permissions, and authenticate Skopeo separately for GHCR package writes. Ensure exclusive control of the version tag and visibility during publication. Repeat the matching preparation command with a new output directory and add `--publish`. Keep both signing options for v0.2.0. This invocation repeats preparation, creates a draft, checks its asset digests, copies the OCI index and verifies the remote digest and private visibility before publishing the GitHub prerelease. It does not set a floating `latest` tag.
 
 5. Repeat the consumer checks from a fresh directory. Keep the verified revision and digest in the release record. On failure, inspect both destinations before retrying. A private draft or pushed image can remain if a later step fails. The tool refuses an existing image tag. Never silently replace a candidate. Withdraw a faulty release under owner approval and use a new candidate version for corrected bytes.
 

@@ -21,6 +21,76 @@ def tag_build(tag):
             "/actions/runs/17": run, "/actions/runs/17/artifacts": {"artifacts": []}}
 
 
+class ActionsRelease(unittest.TestCase):
+    def test_promotion_is_owner_dispatched_from_main_for_private_v01_only(self):
+        env = dict(GITHUB_REPOSITORY=rc.REPO, GITHUB_REF="refs/heads/main",
+                   GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_ACTOR="latent-sre",
+                   GITHUB_TRIGGERING_ACTOR="latent-sre", GITHUB_SHA="a" * 40)
+        with patch.object(rc, "VERSION", "0.1.0-rc.1"):
+            rc.check_dispatch(env, "a" * 40)
+            for field, other in dict(GITHUB_REPOSITORY="other/repo", GITHUB_REF="refs/heads/topic",
+                                     GITHUB_EVENT_NAME="pull_request", GITHUB_ACTOR="other",
+                                     GITHUB_TRIGGERING_ACTOR="other", GITHUB_SHA="b" * 40).items():
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    rc.check_dispatch(env | {field: other}, "a" * 40)
+        with patch.object(rc, "VERSION", "0.2.0-rc.1"), self.assertRaises(ValueError):
+            rc.check_dispatch(env, "a" * 40)
+
+    def test_registry_preflight_never_stages_or_publishes(self):
+        with (
+            patch.dict(rc.os.environ, {"GITHUB_ACTIONS": "true"}),
+            patch("sys.argv", ["prerelease.py", "--check-registry"]),
+            patch.object(rc, "check_dispatch") as gate,
+            patch.object(rc, "output", return_value=b"a" * 40),
+            patch.object(rc, "repo", return_value={"visibility": "private"}),
+            patch.object(rc, "actions_package_exists", return_value=False) as registry,
+            patch.object(rc.subprocess, "run") as run,
+            patch.object(rc, "publish") as publish,
+        ):
+            run.return_value = subprocess.CompletedProcess([], 0, b"owner", b"")
+            rc.main()
+            gate.assert_called_once()
+            registry.assert_called_once()
+            run.assert_called_once_with(["skopeo", "login", "--get-login", "ghcr.io"],
+                                        capture_output=True)
+            publish.assert_not_called()
+
+    def test_unauthenticated_pull_must_be_explicitly_denied(self):
+        from urllib.error import HTTPError
+        for status, code in [(403, "DENIED"), (403, "UNKNOWN"), (500, "DENIED")]:
+            body = io.BytesIO(json.dumps({"errors": [{"code": code}]}).encode())
+            error = HTTPError("synthetic", status, "error", {}, body)
+            with patch.object(rc, "urlopen", side_effect=error):
+                if status == 403 and code == "DENIED":
+                    rc.check_anonymous_pull()
+                else:
+                    with self.assertRaises(ValueError):
+                        rc.check_anonymous_pull()
+        with patch.object(rc, "urlopen"), self.assertRaisesRegex(ValueError, "anonymous"):
+            rc.check_anonymous_pull()
+
+    def test_existing_version_and_registry_errors_block_staging(self):
+        with patch.object(rc, "check_anonymous_pull"), patch.object(rc.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, b'{"Tags":["test"]}', b"")
+            self.assertTrue(rc.actions_package_exists())
+            run.return_value = subprocess.CompletedProcess([], 1, b"", b"name unknown: missing")
+            self.assertFalse(rc.actions_package_exists())
+            for message in (b"access denied", b"timeout", b"unauthorized"):
+                run.return_value = subprocess.CompletedProcess([], 1, b"", message)
+                with self.assertRaises(ValueError):
+                    rc.actions_package_exists()
+        with (
+            patch.object(rc, "package_exists", return_value=True),
+            patch.object(rc, "output", return_value=json.dumps({"Tags": [rc.VERSION]})),
+            patch.object(rc.subprocess, "run") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess([], 0, b"owner", b"")
+            with self.assertRaisesRegex(ValueError, "overwrite"):
+                rc.publish(Path("unused"), "unused")
+            self.assertEqual(run.call_count, 1)
+
+
+@patch.dict(rc.os.environ, {"GITHUB_ACTIONS": "false"})
 class Candidate(unittest.TestCase):
     def test_candidate_signing_boundary(self):
         for version, signed in [("0.1.0-rc.1", False), ("0.1.0-rc.2", False),
