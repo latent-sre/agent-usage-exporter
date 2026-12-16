@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased — v0.2
+## 0.2.0-rc.1 — preparation, unreleased
+
+- Require a signed manifest and rehearse the [clean consumer workflow](docs/release.md#offline-v02-rehearsal) with disposable trust data.
+- Refresh the compatible Tonic packages to 0.14.11. Retain the Rust 1.100.1 pin and Apache-2.0 license.
 
 - Add opt-in [OpenCode live collection](docs/preview.md#opencode-live-input) for one local SQLite database. Track completed assistant usage, exclude inherited fork messages and separate restart recovery from live activity.
 - Preserve the existing token labels and show the [provider breakdown](docs/metrics.md#token-consumption) in its own Grafana panel. OpenCode 2.5.1 verification used synthetic records. OpenCode quota, costs and history imports remain open.

@@ -127,3 +127,13 @@ Inspect `assets/` and run the matching install checks above against it. Both pat
 5. Repeat the consumer checks from a fresh directory. Keep the verified revision and digest in the release record. On failure, inspect both destinations before retrying. A private draft or pushed image can remain if a later step fails. The tool refuses an existing image tag. Never silently replace a candidate. Withdraw a faulty release under owner approval and use a new candidate version for corrected bytes.
 
 Before public distribution, review third-party obligations, verify [private vulnerability reporting](../SECURITY.md#reporting-a-vulnerability) and make a separate publication decision. This procedure supports only private v0.1.0 and v0.2.0 release candidates.
+
+## Offline v0.2 rehearsal
+
+On a clean candidate checkout with the tools in [Contributing](../CONTRIBUTING.md#verification-and-private-delivery), build both architectures at the same revision. Use native runners or the documented musl cross-toolchain and QEMU. Retain each `target/delivery/<arch>` directory including its checksum file. Run the following on a compatible Linux host with OpenSSH signing support and both native or emulated targets.
+
+```sh
+python3 -B packaging/rehearse.py
+```
+
+The [rehearsal](../packaging/rehearse.py) checks local provenance and checksums, assembles the two Docker archives into a local OCI index, then creates a disposable signing identity in temporary storage. A clean consumer directory verifies the signature, rejects a modified manifest, checks every asset and runs both extracted demos. It creates no tags or releases and needs no registry or owner login. It cannot establish trust in a production release key or verify a tag workflow. For the actual candidate, follow the [maintainer procedure](#maintainer-procedure) with a dedicated release key and independently distributed fingerprint.
