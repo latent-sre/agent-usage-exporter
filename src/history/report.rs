@@ -43,6 +43,7 @@ struct Group {
     tokens: u64,
     estimated_nano_usd: Option<u64>,
     unpriced_tokens: u64,
+    incomplete_events: u64,
     quantities: BTreeMap<&'static str, u64>,
 }
 impl Group {
@@ -50,6 +51,20 @@ impl Group {
         self.events += 1;
         let t = &fact.tokens;
         let counted = fact.accounted()?;
+        // An absent quantity contributes no known unpriced tokens, but it
+        // also cannot support a full-period comparison against a statement.
+        let split_input = t.input.is_some() && t.cache_read.is_some();
+        let split_output = t.output.is_some() && t.reasoning.is_some();
+        let complete = match fact.agent {
+            Agent::Claude => split_input && t.cache_write.is_some() && t.output.is_some(),
+            Agent::Opencode => split_input && t.cache_write.is_some() && split_output,
+            Agent::Agy => split_input && (split_output || t.output_inclusive.is_some()),
+            Agent::Codex => {
+                (split_input || t.input_inclusive.is_some())
+                    && (split_output || t.output_inclusive.is_some())
+            }
+        };
+        self.incomplete_events += u64::from(!complete);
         for (name, n) in t
             .classified()
             .into_iter()
@@ -258,7 +273,8 @@ impl Report {
                     "coverage":if conflicts>0||coverage.1>0||coverage.2>0||bounded&&unknown_time>0{"partial"}else{"selected_inputs"},
                 });
                 if let Some(statement) = statement {
-                    let comparable = total.unpriced_tokens == 0
+                    let comparable = total.incomplete_events == 0
+                        && total.unpriced_tokens == 0
                         && conflicts == 0
                         && unknown_time == 0
                         && coverage.1 == 0

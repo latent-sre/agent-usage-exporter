@@ -1701,3 +1701,72 @@ fn fractional_attribution_bounds_fail_before_opening_history() {
     );
     assert_eq!(result["accepted"], 1);
 }
+
+#[test]
+fn fully_priced_output_cannot_establish_missing_input_or_cache() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    private(root, "rates", include_str!("../examples/prices.toml"));
+    let fields = [
+        "input_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ];
+    for missing in ["none", fields[0], fields[1], fields[2], "all"] {
+        let mut usage = json!({"output_tokens":80});
+        for key in fields {
+            if key != missing && missing != "all" {
+                usage[key] = json!(0);
+            }
+        }
+        let row = json!({"type":"assistant","timestamp":START,"requestId":"r","message":{"id":"m","model":"demo","usage":usage}});
+        fs::write(root.join("one"), format!("{row}\n")).unwrap();
+        let scope = ["--account", missing];
+        run(root, &scope, &["import", "--claude", "one"]);
+        private(
+            root,
+            "bill",
+            &format!(
+                r#"version=1
+account="{missing}"
+scope="local"
+currency="USD"
+zone="UTC"
+since="2026-03-08"
+until="2026-03-09"
+entries=[{{id="a",kind="charge",nano_usd=0}},{{id="b",kind="subscription",nano_usd=0}},{{id="c",kind="credit",nano_usd=0}}]
+"#
+            ),
+        );
+        let r = run(
+            root,
+            &scope,
+            &[
+                "report",
+                "--since",
+                "2026-03-08",
+                "--until",
+                "2026-03-09",
+                "--prices",
+                "rates",
+                "--statement",
+                "bill",
+            ],
+        );
+        assert_eq!(r["total"]["unpriced_tokens"], 0);
+        assert_eq!(r["total"]["estimated_nano_usd"], 1000000);
+        assert_eq!(
+            r["total"]["incomplete_events"],
+            u64::from(missing != "none")
+        );
+        assert_eq!(
+            r["financial"]["estimate_minus_net_nano_usd"],
+            if missing == "none" {
+                json!(1000000)
+            } else {
+                Value::Null
+            },
+            "{missing}"
+        );
+    }
+}

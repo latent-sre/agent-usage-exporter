@@ -29,7 +29,8 @@
           "tokens": {"type": "integer", "minimum": 0},
           "quantities": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
           "estimated_nano_usd": {"type": ["integer","null"], "minimum": 0},
-          "unpriced_tokens": {"type": "integer", "minimum": 0}
+          "unpriced_tokens": {"type": "integer", "minimum": 0},
+          "incomplete_events": {"type": "integer", "minimum": 0}
         }
       },
       "Report": {
