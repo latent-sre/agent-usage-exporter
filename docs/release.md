@@ -1,6 +1,6 @@
 # Private release candidates
 
-Agent Usage Exporter targets Linux amd64 and arm64. The first candidate is `v0.1.0-rc.1`. A version in the source tree does not establish that a package has been released. See the [changelog](../CHANGELOG.md) and [verification evidence](qualification.md#rc1-package-rehearsal).
+Agent Usage Exporter targets Linux amd64 and arm64. The first [private release candidate](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.1.0-rc.1) is available for download. See the [changelog](../CHANGELOG.md) and [verification evidence](qualification.md#private-rc1-release).
 
 ## Install a private candidate
 
@@ -10,7 +10,7 @@ Choose the version before downloading. In a new directory, download all assets w
 
 ### Unsigned v0.1.0 candidates
 
-No signing key or trusted signers file is needed. For RC1 use the following commands.
+No signing key or trusted signers file is needed. Compare the downloaded RC1 files with the approved revision and two-platform image digest below. Confirm the revision independently before installation.
 
 ```sh
 set -eu
@@ -18,7 +18,8 @@ umask 077
 gh release download v0.1.0-rc.1 --repo latent-sre/agent-usage-exporter
 sha256sum --strict --check SHA256SUMS
 test "$(cat VERSION)" = 0.1.0-rc.1
-cat REVISION IMAGE
+test "$(cat REVISION)" = 41b9b9190cc7ecbaceb1de1b05eeacc3ba6b8e21
+test "$(cat IMAGE)" = ghcr.io/latent-sre/agent-usage-exporter@sha256:44edcf06c824d17c4c495f90cb0735a91e78d0ecf35d51f7076b00b654591b9e
 ```
 
 ### Signed v0.2.0 candidates

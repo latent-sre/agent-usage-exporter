@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0-rc.1 (private candidate, unreleased)
+## [0.1.0-rc.1](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.1.0-rc.1) (private prerelease, 2026-12-16)
 
 Agent Usage Exporter reports coding agent usage locally and exports it to Prometheus, Grafana and OTLP collectors. Linux amd64 and arm64 are the initial binary and container targets.
 
