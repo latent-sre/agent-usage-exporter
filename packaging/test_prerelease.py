@@ -36,6 +36,51 @@ class ActionsRelease(unittest.TestCase):
         with patch.object(rc, "VERSION", "0.2.0-rc.1"), self.assertRaises(ValueError):
             rc.check_dispatch(env, "a" * 40)
 
+    def test_resume_only_allows_changes_to_release_automation(self):
+        run = tag_build(rc.TAG)["/actions/runs/17"]
+        with patch.object(rc, "output", side_effect=[b"", b"packaging/prerelease.py\0docs/release.md\0"]):
+            rc.check_recovery_diff(run["head_sha"], "b" * 40)
+        for path in ("Cargo.toml", "src/main.rs", "ci/package-linux", ".github/workflows/verify.yml"):
+            with (self.subTest(path=path), patch.object(rc, "output", side_effect=[b"", path.encode()+b"\0"]),
+                  self.assertRaisesRegex(ValueError, "release automation")):
+                rc.check_recovery_diff(run["head_sha"], "b" * 40)
+
+    def test_resume_requires_matching_draft_and_image_and_never_pushes(self):
+        for fault in ("draft", "registry", "visibility", None):
+            with (
+                self.subTest(fault=fault),
+                patch.object(rc, "check_release") as check,
+                patch.object(rc, "package_exists", return_value=True),
+                patch.object(rc, "repo", return_value={"visibility": "public" if fault == "visibility" else "private"}),
+                patch.object(rc, "output", return_value=b"different" if fault == "registry" else b"index"),
+                patch.object(rc.subprocess, "run") as run,
+            ):
+                digest = "sha256:" + rc.sha(b"index")
+                if fault == "draft":
+                    check.side_effect = ValueError("wrong draft")
+                if fault:
+                    with self.assertRaises(ValueError):
+                        rc.finish_draft(Path("assets"), digest)
+                    run.assert_not_called()
+                else:
+                    rc.finish_draft(Path("assets"), digest)
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args[0][:3], ["gh", "release", "edit"])
+                    self.assertEqual([c.kwargs["draft"] for c in check.call_args_list], [True, False])
+
+    def test_resume_main_may_only_advance_for_a_verified_tag(self):
+        fixture = tag_build(rc.TAG)
+        run = fixture["/actions/runs/17"]
+        new_head = "b" * 40
+        fixture["/commits/main"]["sha"] = new_head
+        with patch.object(rc, "repo", side_effect=lambda path="": fixture[path]):
+            with self.assertRaises(ValueError):
+                rc.check_source(run["head_sha"], run)
+            rc.check_source(run["head_sha"], run, current_main=new_head)
+            fixture[f"/commits/tags/{rc.TAG}"]["sha"] = new_head
+            with self.assertRaises(ValueError):
+                rc.check_source(run["head_sha"], run, current_main=new_head)
+
     def test_registry_preflight_never_stages_or_publishes(self):
         with (
             patch.dict(rc.os.environ, {"GITHUB_ACTIONS": "true"}),
@@ -57,11 +102,12 @@ class ActionsRelease(unittest.TestCase):
 
     def test_unauthenticated_pull_must_be_explicitly_denied(self):
         from urllib.error import HTTPError
-        for status, code in [(403, "DENIED"), (403, "UNKNOWN"), (500, "DENIED")]:
+        for status, code in [(401, "UNAUTHORIZED"), (403, "DENIED"), (403, "UNKNOWN"),
+                             (401, "DENIED"), (500, "DENIED")]:
             body = io.BytesIO(json.dumps({"errors": [{"code": code}]}).encode())
             error = HTTPError("synthetic", status, "error", {}, body)
             with patch.object(rc, "urlopen", side_effect=error):
-                if status == 403 and code == "DENIED":
+                if (status, code) in [(401, "UNAUTHORIZED"), (403, "DENIED")]:
                     rc.check_anonymous_pull()
                 else:
                     with self.assertRaises(ValueError):
@@ -247,7 +293,7 @@ class Candidate(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, "registry digest"):
                         rc.publish(out, digest)
-                    check_release.assert_called_once_with(out / "assets", draft=True)
+                    self.assertEqual([c.kwargs["draft"] for c in check_release.call_args_list], [True, True])
                 self.assertEqual([c.args[0][:2] for c in run.call_args_list], expected)
                 self.assertIn("--draft", run.call_args_list[1].args[0])
                 self.assertIn("--preserve-digests", run.call_args_list[2].args[0])
