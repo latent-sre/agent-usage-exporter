@@ -62,6 +62,8 @@
           "financial": {"type": "object", "description": "Only when the operator supplies an authorized USD statement. Missing categories are null.", "properties": {
             "currency": {"const": "USD"},
             "source": {"const": "operator_statement"},
+            "unresolved_baselines": {"type": "integer", "minimum": 0},
+            "scanner_evidence_available": {"type": "boolean"},
             "charges_nano_usd": {"type": ["integer","null"]},
             "subscriptions_nano_usd": {"type": ["integer","null"]},
             "credits_nano_usd": {"type": ["integer","null"]},

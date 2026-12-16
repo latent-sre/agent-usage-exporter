@@ -107,6 +107,13 @@ pub struct Source {
     token_valid: bool,
     partial: Option<(u64, u64, u64, i64, i64)>,
 }
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Prefix {
+    pub session: Key,
+    pub at: Option<i64>,
+    pub total: Option<u64>,
+}
+
 #[derive(Default)]
 pub(crate) struct Batch {
     pub(crate) inherited: u64,
@@ -125,6 +132,7 @@ pub(crate) struct Batch {
     quota_invalid: Vec<(&'static str, bool)>,
     pub(crate) token_seen: bool,
     pub(crate) baselines: u64,
+    pub(crate) prefixes: Vec<Prefix>,
 }
 
 fn guard(file: &mut File, offset: u64, secret: &Key) -> io::Result<Key> {
@@ -373,7 +381,16 @@ impl Source {
                 }
                 Ok(Record::Baseline) => {
                     batch.token_seen = true;
-                    batch.baselines += 1
+                    batch.baselines += 1;
+                    if live_cutoff.is_none()
+                        && let (Some(session), Some(base)) = (c.context.session, c.context.previous)
+                    {
+                        batch.prefixes.push(Prefix {
+                            session,
+                            at: base.observed,
+                            total: base.last.initial_total(),
+                        });
+                    }
                 }
                 Ok(Record::SessionStart {
                     time,

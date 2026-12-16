@@ -1770,3 +1770,103 @@ entries=[{{id="a",kind="charge",nano_usd=0}},{{id="b",kind="subscription",nano_u
         );
     }
 }
+
+#[test]
+fn statement_comparison_requires_a_reconciled_codex_prefix_in_its_period() {
+    check_prefix(None);
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+fn direct_statement_comparison_resumes_after_prefix_recovery() {
+    check_prefix(Some(std::env::var("AUE_TEST_POSTGRES_FILE").unwrap()));
+}
+
+fn check_prefix(uri: Option<String>) {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut scope = vec!["--account", "lab"];
+    if let Some(file) = uri.as_deref() {
+        fixture(root);
+        scope.extend([
+            "--postgres-file",
+            file,
+            "--key-file",
+            "key",
+            "--installation",
+            "one",
+        ]);
+    }
+    private(
+        root,
+        "rates",
+        r#"version=1
+currency="USD"
+[[rates]]
+agent="codex"
+model="gpt-5"
+from=0
+until=4102444800
+nano_usd={input_inclusive=1,output_inclusive=2}
+"#,
+    );
+    private(
+        root,
+        "bill",
+        r#"version=1
+account="lab"
+scope="local"
+currency="USD"
+zone="UTC"
+since="2026-03-08"
+until="2026-03-09"
+entries=[{id="a",kind="charge",nano_usd=0},{id="b",kind="subscription",nano_usd=0},{id="c",kind="credit",nano_usd=0}]
+"#,
+    );
+    if uri.is_some() {
+        let bill = fs::read_to_string(root.join("bill")).unwrap();
+        private(root, "bill", &bill.replace("local", "shared"));
+    }
+    let report = || {
+        run(
+            root,
+            &scope,
+            &[
+                "report",
+                "--since",
+                "2026-03-08",
+                "--until",
+                "2026-03-09",
+                "--prices",
+                "rates",
+                "--statement",
+                "bill",
+            ],
+        )
+    };
+    let snapshot = |amount: u32, hour: u32| json!({"timestamp":format!("2026-03-08T{hour:02}:00:00Z"),"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":amount,"output_tokens":amount,"total_tokens":amount*2}}}});
+    let header = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"session\"}}\n{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5\"}}";
+    fs::write(
+        root.join("tail"),
+        format!("{header}\n{}\n{}\n", snapshot(40, 7), snapshot(50, 8)),
+    )
+    .unwrap();
+    run(root, &scope, &["import", "--codex", "tail"]);
+    let r = report();
+    assert_eq!(r["total"]["estimated_nano_usd"], 30);
+    assert_eq!(r["financial"]["unresolved_baselines"], 1);
+    assert_eq!(r["total"]["unpriced_tokens"], 0);
+    assert!(r["financial"]["estimate_minus_net_nano_usd"].is_null());
+    // An earlier copy proves the first 80 tokens. The explicit zero at
+    // its start and the now-reserved nonzero baseline are both safe.
+    fs::write(
+        root.join("prefix"),
+        format!("{header}\n{}\n{}\n", snapshot(0, 6), snapshot(40, 7)),
+    )
+    .unwrap();
+    run(root, &scope, &["import", "--codex", "prefix"]);
+    let full = report();
+    assert_eq!(full["total"]["tokens"], 100);
+    assert_eq!(full["financial"]["unresolved_baselines"], 0);
+    assert_eq!(full["financial"]["estimate_minus_net_nano_usd"], 150);
+}

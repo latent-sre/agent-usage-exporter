@@ -164,6 +164,8 @@ struct Checkpoint {
     cursor: reader::Cursor,
     #[serde(default)]
     counts: Exclusions,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prefixes: Vec<reader::Prefix>,
 }
 
 #[derive(Serialize, Default)]
@@ -289,6 +291,7 @@ impl Import {
                 ],
             ));
             let mut counts = Exclusions::default();
+            let mut prefixes = Vec::new();
             if let Some(db) = &mut store {
                 let cursor: Option<String> = sqlx::query_scalar(
                     "SELECT checkpoint FROM aue_sources WHERE scope=$1 AND source=$2",
@@ -300,6 +303,7 @@ impl Import {
                 if let Some(c) = cursor {
                     let saved: Checkpoint = serde_json::from_str(&c)?;
                     counts = saved.counts;
+                    prefixes = saved.prefixes;
                     source.resume(saved.cursor)
                 }
             }
@@ -437,7 +441,16 @@ impl Import {
                         }
                     }
                     counts.duplicate_or_superseded += repeats;
+                    // Normal files have one session. Bound rotations and
+                    // leave older or excess baselines explicitly unverified.
+                    prefixes.extend(
+                        batch
+                            .prefixes
+                            .into_iter()
+                            .take(16usize.saturating_sub(prefixes.len())),
+                    );
                     let checkpoint = Checkpoint {
+                        prefixes: prefixes.clone(),
                         cursor: cursor.clone(),
                         counts,
                     };

@@ -219,7 +219,18 @@ impl Report {
             .bind(scope)
             .fetch_one(&mut *tx)
             .await?;
-        let reasons = if explain {
+        // Hybrid receipts do not carry the sender's scanner exclusions.
+        let local_evidence = statement.is_none()
+            || (coverage.0 > 0
+                && sqlx::query_scalar::<_, i64>(
+                    "SELECT CAST(1 AS BIGINT) FROM aue_receipts WHERE scope=$1 LIMIT 1",
+                )
+                .bind(scope)
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_none());
+        let mut unresolved_prefixes = coverage.4 as u64;
+        let reasons = if explain || (statement.is_some() && unresolved_prefixes > 0) {
             let mut counts = Exclusions::default();
             let mut last = String::new();
             loop {
@@ -230,10 +241,22 @@ impl Report {
                 }
                 for (source, checkpoint) in rows {
                     last = source;
-                    counts.add(&serde_json::from_str::<Checkpoint>(&checkpoint)?.counts);
+                    let saved: Checkpoint = serde_json::from_str(&checkpoint)?;
+                    counts.add(&saved.counts);
+                    if statement.is_some() {
+                        for prefix in &saved.prefixes {
+                            if statement::prefix_covered(&mut tx, scope, prefix, since, until)
+                                .await?
+                            {
+                                unresolved_prefixes = unresolved_prefixes
+                                    .checked_sub(1)
+                                    .ok_or("invalid baseline count")?;
+                            }
+                        }
+                    }
                 }
             }
-            Some(
+            explain.then(||
                 serde_json::json!({"rows":counts,"legacy_rows_without_detail":(coverage.0 as u64).saturating_sub(counts.rows())}),
             )
         } else {
@@ -273,7 +296,9 @@ impl Report {
                     "coverage":if conflicts>0||coverage.1>0||coverage.2>0||bounded&&unknown_time>0{"partial"}else{"selected_inputs"},
                 });
                 if let Some(statement) = statement {
-                    let comparable = total.incomplete_events == 0
+                    let comparable = local_evidence
+                        && unresolved_prefixes == 0
+                        && total.incomplete_events == 0
                         && total.unpriced_tokens == 0
                         && conflicts == 0
                         && unknown_time == 0
@@ -282,6 +307,8 @@ impl Report {
                         && deleted == 0;
                     report["financial"] =
                         statement.compare(total.estimated_nano_usd.filter(|_| comparable))?;
+                    report["financial"]["unresolved_baselines"] = unresolved_prefixes.into();
+                    report["financial"]["scanner_evidence_available"] = local_evidence.into();
                 }
                 if explain {
                     report["sample"] = serde_json::Value::Array(sample);

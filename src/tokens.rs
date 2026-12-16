@@ -298,6 +298,14 @@ impl Span {
 }
 
 impl Totals {
+    // Only an explicit total or two known zero parents can prove that
+    // a baseline has no missing prefix. An absent field stays unknown.
+    pub fn initial_total(self) -> Option<u64> {
+        self.total_tokens.or_else(|| {
+            (self.input_tokens == Some(0) && self.output_tokens == Some(0)).then_some(0)
+        })
+    }
+
     fn from_coordinates(fields: [i64; 6]) -> Self {
         let [
             total_tokens,

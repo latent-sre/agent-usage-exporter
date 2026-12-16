@@ -101,3 +101,33 @@ impl Totals {
             "net_nano_usd":net,"estimate_minus_net_nano_usd":difference}))
     }
 }
+
+/// A delayed, earlier file may have filled the prefix in several pieces.
+/// Only disjoint verified credits on the reported-total basis can prove it.
+pub(super) async fn prefix_covered(
+    db: &mut sqlx::AnyConnection,
+    scope: &str,
+    prefix: &crate::reader::Prefix,
+    since: i64,
+    until: i64,
+) -> Result<bool> {
+    if prefix.total == Some(0) || prefix.at.is_some_and(|t| !(since..until).contains(&t)) {
+        return Ok(true);
+    }
+    let Some(total) = prefix.total.and_then(|v| i64::try_from(v).ok()) else {
+        return Ok(false);
+    };
+    let covered: i64 = sqlx::query_scalar(
+        "SELECT CAST(COALESCE(SUM(s.finish-s.begin_at),0) AS BIGINT)
+         FROM aue_spans s JOIN aue_events e ON e.scope=s.scope AND e.event_id=s.event_id
+         WHERE s.scope=$1 AND s.session_id=$2 AND s.basis=0 AND s.begin_at>=0 AND s.finish<=$3
+           AND e.conflicted=0 AND e.deleted=0 AND e.happened IS NOT NULL AND e.happened<$4",
+    )
+    .bind(scope)
+    .bind(super::hex(prefix.session))
+    .bind(total)
+    .bind(until)
+    .fetch_one(db)
+    .await?;
+    Ok(covered == total)
+}
