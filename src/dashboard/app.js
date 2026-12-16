@@ -7,7 +7,7 @@ const number = n => n == null ? 'Unknown' : n.toLocaleString('en-US')
 const usd = n => !Number.isSafeInteger(n) ? 'Unknown' : '$' + (n / 1e9).toFixed(9).replace(/0{1,7}$/, '')
 const when = t => t == null ? 'Unknown' : new Date(t * 1000).toLocaleString()
 const sum = (rows, field) => rows.reduce((n, r) => n + r[field], 0)
-let active = views[0], token = '', request, data, download
+let active = views[0], token = '', request, data, download, projectionRequest
 const el = (tag, value, cls) => {
   const node = document.createElement(tag)
   if (value != null) node.textContent = value
@@ -48,6 +48,7 @@ function table(title, columns, rows, hint) {
   card.append(scroll)
 }
 function render() {
+  projectionRequest?.abort()
   $('content').replaceChildren()
   for (const b of $('views').children) b.setAttribute('aria-pressed', b.textContent === active)
   $('filters').hidden = live || active === 'System'
@@ -137,6 +138,50 @@ function render() {
     [key, number(v.events), number(v.tokens), number(Math.round(v.tokens / v.events))]),
     'An event may cover several requests. Versions and workload mix are unavailable for comparison.')
 }
+async function projections() {
+  const card = section('Forecasts', 'Recent rate held constant until reset. Rates use percentage points per hour.')
+  const message = el('p', 'Checking for private forecast history…')
+  card.append(message)
+  const control = new AbortController()
+  projectionRequest = control
+  try {
+    const response = await fetch('/api/v1/forecast', {
+      headers: {Authorization:'Bearer ' + token}, cache:'no-store', redirect:'error', signal:control.signal})
+    if (!response.ok) throw Error()
+    const {meters} = await response.json()
+    if (control.signal.aborted || !card.isConnected) return
+    message.remove()
+    if (!meters.length) return card.append(el('p', 'Waiting for a first observation.'))
+    for (const meter of meters) {
+      const name = meter.agent + ' / ' + meter.bucket + ' / ' + meter.window
+      const p = meter.projection
+      const support = number(meter.independent_windows) + ' observed window(s)'
+      const label = name + ' · ' + support
+      if (!p) {
+        card.append(el('p', label + ' · Withheld · ' + meter.withheld.replaceAll('_',' ')))
+        continue
+      }
+      const remaining = meter.observed_remaining_percent
+      const sustainable = number(p.sustainable_points_per_hour)
+      const pace = p.above_sustainable_rate ? 'Above sustainable pace' : 'Within sustainable pace'
+      const current = number(remaining) + '% at ' + when(meter.observed_at)
+      const duration = meter.reset - meter.observed_at
+      const scenarios = [0.5, 1, 1.5].map(factor => {
+        const speed = p.points_per_hour * factor
+        const elapsed = speed > 0 ? Math.round(3600 * remaining / speed) : Infinity
+        const deadline = factor === 1 ? p.exhaustion_at :
+          remaining === 0 ? meter.observed_at : elapsed < duration ? meter.observed_at + elapsed : null
+        const unused = Math.max(0, remaining - speed * duration / 3600)
+        return [factor === 1 ? 'Recent' : factor + ' × recent', number(speed),
+          deadline == null ? 'No exhaustion before reset' : when(deadline), number(unused) + '%']
+      })
+      table(label, ['Scenario','Points / hour','Exhaustion','Unused'], scenarios,
+        current + ' · ' + pace + ' · Sustainable ' + sustainable + ' points / hour · Single-window estimate')
+    }
+  } catch {
+    if (!control.signal.aborted) message.textContent = 'Forecasts unavailable. Check whether private quota history is enabled.'
+  }
+}
 function renderLive() {
   const find = name => data.filter(r => r.name === name)
   const lookup = (name, r) => find(name).find(p => p.agent === r.agent && p.bucket === r.bucket && p.window === r.window)?.value
@@ -158,6 +203,7 @@ function renderLive() {
       return [r.agent,r.bucket,r.window, !r.value ? 'Unavailable' : ratio == null ? number(units) + ' units' :
         number(ratio * 100) + '%', when(lookup('ai_quota_reset_timestamp_seconds', r))]
     }), 'Each window is independent. Reset times use the browser time zone.')
+    projections()
   } else {
     table('Readers', ['Agent','Status','Last check','Last activity','Recovered tokens'],health.map(r =>
       [r.agent, r.value ? 'Up' : 'Down', when(lookup('ai_collector_last_success_timestamp_seconds',r)),
@@ -188,12 +234,19 @@ function reset() {
     node.max = nextDay(data.until, -1)
     node.value = id === 'from' ? node.min : node.max
   }
+  refreshChoices(false)
+}
+function refreshChoices(preserve) {
   for (const id of ['agent', 'model']) {
+    const selected = $(id).value
+    const choices = new Set(data.groups.map(g => g[id]))
     $(id).replaceChildren(new Option('All', ''))
-    for (const value of new Set(data.groups.map(g => g[id]))) $(id).add(new Option(value,value))
+    for (const value of choices) $(id).add(new Option(value, value))
+    if (preserve && choices.has(selected)) $(id).value = selected
   }
 }
 function lock() {
+  projectionRequest?.abort()
   request?.abort()
   token = ''
   data = download = null
@@ -226,6 +279,7 @@ async function refresh() {
     data = fresh
     download = raw
     if (changed) reset()
+    else if (!live) refreshChoices(true)
     $('scope').textContent = (live ? 'Process counters' :
       data.scope + ' · ' + data.zone + ' · ' + data.coverage) + ' · Read ' + new Date().toLocaleTimeString()
     $('status').textContent = ''

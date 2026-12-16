@@ -65,6 +65,20 @@ def verify(page, binary, root, live):
                 page.locator("#reset").click()
                 page.get_by_role("button", name="Workloads").click()
                 assert "Unknown" in page.locator("#content").text_content()
+                page.locator("#agent").select_option("claude")
+                model = "claude-sonnet-4-6"
+                event = {"type": "assistant", "requestId": "new", "timestamp": str(day) + "T00:00:00Z",
+                         "message": {"id": "new", "model": model, "usage": {"output_tokens": 42}}}
+                (root / "extra").write_text(json.dumps(event) + "\n")
+                subprocess.run([binary, "import", "--account", "demo", "--key-file", "demo.key",
+                                "--claude", "extra"], cwd=root, check=True, stdout=subprocess.DEVNULL)
+                with page.expect_response("**/api/v1/usage/daily"):
+                    page.locator("#refresh").click()
+                page.get_by_text("32,442", exact=True).wait_for(timeout=3000)
+                assert page.locator("#agent").input_value() == "claude"
+                assert model in page.locator("#model option").all_text_contents()
+                page.locator("#model").select_option(model)
+                assert page.locator(".stat b").first.text_content() == "42"
             page.locator("#lock").click()
             assert not page.locator("#workspace").is_visible()
             assert not page.locator("#content").text_content()

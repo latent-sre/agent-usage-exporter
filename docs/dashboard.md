@@ -26,7 +26,7 @@ agent-usage-exporter serve --dashboard --scrape-token-file scrape.token \
   --claude claude.jsonl --codex codex.jsonl --codex-quota
 ```
 
-Open `http://127.0.0.1:9108/` with the **scrape** token. A configured service can set `dashboard = true` alongside `scrape_token_file`. This view reads the authenticated scrape every five seconds while visible. Check reader health, observation time and recovery independently of live usage. The subscriptions view shows only available evidence. It makes no provider requests. Counters reset at startup. Never add the history and activity totals together. Remove the optional settings and restart to disable the UI.
+Open `http://127.0.0.1:9108/` with the **scrape** token. A configured service can set `dashboard = true` alongside `scrape_token_file`. This view reads the authenticated scrape every five seconds while visible. Check reader health, observation time and recovery independently of live usage. The subscriptions view shows only available evidence. It makes no provider requests. If the authenticated forecast endpoint is available, the subscriptions view compares the recent rate with half and 1.5 times that pace, holding the observed reset fixed. Withheld projections show their reason. On a report listener configured with a statement, Costs separates cash-flow totals for the whole scope from filtered estimates. Counters reset at startup. Never add the history and activity totals together. Remove the optional settings and restart to disable the UI.
 
 ## Browser regression
 
