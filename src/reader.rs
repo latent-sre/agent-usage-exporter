@@ -118,6 +118,7 @@ pub(crate) struct Prefix {
 pub(crate) struct Batch {
     pub(crate) inherited: u64,
     pub(crate) unfinished: u64,
+    pub(crate) pending_messages: Vec<Key>,
     pub(crate) rows: u64,
     pub(crate) invalid: u64,
     pub(crate) huge: u64,

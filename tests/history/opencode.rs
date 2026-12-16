@@ -303,6 +303,28 @@ nano_usd=100000000
         -19899380000_i64
     );
     assert_eq!(complete["financial"]["payments_nano_usd"], 19900000000_i64);
+    row_in(&mut db, "PRIVATE-open", "other", 2000, "openai", None).await;
+    for _ in 0..2 {
+        assert_eq!(run(root, &scope, IMPORT)["unfinished"], 1);
+        let pending = run(root, &scope, &report);
+        assert_eq!(pending["total"]["tokens"], 2160);
+        assert_eq!(pending["financial"]["unsettled_usage"], true);
+        assert!(pending["financial"]["estimate_minus_net_nano_usd"].is_null());
+    }
+    sqlx::query("UPDATE session_message SET data=json_set(data,'$.time.completed',3000) WHERE id='PRIVATE-open'").execute(&mut db).await.unwrap();
+    run(root, &scope, IMPORT);
+    let settled = run(root, &scope, &report);
+    assert_eq!(settled["total"]["tokens"], 3240);
+    assert_eq!(settled["financial"]["unsettled_usage"], false);
+    assert_eq!(
+        settled["financial"]["estimate_minus_net_nano_usd"],
+        -19898760000_i64
+    );
+    assert_eq!(
+        run(root, &scope, &["explain"])["lifetime_reconciliation"]["rows"]["unfinished"],
+        2
+    );
+
     for bad in [
         statement.replace("PRIVATE", "other"),
         statement.replace("01-02", "01-03"),

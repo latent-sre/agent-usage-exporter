@@ -230,7 +230,8 @@ impl Report {
                 .await?
                 .is_none());
         let mut unresolved_prefixes = coverage.4 as u64;
-        let reasons = if explain || (statement.is_some() && unresolved_prefixes > 0) {
+        let mut unsettled = false;
+        let reasons = if explain || statement.is_some() {
             let mut counts = Exclusions::default();
             let mut last = String::new();
             loop {
@@ -244,6 +245,11 @@ impl Report {
                     let saved: Checkpoint = serde_json::from_str(&checkpoint)?;
                     counts.add(&saved.counts);
                     if statement.is_some() {
+                        if !unsettled && saved.counts.unfinished > 0 {
+                            unsettled =
+                                statement::has_unsettled(&mut tx, scope, saved.unsettled.as_ref())
+                                    .await?;
+                        }
                         for prefix in &saved.prefixes {
                             if statement::prefix_covered(&mut tx, scope, prefix, since, until)
                                 .await?
@@ -296,7 +302,8 @@ impl Report {
                     "coverage":if conflicts>0||coverage.1>0||coverage.2>0||bounded&&unknown_time>0{"partial"}else{"selected_inputs"},
                 });
                 if let Some(statement) = statement {
-                    let comparable = local_evidence
+                    let comparable = !unsettled
+                        && local_evidence
                         && unresolved_prefixes == 0
                         && total.incomplete_events == 0
                         && total.unpriced_tokens == 0
@@ -307,6 +314,7 @@ impl Report {
                         && deleted == 0;
                     report["financial"] =
                         statement.compare(total.estimated_nano_usd.filter(|_| comparable))?;
+                    report["financial"]["unsettled_usage"] = unsettled.into();
                     report["financial"]["unresolved_baselines"] = unresolved_prefixes.into();
                     report["financial"]["scanner_evidence_available"] = local_evidence.into();
                 }

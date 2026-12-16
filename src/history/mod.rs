@@ -166,6 +166,14 @@ struct Checkpoint {
     counts: Exclusions,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     prefixes: Vec<reader::Prefix>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unsettled: Option<Unsettled>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Unsettled {
+    ids: std::collections::BTreeSet<String>,
+    incomplete: bool,
 }
 
 #[derive(Serialize, Default)]
@@ -292,6 +300,7 @@ impl Import {
             ));
             let mut counts = Exclusions::default();
             let mut prefixes = Vec::new();
+            let mut unsettled = None;
             if let Some(db) = &mut store {
                 let cursor: Option<String> = sqlx::query_scalar(
                     "SELECT checkpoint FROM aue_sources WHERE scope=$1 AND source=$2",
@@ -304,6 +313,12 @@ impl Import {
                     let saved: Checkpoint = serde_json::from_str(&c)?;
                     counts = saved.counts;
                     prefixes = saved.prefixes;
+                    unsettled = saved.unsettled.or_else(|| {
+                        (counts.unfinished != 0).then(|| Unsettled {
+                            incomplete: true,
+                            ..Default::default()
+                        })
+                    });
                     source.resume(saved.cursor)
                 }
             }
@@ -337,6 +352,24 @@ impl Import {
                 } else {
                     tokio::task::block_in_place(|| source.read(&secret, reader::ReadMode::History))?
                 };
+                // A missing source row is not evidence of settlement. Only
+                // an identified completion or a matching ledger credit can
+                // resolve an earlier observation. Never retain raw IDs.
+                if !batch.pending_messages.is_empty() {
+                    let pending = unsettled.get_or_insert_with(Unsettled::default);
+                    for id in &batch.pending_messages {
+                        if pending.ids.len() < 512 {
+                            pending.ids.insert(hex(*id));
+                        } else if !pending.ids.contains(&hex(*id)) {
+                            pending.incomplete = true;
+                        }
+                    }
+                }
+                if let Some(pending) = &mut unsettled {
+                    for (usage, _) in &batch.usage {
+                        pending.ids.remove(&hex(usage.id));
+                    }
+                }
                 let invalid = batch.invalid + batch.huge;
                 let mut ambiguous: u64 = batch.exclusions.values().sum();
                 let baselines = batch.baselines;
@@ -451,6 +484,7 @@ impl Import {
                     );
                     let checkpoint = Checkpoint {
                         prefixes: prefixes.clone(),
+                        unsettled: unsettled.clone(),
                         cursor: cursor.clone(),
                         counts,
                     };

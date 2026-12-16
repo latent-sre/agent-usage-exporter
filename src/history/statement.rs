@@ -133,3 +133,21 @@ pub(super) async fn prefix_covered(
     .await?;
     Ok(covered == total)
 }
+
+/// A different database copy can already have supplied the settled usage.
+pub(super) async fn has_unsettled(
+    db: &mut sqlx::AnyConnection,
+    scope: &str,
+    pending: Option<&super::Unsettled>,
+) -> Result<bool> {
+    let Some(pending) = pending.filter(|p| !p.incomplete) else {
+        return Ok(true);
+    };
+    for id in &pending.ids {
+        if sqlx::query_scalar::<_,i64>("SELECT revision FROM aue_events WHERE scope=$1 AND event_id=$2 AND conflicted=0 AND deleted=0")
+            .bind(scope).bind(id).fetch_optional(&mut *db).await?.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
