@@ -1,0 +1,353 @@
+use super::*;
+use serde_json::json;
+use sqlx::{
+    Connection, SqliteConnection,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode},
+};
+
+const UP_OC: &str = r#"ai_collector_up{agent="opencode"} 1"#;
+const SOURCE: &str = "PRIVATE.db";
+fn millis() -> i64 {
+    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+async fn database(path: &Path) -> SqliteConnection {
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal),
+    )
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE session_v2(id TEXT PRIMARY KEY, time_created INTEGER, fork_session_id TEXT);
+        CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+          seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);
+        INSERT INTO session_v2 VALUES ('PRIVATE-child',2000,'absent-parent'),('other',1000,NULL);",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    db
+}
+
+async fn row_in(
+    db: &mut SqliteConnection,
+    id: &str,
+    session: &str,
+    created: i64,
+    provider: &str,
+    done: Option<i64>,
+) {
+    let data = json!({
+        "time":{"created":created,"completed":done},
+        "content":[{"text":"PRIVATE transcript"}],"agent":"PRIVATE",
+        "model":{"id":"gpt-5","providerID":provider},
+        "tokens":{"input":400,"cache":{"read":600,"write":0},"output":50,"reasoning":30}
+    });
+    sqlx::query("INSERT INTO session_message VALUES (?,?,'assistant',1,?,1000,?)")
+        .bind(id)
+        .bind(session)
+        .bind(created)
+        .bind(data.to_string())
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+fn sample(provider: &str, kind: &str, value: u64) -> String {
+    format!(
+        r#"ai_provider_tokens_total{{agent="opencode",model="gpt-5",provider="{provider}",type="{kind}"}} {value}"#
+    )
+}
+
+#[tokio::test]
+async fn live_wal_same_timestamp_completion_forks_and_restart() {
+    let dir = tempdir().unwrap();
+    let mut db = database(&dir.path().join(SOURCE)).await;
+    row_in(&mut db, "PRIVATE-base", "other", 2000, "openai", Some(2100)).await;
+    row_in(
+        &mut db,
+        "PRIVATE-pending",
+        "PRIVATE-child",
+        2100,
+        "openai",
+        None,
+    )
+    .await;
+    let args = ["--opencode-db", SOURCE];
+    let server = Server::start(dir.path(), &args);
+    server
+        .expect(&[UP_OC, &sample("openai", "output", 0)])
+        .await;
+    let stamp = millis();
+    row_in(
+        &mut db,
+        "copied",
+        "PRIVATE-child",
+        1999,
+        "openai",
+        Some(1999),
+    )
+    .await;
+    row_in(&mut db, "routed", "other", 2200, "openrouter", Some(stamp)).await;
+    server
+        .expect(&[
+            &sample("openrouter", "input", 400),
+            &sample("openai", "output", 0),
+        ])
+        .await;
+    // A settled envelope can be written in place without advancing time_updated.
+    sqlx::query("UPDATE session_message SET data=json_set(data,'$.time.completed',?) WHERE id='PRIVATE-pending'")
+        .bind(stamp).execute(&mut db).await.unwrap();
+    let body = server
+        .expect(&[
+            &sample("openai", "input", 400),
+            &sample("openai", "cache_read", 600),
+            &sample("openai", "output", 50),
+            &sample("openai", "cache_write", 0),
+            &sample("openai", "reasoning", 30),
+            &sample("openrouter", "reasoning", 30),
+        ])
+        .await;
+    let total: u64 = body
+        .lines()
+        .filter(|l| l.starts_with("ai_tokens_total{"))
+        .map(|l| l.split_whitespace().last().unwrap().parse::<u64>().unwrap())
+        .sum();
+    assert_eq!(total, 2160);
+    assert!(body.contains(r#"ai_tokens_total{agent="opencode",model="gpt-5",type="input"} 800"#));
+    // Separate primary keys are independent even with the same route, completion,
+    // model, creation time and token counts, and no message ID inside the JSON.
+    let mut tx = db.begin().await.unwrap();
+    for id in ["parallel-1", "parallel-2"] {
+        row_in(&mut tx, id, "other", 2200, "openrouter", Some(stamp)).await;
+    }
+    tx.commit().await.unwrap();
+    server
+        .expect(&[
+            &sample("openrouter", "input", 1200),
+            r#"ai_tokens_total{agent="opencode",model="gpt-5",type="input"} 1600"#,
+        ])
+        .await;
+    drop(server);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    row_in(
+        &mut db,
+        "during-outage",
+        "other",
+        2300,
+        "openai",
+        Some(millis()),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let server = Server::start(dir.path(), &args);
+    server
+        .expect(&[
+            UP_OC,
+            r#"ai_recovered_tokens_total{agent="opencode"} 1080"#,
+            &sample("openai", "input", 0),
+        ])
+        .await;
+    row_in(
+        &mut db,
+        "PRIVATE-other",
+        "other",
+        2500,
+        "PRIVATE-other",
+        Some(millis()),
+    )
+    .await;
+    server
+        .expect(&[
+            &sample("unknown", "input", 400),
+            &sample("openai", "input", 0),
+        ])
+        .await;
+    drop(server);
+    let server = Server::start(dir.path(), &args);
+    server
+        .expect(&[
+            UP_OC,
+            r#"ai_recovered_tokens_total{agent="opencode"} 0"#,
+            &sample("unknown", "input", 0),
+        ])
+        .await;
+    drop(server);
+    assert!(
+        !fs::read(dir.path().join("state/live.sqlite"))
+            .unwrap()
+            .windows(7)
+            .any(|s| s == b"PRIVATE")
+    );
+}
+
+#[tokio::test]
+async fn unsupported_and_replaced_source_do_not_block_claude() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join(SOURCE);
+    let mut old = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(&file)
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    sqlx::query("CREATE TABLE other(id TEXT)")
+        .execute(&mut old)
+        .await
+        .unwrap();
+    old.close().await.unwrap();
+    fs::write(dir.path().join("claude"), "").unwrap();
+    let server = Server::start(dir.path(), &["--opencode-db", SOURCE, "--claude", "claude"]);
+    server
+        .expect(&[
+            UP,
+            r#"ai_collector_up{agent="opencode"} 0"#,
+            r#"ai_collector_feature_up{agent="opencode",feature="schema"} 0"#,
+        ])
+        .await;
+    fs::remove_file(&file).unwrap();
+    let mut db = database(&file).await;
+    row_in(
+        &mut db,
+        "historical",
+        "other",
+        2200,
+        "openai",
+        Some(millis()),
+    )
+    .await;
+    server
+        .expect(&[
+            UP_OC,
+            r#"ai_collector_feature_up{agent="opencode",feature="schema"} 1"#,
+            &sample("openai", "input", 0),
+        ])
+        .await;
+    row_in(&mut db, "fresh", "other", 2200, "openai", Some(millis())).await;
+    server.expect(&[&sample("openai", "input", 400)]).await;
+}
+
+#[tokio::test]
+async fn idle_wal_reopens_for_new_work_without_creating_sidecars() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join(SOURCE);
+    let writer = database(&file).await;
+    writer.close().await.unwrap();
+    let check = || {
+        for suffix in ["-wal", "-shm"] {
+            assert!(!dir.path().join(format!("{SOURCE}{suffix}")).exists());
+        }
+    };
+    check();
+    let server = Server::start(dir.path(), &["--opencode-db", SOURCE]);
+    server.expect(&[UP_OC]).await;
+    check();
+    let mut writer = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&file))
+        .await
+        .unwrap();
+    row_in(&mut writer, "new", "other", 3000, "openai", Some(millis())).await;
+    writer.close().await.unwrap();
+    server.expect(&[&sample("openai", "output", 50)]).await;
+    drop(server);
+    check();
+}
+
+#[tokio::test]
+async fn no_symlinks_and_no_partial_credit_for_invalid_breakdowns() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join(SOURCE);
+    let mut db = database(&file).await;
+    std::os::unix::fs::symlink(&file, dir.path().join("link")).unwrap();
+    let server = Server::start(dir.path(), &["--opencode-db", "link"]);
+    server
+        .expect(&[r#"ai_collector_up{agent="opencode"} 0"#])
+        .await;
+    drop(server);
+    let server = Server::start(dir.path(), &["--opencode-db", SOURCE]);
+    server.expect(&[UP_OC]).await;
+    let mut tx = db.begin().await.unwrap();
+    for (id, bad) in [("bool", "true"), ("negative", "-1"), ("absent", "null")] {
+        row_in(&mut tx, id, "other", 3000, "openai", Some(millis())).await;
+        sqlx::query(
+            "UPDATE session_message SET data=json_set(data,'$.tokens.output',json(?)) WHERE id=?",
+        )
+        .bind(bad)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let body = server
+        .expect(&[
+            r#"ai_collector_parse_errors_total{agent="opencode",reason="schema"} 3"#,
+            r#"ai_collector_feature_up{agent="opencode",feature="tokens"} 0"#,
+        ])
+        .await;
+    assert!(!body.contains("ai_tokens_total{"));
+    row_in(&mut db, "verified", "other", 4000, "openai", Some(millis())).await;
+    server
+        .expect(&[
+            &sample("openai", "output", 50),
+            r#"ai_collector_feature_up{agent="opencode",feature="tokens"} 1"#,
+        ])
+        .await;
+}
+
+#[tokio::test]
+async fn large_baseline_does_not_replay_on_idle_or_tail_replacement() {
+    let dir = tempdir().unwrap();
+    let mut db = database(&dir.path().join(SOURCE)).await;
+    let mut tx = db.begin().await.unwrap();
+    for n in 0..300 {
+        row_in(
+            &mut tx,
+            &format!("PRIVATE-{n}"),
+            "other",
+            2500,
+            "openai",
+            Some(3000),
+        )
+        .await;
+    }
+    tx.commit().await.unwrap();
+    let server = Server::start(dir.path(), &["--opencode-db", SOURCE]);
+    server
+        .expect(&[
+            UP_OC,
+            r#"ai_collector_records_processed_total{agent="opencode"} 300"#,
+            &sample("openai", "input", 0),
+        ])
+        .await;
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    server
+        .expect(&[r#"ai_collector_records_processed_total{agent="opencode"} 300"#])
+        .await;
+    row_in(&mut db, "new", "other", 2500, "openai", Some(millis())).await;
+    server
+        .expect(&[
+            r#"ai_collector_records_processed_total{agent="opencode"} 301"#,
+            &sample("openai", "input", 400),
+        ])
+        .await;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("DELETE FROM session_message WHERE id='new'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    row_in(
+        &mut tx,
+        "replacement",
+        "other",
+        2500,
+        "openai",
+        Some(millis()),
+    )
+    .await;
+    tx.commit().await.unwrap();
+    server.expect(&[&sample("openai", "input", 800)]).await;
+}

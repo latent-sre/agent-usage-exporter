@@ -223,6 +223,17 @@
       "targets": [{"refId": "A", "expr": "ai_collector_recovery_records_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{result}}"}],
       "options": {"graphMode": "none", "textMode": "value_and_name"},
       "fieldConfig": {"defaults": {"unit": "short", "noValue": "Unknown", "decimals": 0}}
+    },
+    {
+      "id": 33,
+      "type": "stat",
+      "title": "OpenCode tokens by provider",
+      "description": "These tokens are already included in live usage. The service name cannot identify the payer or account.",
+      "gridPos": {"x": 0, "y": 45, "w": 24, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_provider_tokens_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{provider}} · {{model}} · {{type}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "short", "noValue": "No provider data", "decimals": 0}}
     }
   ]
 }

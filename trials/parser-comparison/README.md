@@ -89,3 +89,20 @@ The synthetic child contains one inherited step and one new step. A separate ses
 Both eligible rows retained their separate provider and model fields. SQL distinguished an explicit zero cost from an absent cost. The CLI returned zero for both provider groups. Neither establishes the payment method. The additional Tokscale row was the pre-fork copy. The probe reports any such extra row so an upstream improvement can change the comparison.
 
 Start with a native read-only query for [OpenCode](../../docs/v0.2.md#opencode). The standalone Tokscale function would still require independent fork filtering. This trial covers a static synthetic snapshot only. It does not exercise Tokscale's unified history or internal incremental scan, a real inference request, provider billing, concurrent updates or exporter delivery.
+
+## OpenCode live reader
+
+A follow-up on 2026-12-16 UTC used Linux x86-64 and Rust 1.100.1 release builds. The [native reader](../../src/opencode.rs) ran against the same synthetic fork pattern in a database created by the isolated OpenCode 2.5.1 CLI above. The writer committed after the reader was ready. The live counter and independent CLI statistics both returned 800 input, 1,200 cache reads, zero cache writes, 100 output and 60 reasoning tokens. The [disposable stack](../../examples/README.md#opencode-and-codex) checked the two service groups alongside Codex.
+
+For the polling comparison, keep a SQLite WAL writer open. Populate 2,048 eligible assistant rows alternating between the two services and one earlier inherited copy. Give each a distinct primary key and creation time, the same update time, 400 input, 600 cache reads, zero cache writes, 50 output and 30 reasoning per step and 2 KiB of synthetic text. Start the exporter with a fresh state directory and a 50 ms poll setting. The database reader enforces a 500 ms minimum. Call the pinned standalone Tokscale function once, then five times about 520 ms apart. Commit one more eligible row and check the scrape every 10 ms. Run the parser once more.
+
+| One local comparison | Native exporter process | Tokscale 4.25.0 parser process |
+| --- | --- | --- |
+| Initial observation | Ready in 141 ms after 2,049 source rows, zero live tokens | 2,049 rows in 12.131 ms, including the copy |
+| Unchanged | Zero additional bytes in 2.667 seconds | 16,920,678 bytes per call, median 12.189 ms |
+| After commit | 28,689 bytes, +1,080 visible in 386 ms | 16,928,870 bytes, all 2,050 rows in 12.727 ms |
+| Largest sampled process high-water mark | 16,584 KiB | 10,856 KiB |
+
+Bytes are Linux process `rchar` deltas. Page cache, mapped reads, metadata calls and disk traffic can differ. The native result includes a running HTTP server, persistent reservations and polling delay. The comparison times the parser call directly in a warm helper. Use these numbers for read amplification on this fixture only. The native reader checks [SQLite data_version](https://www.sqlite.org/pragma.html#pragma_data_version) on a single connection. It rechecks unfinished rows even when an update leaves the timestamp unchanged.
+
+As a collision control, give the eligible messages the same creation and completion times, leaving primary keys distinct and omitting redundant IDs in the JSON payload. The standalone parser returned just three rows including the copy. The exporter processed 2,049 source rows. A separate [live regression](../../tests/live/opencode.rs) verifies distinct same-service completions with identical times and counts each earn credit. Keep the native reader. Revisit if a supported incremental interface preserves primary keys, filters forks and handles in-place completions with comparable read volume. These tests cover neither Tokscale's internal incremental path nor real user activity.

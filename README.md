@@ -10,6 +10,8 @@ See [private release verification and installation](docs/release.md) for Linux a
 
 To [find supported session directories](docs/preview.md#find-and-select-session-directories), run `agent-usage-exporter discover --defaults`. Select only the agents you want with `init --watch`. The exporter never enables an input just because it found one.
 
+**Developing v0.2.** Source builds also support an explicitly selected [OpenCode SQLite database](docs/preview.md#opencode-live-input). Try the [synthetic OpenCode and Codex comparison](examples/README.md#opencode-and-codex) without connecting an account. RC1 still covers the three original clients.
+
 ## First milestone — see real usage in Grafana
 
 Start with one machine and one new turn in each of Claude Code, Codex and Antigravity CLI (`agy`). Verify the token deltas at the source, the exporter and the backend. Show the results by agent and model alongside collection freshness. An operator should be able to tell when a CLI is idle, unavailable or sending data we cannot interpret.

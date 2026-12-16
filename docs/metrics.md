@@ -25,6 +25,7 @@ Repository fixtures are synthetic. See the [installed CLI checks](qualification.
 | Claude Code JSONL and [monitoring documentation](https://code.claude.com/docs/en/monitoring-usage), [installed CLI check](qualification.md#installed-cli-checks) | Request and message identity, optional sidechain flag, four token classes, native token sums | No identity from a transcript path or automatic provider configuration |
 | Codex fixture version 0.177.3 and [source snapshot 640a5d9](https://github.com/openai/codex/blob/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/rollout/src/recorder_tests.rs#L806-L876) | Active and archived running totals, paginated forks, lifecycle, quota, turn histogram sums | A paginated child must match the parent, history-base cutoff, logical cutoff and header ordinal. Only rows above the boundary qualify. The first child total establishes a new baseline. Legacy forks and ambiguous reverts remain excluded |
 | agy [headless documentation](https://antigravity.google/docs/cli/headless/) and [interactive trial](../trials/parser-comparison/README.md), [1.5.29 print-mode check](qualification.md#antigravity-cli-provider-check) | Selected transcript steps or one final result per fresh conversation, optional [status line quota](#antigravity-quota) | No provider-native OTLP proof or database reader. Repeated changed results remain ambiguous |
+| [OpenCode 2.5.1](../trials/parser-comparison/README.md#opencode-live-reader), Linux x86-64 | Synthetic completed assistant messages, live SQLite commits, fork exclusion, restart and provider breakdown | Explicit [local database](preview.md#opencode-live-input) only. No live account, history, quota or price verification |
 | GenAI revision 203e363 | Explicit inference counters with inclusive parents | No automatic fallback to legacy histograms |
 
 These are candidate sources for version-specific tests. Publish verified support by feature, CLI version and collection mode. Never infer support for every instrument from the presence of a source.
@@ -34,6 +35,7 @@ These are candidate sources for version-specific tests. Publish verified support
 | `claude` | Recursive usage records and native OTLP | Optional status line snapshots | Native active time, code changes, commits, pull requests and permission decisions |
 | `codex` | Current and archived sessions, turn deltas and native OTLP | Rate-limit snapshots and supported app-server interfaces | Request and turn durations, retries, errors and model changes |
 | `agy` | Interactive step records or headless usage for the same run | Quota command and optional status line snapshots | Agent state and subagent observations |
+| `opencode` | Completed assistant messages from one SQLite file | Unknown | Validate quota independently of sign-in and cost |
 | `generic` | Versioned OTel mappings with declared units | Only explicit mapped readings | Approved structured instruments |
 
 Select one live writer per measure as described in [telemetry](telemetry.md). All agent families below apply only to verified inputs in this matrix. The exporter supplies its own health, delivery and storage measurements. Keep a specific capability disabled when the source lacks the needed evidence.
@@ -60,6 +62,7 @@ The [restart procedure](preview.md#restart-recovery) covers the eligibility rule
 | Example | Kind | Source and meaning |
 | --- | --- | --- |
 | `ai_tokens_total{agent="claude",model="demo",type="output"} 80` | C | Verified disjoint token contributions. Start with output, then add the categories below |
+| `ai_provider_tokens_total{agent="opencode",model="gpt-5",provider="openai",type="output"} 50` | C | OpenCode subset of classified tokens grouped by recorded service. Already included in `ai_tokens_total` |
 | `ai_input_breakdown_complete{agent="claude"} 1` | G | File input starts at 1. A live credited request missing uncached input, cache reads or cache writes sets it to 0 until the process counters reset. Explicit zeroes are complete. Native Claude streams report 0 because their per-request alignment is unknown. Require 1 and a positive input total before displaying cache share |
 | `ai_included_tokens_total{agent="codex",model="demo",type="cache_read"} 600` | C | Native cache read, cache write or reasoning subtotal. Never add to classified usage |
 | `ai_reported_tokens_total{agent="codex",model="demo"} 1080` | C | Total explicitly supplied by the source, converted from running totals where necessary. Independent cross-check |
@@ -69,10 +72,13 @@ The [restart procedure](preview.md#restart-recovery) covers the eligibility rule
 
 For example, 1,000 input including 600 cache reads and 80 output including 30 reasoning yields 400 input, 600 cache reads, 50 output and 30 reasoning. Classified usage is 1,080. If the provider also reported 1,080, adding the reported counter would double it. A separate total-only event of 37 adds 37 to reported and 37 to unclassified, with no classified increment. The two valid totals for that fixture are 1,117 reported or 1,080 classified plus 37 unclassified. Check reported coverage before comparing. Reject negative residuals and count a discrepancy.
 
+For the additional OpenCode breakdown, OTLP exports `ai_provider_tokens` as a cumulative monotonic Sum in `{token}` with the same four attributes and value 50 in the example. Map `model.providerID` to `openai`, `openrouter`, `anthropic`, `google`, `opencode` or `unknown`. A missing or unrecognized service stays unknown even for a recognized model. Never add these points to the main total or infer account ownership. Other agents omit this instrument.
+
 #### Implemented coverage with synthetic fixtures
 
 | Source | Counting rule |
 | --- | --- |
+| OpenCode SQLite | Require a completion time and nonnegative integer input, output, reasoning, cache read and cache write counts. All five are disjoint. Skip messages created before their forked session. A keyed message ID reserves one observation across scans and restarts. A message over 1 MiB or an invalid breakdown earns no partial credit |
 | Claude assistant usage | The [uncached input and cache fields](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) are disjoint. Use `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens` and `output_tokens`. Never add nested cache lifetime subtotals again. Output and both request identifiers are required |
 | Claude native | Map [token counter](https://code.claude.com/docs/en/monitoring-usage) types `input`, `cacheRead`, `cacheCreation` and `output` to `input`, `cache_read`, `cache_write` and `output`. Each stream has its own baseline |
 | Codex session | Subtract adjacent compatible [running totals](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs) before splitting cached input and reasoning from their parents. When a subtotal is missing, emit the corresponding inclusive side. Use inclusive input for ambiguous cache writes. Use the [root rule](#first-codex-response) before ordinary deltas. Never add `last_token_usage` separately |
@@ -152,6 +158,7 @@ The [status line helper](preview.md#antigravity-cli-quota) reads the top-level [
 | `ai_collector_capability{agent="agy",feature="tokens"} 1` | G | Verified support for this version and mode. Use 0 for known unsupported. Omit for unknown |
 | `ai_collector_feature_enabled{agent="agy",feature="tokens"} 1` | G | Operator enabled collection of this feature |
 | `ai_collector_feature_up{agent="agy",feature="tokens"} 1` | G | Most recent collection check succeeded. Omit before the first check and when disabled |
+| `ai_collector_feature_up{agent="opencode",feature="schema"} 1` | G | Last schema check found both required tables and columns. Zero indicates an unsupported layout. Use `ai_collector_up` for current access and `feature="tokens"` for parsing |
 | `ai_sessions_started_total{agent="claude"} 3` | C | Live start events with stable session identity |
 | `ai_sessions_active{agent="agy"} 2` | G | Currently open sessions with reliable lifecycle evidence |
 | `ai_turns_total{agent="codex"} 9` | C | Completed turns. One turn can contain several model requests |

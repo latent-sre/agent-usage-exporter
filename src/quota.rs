@@ -185,6 +185,7 @@ impl Quota {
             Agent::Claude => self.claude,
             Agent::Codex => self.codex,
             Agent::Agy => self.agy,
+            Agent::Opencode => false,
         }
     }
 

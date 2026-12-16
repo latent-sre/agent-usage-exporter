@@ -68,6 +68,7 @@ class ActionsRelease(unittest.TestCase):
                     self.assertEqual(run.call_args.args[0][:3], ["gh", "release", "edit"])
                     self.assertEqual([c.kwargs["draft"] for c in check.call_args_list], [True, False])
 
+    @patch.multiple(rc, VERSION="0.1.0-rc.1", TAG="v0.1.0-rc.1")
     def test_resume_main_may_only_advance_for_a_verified_tag(self):
         fixture = tag_build(rc.TAG)
         run = fixture["/actions/runs/17"]

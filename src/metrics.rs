@@ -39,6 +39,7 @@ pub struct Metrics {
     estimated: Counter<f64>,
     unpriced: Counter<u64>,
     tokens: Counter<u64>,
+    provider_tokens: Counter<u64>,
     recovered: Counter<u64>,
     recovery_records: Counter<u64>,
     input_complete: Gauge<u64>,
@@ -48,7 +49,7 @@ pub struct Metrics {
     up: Gauge<u64>,
     success: Gauge<u64>,
     event: Gauge<u64>,
-    latest: std::sync::Mutex<[u64; 3]>,
+    latest: std::sync::Mutex<[u64; 4]>,
     rows: Counter<u64>,
     invalid: Counter<u64>,
     duplicates: Counter<u64>,
@@ -91,6 +92,7 @@ impl Metrics {
                 .build(),
             unpriced: counter("ai_unpriced_tokens", "{token}"),
             tokens: counter("ai_tokens", "{token}"),
+            provider_tokens: counter("ai_provider_tokens", "{token}"),
             recovered: counter("ai_recovered_tokens", "{token}"),
             recovery_records: counter("ai_collector_recovery_records", "{record}"),
             input_complete: gauge("ai_input_breakdown_complete", "1"),
@@ -272,6 +274,15 @@ impl Metrics {
         }
     }
     pub fn usage(&self, agent: Agent, u: &Usage, live: bool) {
+        self.attributed_usage(agent, u, live, None)
+    }
+    pub fn attributed_usage(
+        &self,
+        agent: Agent,
+        u: &Usage,
+        live: bool,
+        provider: Option<&'static str>,
+    ) {
         let label = KeyValue::new("agent", agent.name());
         // Once an input class is missing, the cumulative denominator stays
         // incomplete until these counters reset, even if later rows are complete.
@@ -293,6 +304,7 @@ impl Metrics {
                 Agent::Claude => &mut latest[0],
                 Agent::Codex => &mut latest[1],
                 Agent::Agy => &mut latest[2],
+                Agent::Opencode => &mut latest[3],
             };
             *last = (*last).max(time as u64);
             self.event.record(*last, std::slice::from_ref(&label))
@@ -306,12 +318,20 @@ impl Metrics {
         for (kind, n) in u.tokens.classified() {
             if let Some(n) = n {
                 let labels = [label.clone(), model.clone(), KeyValue::new("type", kind)];
-                self.tokens.add(if live { n } else { 0 }, &labels);
+                let value = if live { n } else { 0 };
+                self.tokens.add(value, &labels);
                 match rate.and_then(|r| r.estimate(kind, n)) {
                     Some(nano) => self
                         .estimated
                         .add(if live { nano as f64 / 1e9 } else { 0.0 }, &labels),
                     None => unpriced += n,
+                }
+                if let Some(provider) = provider {
+                    let [agent, model, kind] = labels;
+                    self.provider_tokens.add(
+                        value,
+                        &[agent, model, kind, KeyValue::new("provider", provider)],
+                    );
                 }
             }
         }
