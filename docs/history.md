@@ -36,6 +36,24 @@ Existing ledgers remain readable. Earlier records lack some boundary evidence an
 
 For replicas using different fields, the ledger compares the other increasing cumulative fields observed at both endpoints. An overlapping interval or a pair without comparable evidence is quarantined. Disjoint increments on a common field can still contribute. Snapshots exceeding the signed 64-bit range for input, output or combined counts cannot be reserved and are excluded. Replaying an older copy without the extra fields alone does not create a conflict. Previously skipped rows in an existing checkpoint aren't rescanned automatically.
 
+## OpenCode snapshots
+
+Use a v0.2 build with one [selected local database](preview.md#opencode-live-input) and a separate history directory. For example, run these commands on synthetic data.
+
+```sh
+agent-usage-exporter scan --opencode-db usage.db
+agent-usage-exporter import --opencode-db usage.db
+agent-usage-exporter import --opencode-db usage.db
+agent-usage-exporter explain --daily
+agent-usage-exporter verify
+```
+
+Each invocation reads one [committed snapshot](https://www.sqlite.org/isolation.html) in 128-row pages. This deliberately revisits earlier assistant rows because a message can finish in place without advancing its update time. A long import can delay WAL cleanup. Use a consistent SQLite backup for large busy databases. Changes after the snapshot wait for the next import. Rerun after a failed page. Previously committed pages are safe to repeat.
+
+Scan counts candidates without writing. Import uses the same completion and [fork rules](metrics.md#implemented-coverage-with-synthetic-fixtures) as live collection. The keyed message ID survives a database copy within one scope. The date and account bounds use completion time, rounded down to seconds. Upstream statistics can group by creation time instead. Look for `inherited`, `unfinished`, `invalid` and `outside_window` in the summary. An unchanged replay returns zero accepted events and repeats each eligible row. Lifetime diagnostics count examinations, including repeated exclusions. An equal-revision quantity disagreement excludes the event pending [review](#scope-and-corrections). Missing source rows never authorize deletion.
+
+Private explanations include a bounded route. Custom providers become `unknown`. No price or quota follows from a route. Upgrade all writers and readers before importing. Older readers cannot decode OpenCode facts. Use a pre-import backup for rollback. Live checkpoints are independent. See the [mixed replay test](../examples/README.md#opencode-and-codex).
+
 ## Scope and corrections
 
 `--history-dir` defaults to `history`. Keep this owner-only directory separate from the service's state. Preserve its key and database together. Unknown payer history is local to `--profile`. Select `--account` only for an explicitly isolated set of sources. Use private opaque aliases for the account, profile, installation, project and task. Never put a provider credential or raw account identifier on the command line. An unbounded account claim applies to the entire selected input. A changed login cannot prove earlier ownership.

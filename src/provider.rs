@@ -139,7 +139,42 @@ pub enum Workload {
     Headless,
 }
 
+/// Recorded route only. Never persist an arbitrary endpoint or custom name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Service {
+    Openai,
+    Openrouter,
+    Anthropic,
+    Google,
+    Opencode,
+    Unknown,
+}
+impl Service {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("openai") => Self::Openai,
+            Some("openrouter") => Self::Openrouter,
+            Some("anthropic") => Self::Anthropic,
+            Some("google") => Self::Google,
+            Some("opencode") => Self::Opencode,
+            _ => Self::Unknown,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Openai => "openai",
+            Self::Openrouter => "openrouter",
+            Self::Anthropic => "anthropic",
+            Self::Google => "google",
+            Self::Opencode => "opencode",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 pub struct Usage {
+    pub provider: Option<Service>,
     pub interval_start: Option<i64>,
     pub workload: Option<Workload>,
     pub id: Key,
@@ -357,6 +392,7 @@ impl Context {
                 let message = identity(c.message.id.as_deref())
                     .ok_or(Failure::Excluded(Exclusion::MissingIdentity))?;
                 Usage {
+                    provider: None,
                     span: None,
                     interval_start: None,
                     workload: c.sidechain.filter(|v| *v).map(|_| Workload::Sidechain),
@@ -372,6 +408,7 @@ impl Context {
                     return Ok(Record::Ignore);
                 }
                 Usage {
+                    provider: None,
                     span: None,
                     interval_start: None,
                     workload: Some(Workload::Interactive),
@@ -656,6 +693,7 @@ impl Context {
             return Ok(Record::Ignore);
         }
         Ok(Record::Usage(Usage {
+            provider: None,
             span,
             interval_start,
             workload: self.child_after.map(|_| Workload::Fork),
@@ -735,6 +773,7 @@ fn headless(secret: &Key, row: &[u8]) -> Result<Record, Failure> {
         return Err(Failure::Excluded(Exclusion::InvalidTotal));
     }
     Ok(Record::Usage(Usage {
+        provider: None,
         span: None,
         interval_start: None,
         workload: Some(Workload::Headless),

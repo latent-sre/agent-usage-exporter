@@ -1,0 +1,168 @@
+use super::*;
+#[path = "../common/opencode.rs"]
+mod source;
+use source::{database, row_in};
+use sqlx::Connection;
+
+const IMPORT: &[&str] = &["import", "--opencode-db", "PRIVATE.db"];
+
+async fn replay_db(root: &Path, store: &[&str]) {
+    let path = root.join("PRIVATE.db");
+    let mut db = database(&path).await;
+    for (id, created, provider, done) in [
+        ("PRIVATE-copy", 1999, "openai", Some(3000)),
+        ("PRIVATE-a", 2000, "openai", Some(3000)),
+        ("PRIVATE-b", 2000, "openrouter", Some(3000)),
+        ("PRIVATE-c", 2100, "PRIVATE", None),
+    ] {
+        row_in(&mut db, id, "PRIVATE-child", created, provider, done).await;
+    }
+    let scan = run(root, &[], &["scan", "--opencode-db", "PRIVATE.db"]);
+    assert_eq!(scan["accepted"], 2);
+    assert_eq!(scan["inherited"], 1);
+    assert_eq!(scan["unfinished"], 1);
+    assert!(!root.join("history").exists());
+    assert_eq!(run(root, store, IMPORT)["accepted"], 2);
+    let second = run(root, store, IMPORT);
+    assert_eq!(second["accepted"], 0);
+    assert_eq!(second["repeats"], 2);
+    let report = run(root, store, &["explain"]);
+    assert_eq!(report["total"]["tokens"], 2160);
+    assert_eq!(report["total"]["unpriced_tokens"], 2160);
+    assert_eq!(
+        report["total"]["quantities"],
+        json!({"input":800,"cache_read":1200,"cache_write":0,"output":100,"reasoning":60})
+    );
+    assert_eq!(report["lifetime_reconciliation"]["rows"]["inherited"], 2);
+    assert_eq!(report["lifetime_reconciliation"]["rows"]["unfinished"], 2);
+    let sample = report["sample"].as_array().unwrap();
+    let direct = sample.iter().find(|v| v["provider"] == "openai").unwrap();
+    assert!(sample.iter().any(|v| v["provider"] == "openrouter"));
+    assert_eq!(direct["at"], 3);
+    // Same row, same update time. A rowid or time watermark alone would miss it.
+    sqlx::query("UPDATE session_message SET data=json_set(data,'$.time.completed',4000) WHERE id='PRIVATE-c'").execute(&mut db).await.unwrap();
+    assert_eq!(run(root, store, IMPORT)["accepted"], 1);
+    db.close().await.unwrap();
+    fs::copy(&path, root.join("other.db")).unwrap();
+    let correction = [
+        "correct",
+        "--event",
+        direct["event"].as_str().unwrap(),
+        "--revision",
+        "1",
+        "--output",
+        "60",
+        "--apply",
+    ];
+    assert_eq!(run(root, store, &correction)["revision"], 2);
+    assert_eq!(
+        run(root, store, &["import", "--opencode-db", "other.db"])["accepted"],
+        0
+    );
+    let after = run(root, store, &["explain"]);
+    assert_eq!(after["total"]["tokens"], 3250);
+    assert!(
+        after["sample"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["provider"] == "unknown")
+    );
+    assert_eq!(run(root, store, &["verify"])["tokens"], 3250);
+    assert!(!root.join("state").exists());
+}
+
+#[tokio::test]
+async fn history_replay() {
+    let tmp = tempdir().unwrap();
+    replay_db(tmp.path(), &[]).await;
+    for entry in fs::read_dir(tmp.path().join("history")).unwrap() {
+        assert!(
+            !fs::read(entry.unwrap().path())
+                .unwrap()
+                .windows(7)
+                .any(|w| w == b"PRIVATE")
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn shared_replay() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    for hybrid in [false, true] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fixture(root);
+        let mut store = vec![
+            "--postgres-file",
+            &uri,
+            "--account",
+            "oc",
+            "--key-file",
+            "key",
+            "--installation",
+            "a",
+        ];
+        if hybrid {
+            store.push("--hybrid");
+        }
+        replay_db(root, &store).await;
+        if hybrid {
+            assert_eq!(run(root, &store, &["sync"])["acknowledged"], 4);
+            assert_eq!(run(root, &store, &["sync"])["acknowledged"], 0);
+            store.pop();
+        }
+        store[7] = "b";
+        assert_eq!(run(root, &store, IMPORT)["accepted"], 0);
+        assert_eq!(run(root, &store, &["verify"])["tokens"], 3250);
+    }
+}
+
+#[tokio::test]
+async fn multiple_pages_window_and_changed_evidence() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let mut db = database(&root.join("PRIVATE.db")).await;
+    let mut tx = db.begin().await.unwrap();
+    for i in 0..257 {
+        row_in(
+            &mut tx,
+            &format!("PRIVATE-{i}"),
+            "other",
+            2000,
+            "openai",
+            Some(3000 + i),
+        )
+        .await;
+    }
+    row_in(&mut tx, "late", "other", 2000, "openai", Some(4000)).await;
+    row_in(&mut tx, "orphan", "missing", 2000, "openai", Some(3000)).await;
+    tx.commit().await.unwrap();
+    let bounds = [
+        "--since",
+        "1970-01-01T00:00:03Z",
+        "--until",
+        "1970-01-01T00:00:04Z",
+    ];
+    let first = run(root, &bounds, IMPORT);
+    assert_eq!(first["accepted"], 257);
+    assert_eq!(first["outside_window"], 1);
+    assert_eq!(first["invalid"], 1);
+    sqlx::query(
+        "UPDATE session_message SET data=json_set(data,'$.tokens.input',401) WHERE id='PRIVATE-0'",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let second = run(root, &bounds, IMPORT);
+    assert_eq!(second["conflicts"], 1);
+    assert_eq!(second["repeats"], 256);
+    let report = run(root, &[], &["explain"]);
+    assert_eq!(report["total"]["tokens"], 256 * 1080);
+    assert_eq!(report["coverage"], "partial");
+    assert_eq!(
+        report["lifetime_reconciliation"]["legacy_rows_without_detail"],
+        0
+    );
+}

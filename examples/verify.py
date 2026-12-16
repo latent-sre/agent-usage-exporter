@@ -441,6 +441,26 @@ codex = "codex"
         check(1, "ai_tokens", expected)
         check(33, "ai_provider_tokens", routes, ("agent", "model", "provider", "type"))
         assert sum(expected.values()) == 2240 and sum(routes.values()) == 2160
+        # Import the same active WAL twice, then force fresh observations at
+        # every sink. A new step would expose any history added to live usage.
+        def history(*command):
+            return json.loads(subprocess.check_output([initial, *command], cwd=work))
+        for accepted in (3, 0):
+            summary = history("import", "--opencode-db", "PRIVATE.db", "--codex", "codex")
+            assert summary["accepted"] == accepted
+            assert summary["inherited"] == 1
+            assert history("verify")["tokens"] == 2240
+        db.execute("INSERT INTO session_message VALUES ('new','other','assistant',2,?,?,?)",
+                   (now, now, json.dumps(dict(data, time=dict(completed=time.time_ns() // 1_000_000)))))
+        db.commit()
+        for kind, count in counts.items():
+            expected[("opencode", "gpt-5", kind)] += count
+            routes[("opencode", "gpt-5", "openrouter", kind)] += count
+        check(1, "ai_tokens", expected)
+        check(33, "ai_provider_tokens", routes, ("agent", "model", "provider", "type"))
+        assert history("import", "--opencode-db", "PRIVATE.db")["accepted"] == 1
+        assert history("verify")["tokens"] == 3320
+        print("History replay added zero live tokens. One new completion added 1080.", flush=True)
         for name in ("http", "grpc"):
             assert b"PRIVATE" not in (work / (name + ".jsonl")).read_bytes()
         db.close()

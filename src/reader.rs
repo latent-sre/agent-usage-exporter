@@ -109,6 +109,8 @@ pub struct Source {
 }
 #[derive(Default)]
 pub(crate) struct Batch {
+    pub(crate) inherited: u64,
+    pub(crate) unfinished: u64,
     pub(crate) rows: u64,
     pub(crate) invalid: u64,
     pub(crate) huge: u64,

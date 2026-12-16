@@ -10,6 +10,8 @@ use tempfile::tempdir;
 
 #[path = "history/codex.rs"]
 mod codex;
+#[path = "history/opencode.rs"]
+mod opencode;
 
 fn command(root: &Path, store: &[&str], args: &[&str]) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
