@@ -36,6 +36,8 @@ struct Fact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider: Option<crate::provider::Service>,
     at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interval_start: Option<i64>,
     tokens: Tokens,
     parser: u16,
     project: Option<String>,
@@ -482,6 +484,7 @@ impl Import {
                             model: u.model,
                             provider: u.provider,
                             at: u.time,
+                            interval_start: u.interval_start,
                             tokens: u.tokens,
                             parser: 1,
                             project: project.clone(),

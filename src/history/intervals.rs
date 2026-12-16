@@ -182,12 +182,17 @@ pub(super) fn merge_replay(known: &Fact, incoming: &Fact) -> Option<Fact> {
         (a, b) if a == b => a,
         _ => Some(crate::provider::Service::Unknown),
     };
+    // Differently sampled copies can disagree about how late the
+    // preceding reading was. Never shorten the potential usage interval.
+    let start = known.interval_start.min(incoming.interval_start);
+    merged.interval_start = known.interval_start;
     merged.provider = known.provider;
     merged.span.clone_from(&known.span);
     if &merged != known {
         return None;
     }
     merged.provider = route;
+    merged.interval_start = start;
     merged.span = match (&known.span, &incoming.span) {
         (Some(a), Some(b)) => Some(merge_span(a, b)?),
         (None, None) if known.agent == crate::provider::Agent::Opencode => None,

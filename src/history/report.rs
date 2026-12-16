@@ -159,17 +159,35 @@ impl Report {
         let mut conflicts = 0;
         let mut deleted = 0;
         let mut sample = Vec::new();
+        let mut uncertain_intervals = 0_u64;
+        // A cumulative increment ending later can overlap the report.
+        // Inspect the suffix only for a statement and keep the event-time
+        // selection unchanged for usage, corrections and exclusions.
+        let read_until = if statement.is_some() { i64::MAX } else { until };
         loop {
             let rows:Vec<(String,i64,String,i64,i64)>=sqlx::query_as(
                 "SELECT event_id,revision,payload,conflicted,deleted FROM aue_events WHERE scope=$1 AND event_id>$2
                 AND (happened IS NULL OR (happened>=$3 AND happened<$4)) ORDER BY event_id LIMIT 512")
-                .bind(scope).bind(&after).bind(since).bind(until).fetch_all(&mut *tx).await?;
+                .bind(scope).bind(&after).bind(since).bind(read_until).fetch_all(&mut *tx).await?;
             if rows.is_empty() {
                 break;
             }
             for (id, rev, payload, conflict, tombstone) in rows {
                 after = id;
                 let fact: Fact = serde_json::from_str(&payload)?;
+                if let Some(end) = fact.at {
+                    if statement.is_some()
+                        && fact.agent == Agent::Codex
+                        && fact.interval_start.is_none_or(|start| {
+                            start > end || start < since || (start < until && end >= until)
+                        })
+                    {
+                        uncertain_intervals += 1;
+                    }
+                    if end >= until {
+                        continue;
+                    }
+                }
                 if bounded && fact.at.is_none() {
                     unknown_time += i32::from(tombstone == 0 && conflict == 0);
                     continue;
@@ -318,7 +336,8 @@ impl Report {
                     "coverage":if conflicts>0||coverage.1>0||coverage.2>0||bounded&&unknown_time>0{"partial"}else{"selected_inputs"},
                 });
                 if let Some(statement) = statement {
-                    let comparable = all_scans_complete
+                    let comparable = uncertain_intervals == 0
+                        && all_scans_complete
                         && !unsettled
                         && local_evidence
                         && unresolved_prefixes == 0
@@ -332,6 +351,7 @@ impl Report {
                     report["financial"] =
                         statement.compare(total.estimated_nano_usd.filter(|_| comparable))?;
                     report["financial"]["disputed_or_undated_suppressions"] = disputed.into();
+                    report["financial"]["uncertain_intervals"] = uncertain_intervals.into();
                     report["financial"]["all_scans_complete"] = all_scans_complete.into();
                     report["financial"]["unsettled_usage"] = unsettled.into();
                     report["financial"]["unresolved_baselines"] = unresolved_prefixes.into();

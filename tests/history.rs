@@ -1919,6 +1919,23 @@ entries=[{id="a",kind="charge",nano_usd=0},{id="b",kind="subscription",nano_usd=
     assert_eq!(full["total"]["tokens"], 100);
     assert_eq!(full["financial"]["unresolved_baselines"], 0);
     assert_eq!(full["financial"]["estimate_minus_net_nano_usd"], 150);
+    // A later delta can contain the entire selected day without its end
+    // appearing in the ordinary date-filtered report.
+    let mut prior = snapshot(0, 0);
+    prior["timestamp"] = json!("2026-03-07T23:59:00Z");
+    let mut after = snapshot(10, 0);
+    after["timestamp"] = json!("2026-03-09T00:00:00Z");
+    let other = header.replace("\"session\"", "\"spanning\"");
+    fs::write(
+        root.join("spanning"),
+        format!("{other}\n{prior}\n{after}\n"),
+    )
+    .unwrap();
+    run(root, &scope, &["import", "--codex", "spanning"]);
+    let crossed = report();
+    assert_eq!(crossed["total"]["tokens"], 100);
+    assert_eq!(crossed["financial"]["uncertain_intervals"], 1);
+    assert!(crossed["financial"]["estimate_minus_net_nano_usd"].is_null());
     // This next session began on the statement day. Its first nonzero
     // snapshot at midnight cannot date the beginning of that usage.
     let late_header =
