@@ -1869,4 +1869,16 @@ entries=[{id="a",kind="charge",nano_usd=0},{id="b",kind="subscription",nano_usd=
     assert_eq!(full["total"]["tokens"], 100);
     assert_eq!(full["financial"]["unresolved_baselines"], 0);
     assert_eq!(full["financial"]["estimate_minus_net_nano_usd"], 150);
+    // This next session began on the statement day. Its first nonzero
+    // snapshot at midnight cannot date the beginning of that usage.
+    let late_header =
+        json!({"type":"session_meta","timestamp":"2026-03-08T23:58:00Z","payload":{"id":"later"}});
+    let mut late = snapshot(9, 23);
+    late["timestamp"] = json!("2026-03-09T00:00:00Z");
+    fs::write(root.join("later"), format!("{late_header}\n{late}\n")).unwrap();
+    run(root, &scope, &["import", "--codex", "later"]);
+    let uncertain = report();
+    assert_eq!(uncertain["total"]["tokens"], 100);
+    assert_eq!(uncertain["financial"]["unresolved_baselines"], 1);
+    assert!(uncertain["financial"]["estimate_minus_net_nano_usd"].is_null());
 }

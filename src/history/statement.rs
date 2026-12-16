@@ -111,7 +111,9 @@ pub(super) async fn prefix_covered(
     since: i64,
     until: i64,
 ) -> Result<bool> {
-    if prefix.total == Some(0) || prefix.at.is_some_and(|t| !(since..until).contains(&t)) {
+    // The snapshot dates the end of a prefix only. A first observation
+    // after the report may include activity from inside it.
+    if prefix.total == Some(0) || prefix.at.is_some_and(|t| t < since) {
         return Ok(true);
     }
     let Some(total) = prefix.total.and_then(|v| i64::try_from(v).ok()) else {
