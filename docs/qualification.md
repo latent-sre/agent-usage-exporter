@@ -2,6 +2,22 @@
 
 The synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The [installed CLI checks](#installed-cli-checks) and [earlier Antigravity check](#antigravity-cli-provider-check) used real clients. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
 
+## v0.2 combined rehearsal
+
+On 2026-12-16 UTC a disposable Linux amd64 checkout combined the proposed history, attribution, quota, operating checks, dashboard, forecast, statement and version changes over `61ccd6d`. The tested feature heads were `75d3317`, `c81544f`, `e1d3cc6`, `6688dd8`, `29edfcf`, `b53aed4`, `d7293f5` and `dda6587`. The local source tree ID was `10b9075897ef79fae19d300cdba353b73ae6f858`. Overlapping edits to the report, quota configuration, command dispatch, examples and documentation were reconciled locally. The owner still needs to review and merge each PR. Repeat qualification on the resulting main revision before tagging.
+
+| Boundary | Synthetic evidence |
+| --- | --- |
+| Accounting | 137 regular Rust tests on Linux amd64 and again with musl. All 21 separate PostgreSQL 18.7 tests passed. The forecast tests preserve subsecond observation order and isolate expired Antigravity buckets. A priced output-only Claude row retains a partial estimate and withholds the statement difference |
+| OpenCode | The raw scrape, Prometheus through Alloy, Grafana panel queries and decoded HTTP and gRPC Collector streams matched 2,240 mixed tokens split into 1,160 OpenAI and 1,080 OpenRouter. Replay added zero. The subsequent +1,080 matched separately. Restart recovered 1,080 with zero live credit, then credited a new 1,080 |
+| Browser | Chromium matched the 33,511-token demo against the CLI download. Refresh exposed a new model with 42 tokens without losing the agent selection. The integrated views showed the $19.90 net, explicit $0 charges and a sustainable 3.5 percentage points per hour in separate fixtures |
+| RC1 upgrade | A checksum-verified copy of the private v0.1.0-rc.1 archive created a synthetic profile. The proposed binary resumed its state, recovered 1,105 Claude, 37 Codex and 531 Antigravity tokens without live replay, then counted one fresh 1,105. The [offline exercise](../examples/README.md#offline-failure-exercise) also passed |
+| Distribution | Rust 1.100.1 produced 16,718,776-byte amd64 and 14,385,744-byte arm64 musl executables. The native and Docker bytes matched on both platforms. The [local signing rehearsal](release.md#offline-v02-rehearsal) checked provenance, inventories, the two-platform index, signature and manifest. Both extracted demos returned 32 events and 33,511 tokens. Local arm64 used QEMU 10.2.1 |
+
+The dependency review found no new stable direct major releases. The Tonic family moved to 0.14.11 with Rust 1.88 minimum and MIT licensing. Axum still pins matchit 0.8.4. Recheck on the next Axum update. The application retains one SQLite binding and no new shipping dependencies.
+
+All inputs were synthetic. No provider login, production update, trusted release signature, tag, registry upload or publication occurred. A disposable key cannot establish the release identity. Follow the [maintainer procedure](release.md#maintainer-procedure) after review and separate authorization.
+
 ## Retention lookup
 
 A synthetic in-memory SQLite comparison used one scope with 20,000 queued revisions and a page of 256 eligible events, each with one pending revision. The median of three executions of the candidate query was 261.357 ms with the schema at `36600cb` and 0.154 ms with the additional `(scope, event_id)` index. Both selected the same rows and counts. The [regression](../tests/history/reservations.rs) checks the query plan on a reopened store. The measurement excludes index creation, full ledger verification, writes and disk I/O.

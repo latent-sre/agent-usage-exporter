@@ -4,9 +4,10 @@
 
 - Require a signed manifest and rehearse the [clean consumer workflow](docs/release.md#offline-v02-rehearsal) with disposable trust data.
 - Refresh the compatible Tonic packages to 0.14.11. Retain the Rust 1.100.1 pin and Apache-2.0 license.
-
 - Add opt-in [OpenCode live collection](docs/preview.md#opencode-live-input) for one local SQLite database. Track completed assistant usage, exclude inherited fork messages and separate restart recovery from live activity.
-- Preserve the existing token labels and show the [provider breakdown](docs/metrics.md#token-consumption) in its own Grafana panel. OpenCode 2.5.1 verification used synthetic records. OpenCode quota, costs and history imports remain open.
+- Preserve the existing token labels and show the [provider breakdown](docs/metrics.md#token-consumption) in its own Grafana panel. OpenCode 2.5.1 verification used synthetic records. See the [combined rehearsal](docs/qualification.md#v02-combined-rehearsal) for results and limits.
+
+The proposed candidate also includes [history replay](https://github.com/latent-sre/agent-usage-exporter/pull/23), [Go quota capture](https://github.com/latent-sre/agent-usage-exporter/pull/24), [restart checks](https://github.com/latent-sre/agent-usage-exporter/pull/25), [service attribution](https://github.com/latent-sre/agent-usage-exporter/pull/26), an [embedded dashboard](https://github.com/latent-sre/agent-usage-exporter/pull/27), [subscription forecasts](https://github.com/latent-sre/agent-usage-exporter/pull/28) and [statement comparisons](https://github.com/latent-sre/agent-usage-exporter/pull/29). Review and merge these sections before the candidate version. Keep backups and upgrade history peers together.
 
 ## [0.1.0-rc.1](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.1.0-rc.1) (private prerelease, 2026-12-16)
 
