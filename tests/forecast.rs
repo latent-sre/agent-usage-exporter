@@ -163,6 +163,7 @@ async fn opted_in_live_capture_is_private_and_scoped() {
         if text.contains("observed_remaining_percent") {
             let result: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(result["meters"][0]["observed_remaining_percent"], 35.0);
+            assert_eq!(result["meters"][0]["observed_subsec_ns"], now.nanosecond());
             assert_eq!(result["meters"][0]["withheld"], "sparse");
             assert!(
                 !fs::read_to_string(root.join("trend/observations.jsonl"))
@@ -174,4 +175,36 @@ async fn opted_in_live_capture_is_private_and_scoped() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     panic!("no observation")
+}
+
+#[test]
+fn elapsed_agy_reset_is_scoped_to_one_meter() {
+    let dir = tempfile::tempdir().unwrap();
+    let ended = json!({"agent":"agy","bucket":"gemini-5h","window":"five_hour","at":9999,"reset":9900,"remaining":0.3});
+    let result = forecast(
+        dir.path(),
+        &[
+            sample(6400, 46000, 0.4),
+            sample(8200, 46000, 0.375),
+            sample(10000, 46000, 0.35),
+            ended,
+        ],
+        10000,
+    );
+    assert_eq!(result["meters"][0]["withheld"], "stale");
+    assert_eq!(result["meters"][0]["backtest"]["recent"]["windows"], 0);
+    assert_eq!(result["meters"][1]["projection"]["exhaustion_at"], 35200);
+}
+
+#[test]
+fn fractional_observations_survive_out_of_order_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut early = sample(6400, 46000, 0.40);
+    early["subsec_ns"] = json!(100_000_000);
+    let mut later = sample(6400, 46000, 0.39);
+    later["subsec_ns"] = json!(200_000_000);
+    let mut final_read = sample(10000, 46000, 0.35);
+    final_read["subsec_ns"] = json!(100_000_000);
+    let result = forecast(dir.path(), &[later, early, final_read], 10000);
+    assert_eq!(result["meters"][0]["projection"]["exhaustion_at"], 35200);
 }

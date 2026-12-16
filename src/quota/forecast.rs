@@ -35,10 +35,16 @@ struct Sample {
     bucket: String,
     window: String,
     at: u64,
+    #[serde(default)]
+    subsec_ns: u32,
     reset: Option<u64>,
     remaining: Option<f64>,
 }
 impl Sample {
+    fn instant(&self) -> u128 {
+        u128::from(self.at) * 1_000_000_000 + u128::from(self.subsec_ns)
+    }
+
     fn valid(&self) -> bool {
         let slot = (self.agent, self.bucket.as_str(), self.window.as_str());
         let known = matches!(
@@ -63,10 +69,12 @@ impl Sample {
             _ => 31 * 24 * HOUR,
         };
         known
+            && self.subsec_ns < 1_000_000_000
             && self.remaining.is_none_or(|n| (0.0..=1.0).contains(&n))
-            && self
-                .reset
-                .is_none_or(|t| t >= self.at && t - self.at <= max + 60)
+            && self.reset.is_none_or(|t| {
+                (self.agent == Agent::Agy && t <= self.at)
+                    || (t >= self.at && t - self.at <= max + 60)
+            })
     }
 }
 
@@ -119,6 +127,7 @@ impl Recorder {
                 bucket: r.bucket.into(),
                 window: r.window.into(),
                 at: r.observed.unix_timestamp() as u64,
+                subsec_ns: r.observed.nanosecond(),
                 reset: r.reset,
                 remaining: match r.balance {
                     Balance::Ratio(n) => Some(n),
@@ -148,15 +157,17 @@ impl Recorder {
 // continuous decreasing or flat series with a known, unchanged reset.
 fn rate(rows: &[Sample]) -> std::result::Result<f64, &'static str> {
     let last = rows.last().ok_or("sparse")?;
-    let recent = &rows[rows.partition_point(|r| r.at + 6 * HOUR < last.at)..];
+    let hour_ns = u128::from(HOUR) * 1_000_000_000;
+    let recent = &rows[rows.partition_point(|r| r.instant() + 6 * hour_ns < last.instant())..];
     let first = recent.first().ok_or("sparse")?;
-    if recent.len() < 3 || last.at - first.at < 600 {
+    let elapsed = last.instant() - first.instant();
+    if recent.len() < 3 || elapsed < 600_000_000_000 {
         return Err("sparse");
     }
     for pair in recent.windows(2) {
         let (a, b) = (&pair[0], &pair[1]);
-        if b.at == a.at
-            || b.at - a.at > HOUR
+        if b.instant() == a.instant()
+            || b.instant() - a.instant() > hour_ns
             || a.reset != b.reset
             || a.remaining.is_none()
             || b.remaining.is_none()
@@ -168,8 +179,8 @@ fn rate(rows: &[Sample]) -> std::result::Result<f64, &'static str> {
     Ok(
         (first.remaining.ok_or("missing")? - last.remaining.ok_or("missing")?)
             * 100.0
-            * HOUR as f64
-            / (last.at - first.at) as f64,
+            * hour_ns as f64
+            / elapsed as f64,
     )
 }
 
@@ -210,7 +221,7 @@ impl Score {
 }
 
 fn meter(mut rows: Vec<Sample>, as_of: u64, ttl: u64) -> Result<Value> {
-    rows.sort_by_key(|r| r.at);
+    rows.sort_by_key(Sample::instant);
     rows.dedup();
     let last = rows.last().ok_or("empty")?;
     let mut windows = Vec::<&[Sample]>::new();
@@ -255,8 +266,11 @@ fn meter(mut rows: Vec<Sample>, as_of: u64, ttl: u64) -> Result<Value> {
         // with an observed exhaustion or an observation close to reset.
         let Some(end) = w.last() else { continue };
         let Some(reset) = end.reset else { continue };
-        if w.iter()
-            .any(|r| r.reset != Some(reset) || r.remaining.is_none())
+        // An already expired status line is valid historical evidence,
+        // but cannot establish balance or exhaustion before the reset.
+        if end.at >= reset
+            || w.iter()
+                .any(|r| r.reset != Some(reset) || r.remaining.is_none())
         {
             continue;
         }
@@ -282,7 +296,7 @@ fn meter(mut rows: Vec<Sample>, as_of: u64, ttl: u64) -> Result<Value> {
         weekday.score(predictions[1], actual);
     }
     Ok(
-        json!({"agent":last.agent,"bucket":last.bucket,"window":last.window,"observed_at":last.at,
+        json!({"agent":last.agent,"bucket":last.bucket,"window":last.window,"observed_at":last.at,"observed_subsec_ns":last.subsec_ns,
         "reset":last.reset,"observed_remaining_percent":last.remaining.map(|n|n*100.0),
         "independent_windows":windows.len()+usize::from(!current.is_empty()),"projection":recent.as_ref().ok(),"withheld":recent.err(),
         "backtest":{"recent":baseline,"same_weekday_utc":weekday}}),
