@@ -107,6 +107,9 @@ pub struct Serve {
     /// Private snapshot directory for one Antigravity CLI account.
     #[arg(long)]
     pub agy_quota_dir: Option<PathBuf>,
+    /// Save normalized readings for one private local profile.
+    #[arg(long)]
+    pub forecast_dir: Option<PathBuf>,
     /// Quota freshness in seconds. Readings also expire at their reset.
     #[arg(long, default_value_t = 300)]
     #[schemars(range(min = 1, max = 86400))]
@@ -139,6 +142,7 @@ impl Default for Serve {
             poll_ms: 1000,
             export_ms: 5000,
             queue_points: 1024,
+            forecast_dir: None,
             codex_quota: false,
             claude_quota_dir: None,
             agy_quota_dir: None,
@@ -225,6 +229,7 @@ fn resolve(path: &Path, contents: &str) -> Check<Serve> {
         .chain(&mut s.claude_quota_dir)
         .chain(&mut s.agy_quota_dir)
         .chain(&mut s.opencode_db)
+        .chain(&mut s.forecast_dir)
         .chain(&mut s.prices)
         .chain(&mut s.receiver_token_file)
         .chain(&mut s.scrape_token_file)

@@ -133,6 +133,8 @@ enum Command {
         #[arg(long)]
         directory: PathBuf,
     },
+    /// Estimate exhaustion from a private local quota observation history.
+    Forecast(quota::forecast::Forecast),
     /// Print the JSON Schema for TOML configuration.
     ConfigSchema,
     /// Collect new usage and serve loopback metrics.
@@ -161,6 +163,7 @@ async fn main() -> ExitCode {
 }
 async fn run(command: Command) -> std::result::Result<(), &'static str> {
     let mut args = match command {
+        Command::Forecast(args) => return args.run().map_err(|_| "Check private forecast history and observation fields."),
         Command::Correct(args) => {
             return args.run().await.map_err(|_| {
                 "Check event reference, current revision and correction."
@@ -387,6 +390,19 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 ))
             }),
         );
+    let mut recorder = args
+        .forecast_dir
+        .as_deref()
+        .map(quota::forecast::Recorder::open)
+        .transpose()
+        .map_err(|_| "Check dedicated private forecast directory.")?;
+    if recorder.is_some() && metrics.quota.is_none() {
+        return Err("Select a quota feed before enabling forecasts.");
+    }
+    let app = match (args.forecast_dir, access.scrape) {
+        (Some(dir), Some(auth)) => quota::forecast::route(app, dir, auth, args.quota_ttl),
+        _ => app,
+    };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| "Cannot handle shutdown.")?;
     servers.spawn(async move {
@@ -407,6 +423,14 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             }
             for dir in &mut directories {
                 dir.healthy = dir.refresh(&mut state).await.is_ok();
+            }
+            if let (Some(out), Some(quota)) = (&mut recorder, &metrics.quota)
+                && tokio::task::block_in_place(|| out.record(quota)).is_err()
+            {
+                eprintln!(
+                    "Quota history stopped. Check permissions, free space and the 4 MiB limit."
+                );
+                recorder = None;
             }
             next_discovery =
                 std::time::Instant::now() + Duration::from_millis(args.poll_ms.max(1000));

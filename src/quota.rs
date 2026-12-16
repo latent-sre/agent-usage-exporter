@@ -2,6 +2,7 @@
 //! pool, never inferred from their duration or from a session's creator ID.
 pub mod agy;
 pub mod claude;
+pub mod forecast;
 pub mod status;
 use crate::{now, provider::Agent};
 use opentelemetry::{KeyValue, metrics::Meter};
