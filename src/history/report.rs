@@ -14,6 +14,9 @@ pub struct Report {
     /// Optional private offline price file.
     #[arg(long)]
     prices: Option<PathBuf>,
+    /// Include bounded workload groups with report-local project and session numbers.
+    #[arg(long)]
+    workloads: bool,
     /// Calendar date in the selected zone, inclusive.
     #[arg(long)]
     since: Option<Date>,
@@ -107,6 +110,10 @@ impl Report {
         }
         let scope = &store.scope;
         let mut groups = BTreeMap::<(String, &str, &str), Group>::new();
+        let mut projects = BTreeMap::new();
+        let mut sessions = BTreeMap::new();
+        let mut detail = BTreeMap::new();
+        let mut truncated = false;
         let mut total = Group::default();
         let mut after = String::new();
         let mut unknown_time = 0;
@@ -156,6 +163,33 @@ impl Report {
                 let rate = prices
                     .as_ref()
                     .and_then(|b| b.rate(fact.agent, fact.model, fact.at));
+                if self.workloads && !truncated {
+                    // Per-response ordinals reveal no stable keys. Never expose
+                    // partial group sums if a report exceeds the detail cap.
+                    let project = fact.project.as_ref().map(|id| {
+                        let n = projects.len() + 1;
+                        *projects.entry(id.clone()).or_insert(n)
+                    });
+                    let session = fact.span.as_ref().map(|span| {
+                        let n = sessions.len() + 1;
+                        *sessions.entry(span.session).or_insert(n)
+                    });
+                    let key = (
+                        day.clone(),
+                        fact.agent.name(),
+                        fact.model.name(),
+                        project,
+                        session,
+                        fact.workload,
+                    );
+                    let (group, corrected) = detail.entry(key).or_insert((Group::default(), 0_u64));
+                    group.add(&fact, rate)?;
+                    *corrected += u64::from(rev > 1);
+                    if detail.len() > 256 {
+                        truncated = true;
+                        detail.clear();
+                    }
+                }
                 groups
                     .entry((day, fact.agent.name(), fact.model.name()))
                     .or_default()
@@ -222,6 +256,16 @@ impl Report {
                     "provenance":"derived_from_observations",
                     "coverage":if conflicts>0||coverage.1>0||coverage.2>0||bounded&&unknown_time>0{"partial"}else{"selected_inputs"},
                 });
+                if self.workloads {
+                    report["detail_truncated"] = truncated.into();
+                    let mut items = Vec::with_capacity(detail.len());
+                    for ((date, agent, model, project, session, workload), (usage, corrected)) in
+                        detail
+                    {
+                        items.push(serde_json::json!({ "date":date,"agent":agent,"model":model,"project":project,"session":session,"workload":workload,"corrected":corrected,"usage":usage }));
+                    }
+                    report["detail"] = serde_json::Value::Array(items);
+                }
                 if explain {
                     report["sample"] = serde_json::Value::Array(sample);
                 }
@@ -241,6 +285,9 @@ impl Report {
 
 #[derive(clap::Args)]
 pub struct Api {
+    /// Serve the embedded historical dashboard at / on this listener.
+    #[arg(long)]
+    dashboard: bool,
     /// Owner-only bearer token dedicated to this report scope.
     #[arg(long)]
     token_file: PathBuf,
@@ -329,6 +376,7 @@ impl Api {
             }
         };
         let app = Router::new().route("/api/v1/usage/daily", get(handler));
+        let app = crate::dashboard::install(app, self.dashboard, false);
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", self.port)).await?;
         println!("http://{}/api/v1/usage/daily", listener.local_addr()?);
         axum::serve(listener, app)

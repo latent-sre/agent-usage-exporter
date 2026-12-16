@@ -130,7 +130,7 @@ pub struct Context {
     #[serde(default)]
     pub version: Option<String>,
 }
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Workload {
     Fork,

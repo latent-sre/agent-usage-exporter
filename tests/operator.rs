@@ -249,7 +249,7 @@ async fn fixed_scope_report_api_rejects_overrides_and_writes() {
         Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
             .current_dir(root)
             .args(base)
-            .args(["--until", "2026-03-09"])
+            .args(["--until", "2026-03-09", "--dashboard"])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -261,6 +261,19 @@ async fn fixed_scope_report_api_rejects_overrides_and_writes() {
     let url = url.trim();
     assert!(url.starts_with("http://127.0.0.1:"));
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let home = url.strip_suffix("/api/v1/usage/daily").unwrap();
+    for asset in ["/", "/app.js", "/app.css"] {
+        let page = client.get(format!("{home}{asset}")).send().await.unwrap();
+        assert_eq!(page.status(), 200);
+        assert!(
+            page.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .contains("frame-ancestors 'none'")
+        );
+        let text = page.text().await.unwrap();
+        assert!(!text.contains(&token) && !text.contains("PRIVATE"));
+    }
     assert_eq!(client.get(url).send().await.unwrap().status(), 401);
     assert_eq!(
         client

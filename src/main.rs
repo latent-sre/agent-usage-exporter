@@ -6,6 +6,7 @@
 
 mod access;
 mod config;
+mod dashboard;
 mod history;
 mod mapping;
 mod metrics;
@@ -387,6 +388,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 ))
             }),
         );
+    let app = dashboard::install(app, args.dashboard, true);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| "Cannot handle shutdown.")?;
     servers.spawn(async move {
