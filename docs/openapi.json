@@ -58,6 +58,16 @@
           }},
           "conflicts": {"type": "integer"},
           "unknown_time": {"type": "integer"},
+          "financial": {"type": "object", "description": "Only when the operator supplies an authorized USD statement. Missing categories are null.", "properties": {
+            "currency": {"const": "USD"},
+            "source": {"const": "operator_statement"},
+            "charges_nano_usd": {"type": ["integer","null"]},
+            "subscriptions_nano_usd": {"type": ["integer","null"]},
+            "credits_nano_usd": {"type": ["integer","null"]},
+            "payments_nano_usd": {"type": ["integer","null"]},
+            "net_nano_usd": {"type": ["integer","null"]},
+            "estimate_minus_net_nano_usd": {"type": ["integer","null"]}
+          }},
           "pending": {"type": "integer"}
         }
       }

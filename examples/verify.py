@@ -335,7 +335,18 @@ claude = ["claude"]
             time_created INTEGER,time_updated INTEGER,data TEXT);
           INSERT INTO session_v2 VALUES ('child',2000,'PRIVATE'),('other',1000,NULL);
         """)
-        config.write_text(f"""opencode_db = "PRIVATE.db"
+        with prices.open("a") as out:
+            out.write("""
+[[rates]]
+agent = "opencode"
+provider = "openai"
+model = "gpt-5"
+from = 0
+until = 4102444800
+nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, reasoning = 10000 }
+""")
+        config.write_text(f"""prices = "prices.toml"
+opencode_db = "PRIVATE.db"
 port = {scrape}
 scrape_token_file = "scrape-token"
 otlp_http = {http}
@@ -443,6 +454,9 @@ codex = "codex"
                        for (agent, _, kind), n in expected.items() if agent == "codex"})
         check(1, "ai_tokens", expected)
         check(33, "ai_provider_tokens", routes, ("agent", "model", "provider", "type"))
+        check(12, "ai_estimated_cost_usd", {("opencode", "gpt-5", k): v for k, v in
+               dict(input=0.001, cache_read=0.0003, cache_write=0, output=0.001, reasoning=0.0003).items()})
+        check(13, "ai_unpriced_tokens", {("opencode", "gpt-5", None): 1080, ("codex", "gpt-5", None): 80})
         assert sum(expected.values()) == 2240 and sum(routes.values()) == 2240
         assert sum(n for k, n in routes.items() if k[2] == "openai") == 1160
         # Import the same active WAL twice, then force fresh observations at
@@ -454,6 +468,8 @@ codex = "codex"
             assert summary["accepted"] == accepted
             assert summary["inherited"] == 1
             assert history("verify")["tokens"] == 2240
+            cost = history("report", "--prices", "prices.toml")["total"]
+            assert cost["estimated_nano_usd"] == 2600000 and cost["unpriced_tokens"] == 1160
             assert history("report")["by_provider"] == {"openai": 1160, "openrouter": 1080}
         db.execute("INSERT INTO session_message VALUES ('new','other','assistant',2,?,?,?)",
                    (now, now, json.dumps(dict(data, time=dict(completed=time.time_ns() // 1_000_000)))))

@@ -224,3 +224,92 @@ async fn routes_and_reassignment_keep_one_global_total() {
     assert_eq!(unknown["conflicts"], 0);
     assert_eq!(run(root, &[], &["verify"])["tokens"], 2240);
 }
+
+#[tokio::test]
+async fn compare_scoped_statement_against_only_the_matching_routes() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut db = database(&root.join("PRIVATE.db")).await;
+    for service in ["openai", "openrouter"] {
+        row_in(&mut db, service, "other", 2000, service, Some(3000)).await;
+    }
+    let scope = ["--account", "PRIVATE"];
+    run(root, &scope, IMPORT);
+    let report = [
+        "report",
+        "--since",
+        "1970-01-01",
+        "--until",
+        "1970-01-02",
+        "--prices",
+        "rates",
+        "--statement",
+        "bill",
+    ];
+    let rates = r#"version=1
+currency="USD"
+[[rates]]
+agent="opencode"
+provider="openai"
+model="gpt-5"
+from=0
+until=4
+nano_usd={input=1000,cache_read=100,cache_write=0,output=2000,reasoning=2000}
+"#;
+    let statement = r#"version=1
+account="PRIVATE"
+scope="local"
+currency="USD"
+zone="UTC"
+since="1970-01-01"
+until="1970-01-02"
+[[entries]]
+id="payment"
+kind="payment"
+nano_usd=19900000000
+[[entries]]
+id="subscription"
+kind="subscription"
+nano_usd=20000000000
+[[entries]]
+id="credit"
+kind="credit"
+nano_usd=100000000
+"#;
+    private(root, "rates", rates);
+    private(root, "bill", statement);
+    let first = run(root, &scope, &report);
+    assert_eq!(first["total"]["unpriced_tokens"], 1080);
+    assert_eq!(first["total"]["estimated_nano_usd"], 620000);
+    assert!(first["financial"]["charges_nano_usd"].is_null());
+    assert!(first["financial"]["net_nano_usd"].is_null());
+    let zero = "[[entries]]\nid='charge'\nkind='charge'\nnano_usd=0\n";
+    private(root, "bill", &format!("{statement}{zero}"));
+    let partial = run(root, &scope, &report);
+    assert_eq!(partial["financial"]["charges_nano_usd"], 0);
+    assert_eq!(partial["financial"]["net_nano_usd"], 19900000000_i64);
+    assert!(partial["financial"]["estimate_minus_net_nano_usd"].is_null());
+    private(
+        root,
+        "rates",
+        &format!(
+            "{rates}[[rates]]\nagent='opencode'\nprovider='openrouter'\nmodel='gpt-5'\nfrom=3\nuntil=4\nnano_usd={{input=0,cache_read=0,cache_write=0,output=0,reasoning=0}}\n"
+        ),
+    );
+    let complete = run(root, &scope, &report);
+    assert_eq!(complete["total"]["unpriced_tokens"], 0);
+    assert_eq!(
+        complete["financial"]["estimate_minus_net_nano_usd"],
+        -19899380000_i64
+    );
+    assert_eq!(complete["financial"]["payments_nano_usd"], 19900000000_i64);
+    for bad in [
+        statement.replace("PRIVATE", "other"),
+        statement.replace("01-02", "01-03"),
+        statement.replace("USD", "EUR"),
+        format!("{statement}{zero}{zero}"),
+    ] {
+        private(root, "bill", &bad);
+        assert!(!command(root, &scope, &report).status.success());
+    }
+}

@@ -1,0 +1,57 @@
+# Comparing cash flows and usage
+
+An API-equivalent estimate answers what a workload would cost at specified rates. Actual billing comes from a separate operator statement. Neither a model name, an OpenCode cost field nor a zero price establishes a payment. No provider, bank or currency service is contacted.
+
+Use [offline estimates](history.md#offline-estimates) for unit rates. OpenCode requires a bounded `provider` in every rate. Other agents retain their existing agent and model pricing unless you specify a route. For the same agent and model you can price two providers differently on the same date. Overlapping generic and service-specific entries are rejected. An unknown service cannot select a service-specific rate.
+
+For example, append this invented rate to a private copy of the [sample table](../examples/prices.toml).
+
+```toml
+[[rates]]
+agent = "opencode"
+provider = "openai"
+model = "gpt-5"
+from = 0
+until = 4102444800
+nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, reasoning = 10000 }
+```
+
+The [mixed fixture](../examples/README.md#opencode-and-codex) produces 2,600,000 nanodollars ($0.0026) on the first OpenAI step. The other 1,080 OpenRouter and 80 Codex tokens are unpriced. The synthetic live comparison verifies the components independently of the historical sum.
+
+## Statement
+
+Use an owner-only TOML file of at most 64 KiB for exactly one previously configured account alias and one half-open calendar interval. Use opaque line aliases unique within the file. Do not put provider account IDs, invoice details, credentials or names into it. The following sample records $20 in subscription fees, $0 in separate charges, a $0.10 credit and settlement of $19.90.
+
+```toml
+version = 1
+account = "demo"
+currency = "USD"
+scope = "local"
+zone = "UTC"
+since = "2026-03-01"
+until = "2026-04-01"
+
+[[entries]]
+id = "plan"
+kind = "subscription"
+nano_usd = 20000000000
+
+[[entries]]
+id = "usage"
+kind = "charge"
+nano_usd = 0
+
+[[entries]]
+id = "credit"
+kind = "credit"
+nano_usd = 100000000
+
+[[entries]]
+id = "settled"
+kind = "payment"
+nano_usd = 19900000000
+```
+
+Run `agent-usage-exporter report --account demo --since 2026-03-01 --until 2026-04-01 --statement bill.toml --prices prices.toml` with the original storage and key options. Select `shared` in the file for a fleet or direct PostgreSQL report. Use `local` for SQLite or the local hybrid projection. The statement must cover exactly that selection. A whole-account bill against one incomplete machine would mislead. The operator must verify coverage and avoid overlapping charges. JSON only, without account assignment overrides. The read-only API accepts the same option. Only configure it when its bearer holders are authorized to see cash-flow totals.
+
+Amounts are nonnegative integers in billionths of USD. Missing categories stay null. Net equals charges plus subscriptions less credits when all three are known. Payments are reported independently to avoid counting settled charges twice. Credits can make net negative. The signed difference subtracts net from API-equivalent value only when net and the estimate are known, all counted tokens are priced, and there are no flagged exclusions, conflicts, deletions or unknown times in the checked coverage. It does not prove cash savings. Retain each price and statement file to reproduce a comparison. Removing the flags leaves the ledger untouched.

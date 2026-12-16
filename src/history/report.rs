@@ -14,6 +14,9 @@ pub struct Report {
     /// Private per-event account and billing assignments for JSON reports.
     #[arg(long)]
     assignments: Option<PathBuf>,
+    /// Owner-only USD statement for the same configured account and calendar interval.
+    #[arg(long)]
+    statement: Option<PathBuf>,
     /// Optional private offline price file.
     #[arg(long)]
     prices: Option<PathBuf>,
@@ -105,6 +108,26 @@ impl Report {
             return Err("bad interval".into());
         }
         let bounded = start.is_some() || end.is_some();
+        let shared = self.fleet || self.storage.postgres_file.is_some() && !self.storage.hybrid;
+        let statement = self
+            .statement
+            .as_deref()
+            .map(|path| {
+                statement::Totals::load(
+                    path,
+                    self.storage.account.as_deref(),
+                    shared,
+                    &self.zone,
+                    start,
+                    end,
+                )
+            })
+            .transpose()?;
+        if statement.is_some()
+            && (!matches!(self.format, Format::Json) || self.assignments.is_some())
+        {
+            return Err("statements require a fixed JSON account scope".into());
+        }
         let mut store = self.storage.connect(self.fleet, false).await?;
         use sqlx::Connection;
         let mut tx = store.db.begin().await?;
@@ -163,7 +186,7 @@ impl Report {
                 }
                 let rate = prices
                     .as_ref()
-                    .and_then(|b| b.rate(fact.agent, fact.model, fact.at));
+                    .and_then(|b| b.rate(fact.agent, fact.model, fact.provider, fact.at));
                 groups
                     .entry((day, fact.agent.name(), fact.model.name()))
                     .or_default()
@@ -205,8 +228,6 @@ impl Report {
         match self.format {
             Format::Json => {
                 let rows:Vec<_>=groups.into_iter().map(|((date,agent,model),v)|serde_json::json!({"date":date,"agent":agent,"model":model,"usage":v})).collect();
-                let shared =
-                    self.fleet || self.storage.postgres_file.is_some() && !self.storage.hybrid;
                 let mut report = serde_json::json!({
                     "unit":"token",
                     "pricing_version":prices.as_ref().map(|b|b.version),
@@ -236,6 +257,16 @@ impl Report {
                     "provenance":"derived_from_observations",
                     "coverage":if conflicts>0||coverage.1>0||coverage.2>0||bounded&&unknown_time>0{"partial"}else{"selected_inputs"},
                 });
+                if let Some(statement) = statement {
+                    let comparable = total.unpriced_tokens == 0
+                        && conflicts == 0
+                        && unknown_time == 0
+                        && coverage.1 == 0
+                        && coverage.2 == 0
+                        && deleted == 0;
+                    report["financial"] =
+                        statement.compare(total.estimated_nano_usd.filter(|_| comparable))?;
+                }
                 if explain {
                     report["sample"] = serde_json::Value::Array(sample);
                 }

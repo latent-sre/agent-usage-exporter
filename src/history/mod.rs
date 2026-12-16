@@ -8,6 +8,7 @@ pub use demo::demo;
 mod recovery;
 pub use recovery::{Backup, Migrate, Retention};
 mod report;
+mod statement;
 mod store;
 use crate::{
     Result,
