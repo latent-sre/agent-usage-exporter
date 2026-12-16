@@ -76,7 +76,9 @@ Use the [private candidate procedure](docs/release.md#maintainer-procedure) for 
 
 ### Maintainer setup
 
-The main branch requires pull requests with resolved discussions. A solo maintainer can merge without a second approver. GitHub allows merges while checks are pending or failing because the required status check list is empty. Review the results before merging. Keep action references pinned to full commit hashes.
+Only the repository owner can update `main` through a pull request. A separate ruleset requires resolved conversations, an up-to-date branch, one approving review, approval of the last reviewable push by someone else, and both GitHub Actions jobs (`Verify and package` and `Native Linux arm64 package`). New commits dismiss stale approvals. Draft checks alone cannot satisfy the merge gate. Keep action references pinned to full commit hashes.
+
+For assisted changes, use `agentic-sre-dev` for contribution branches and PRs. The human maintainer uses `latent-sre` to review and merge. The [ownership file](.github/CODEOWNERS) covers the whole repository, including workflows and itself, once present on the base branch. Keep the owner session separate from the contributor environment. GitHub evaluates the authenticated account and cannot distinguish a person from a tool using the same credentials. An owner-authored PR cannot receive its own approval.
 
 ## Adding a provider
 
