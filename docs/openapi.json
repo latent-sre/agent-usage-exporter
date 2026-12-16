@@ -64,6 +64,7 @@
             "source": {"const": "operator_statement"},
             "unresolved_baselines": {"type": "integer", "minimum": 0},
             "disputed_or_undated_suppressions": {"type": "integer", "minimum": 0},
+            "all_scans_complete": {"type": "boolean"},
             "unsettled_usage": {"type": "boolean"},
             "scanner_evidence_available": {"type": "boolean"},
             "charges_nano_usd": {"type": ["integer","null"]},

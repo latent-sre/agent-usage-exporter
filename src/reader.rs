@@ -129,7 +129,8 @@ pub(crate) struct Batch {
     pub(crate) activity: Vec<(Activity, Key, bool)>,
     pub(crate) version: Option<String>,
     pub(crate) quotas: Vec<(quota::Reading, bool)>,
-    new_generation: bool,
+    pub(crate) new_generation: bool,
+    pub(crate) unread: bool,
     quota_invalid: Vec<(&'static str, bool)>,
     pub(crate) token_seen: bool,
     pub(crate) baselines: u64,
@@ -311,6 +312,7 @@ impl Source {
         let boundary = *self.baseline.get_or_insert(m.len());
         let len = (m.len() - c.offset).min((LIMIT + 1) as u64) as usize;
         if len == 0 {
+            batch.unread = c.skip;
             return Ok((c, batch, true));
         }
         file.seek(SeekFrom::Start(c.offset))?;
@@ -424,6 +426,9 @@ impl Source {
         if consumed > 0 {
             c.guard = guard(&mut file, c.offset, secret)?;
         }
+        // A poll may be caught up while a final row is missing its newline.
+        // History needs the stronger condition for financial comparisons.
+        batch.unread = c.skip || c.offset < m.len();
         let caught_up = c.offset == m.len()
             || (!batch.new_session && len <= LIMIT && batch.rows < BATCH as u64);
         Ok((c, batch, caught_up))

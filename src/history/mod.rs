@@ -158,8 +158,19 @@ impl Exclusions {
             + self.accepted
     }
 }
+#[derive(Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+enum ScanState {
+    #[default]
+    Unknown,
+    Unread,
+    Lost,
+    Complete,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Checkpoint {
+    #[serde(default)]
+    scan: ScanState,
     #[serde(flatten)]
     cursor: reader::Cursor,
     #[serde(default)]
@@ -298,6 +309,7 @@ impl Import {
                     &source.id(),
                 ],
             ));
+            let mut scan_state = ScanState::Unknown;
             let mut counts = Exclusions::default();
             let mut prefixes = Vec::new();
             let mut unsettled = None;
@@ -311,6 +323,7 @@ impl Import {
                 .await?;
                 if let Some(c) = cursor {
                     let saved: Checkpoint = serde_json::from_str(&c)?;
+                    scan_state = saved.scan;
                     counts = saved.counts;
                     prefixes = saved.prefixes;
                     unsettled = saved.unsettled.or_else(|| {
@@ -406,7 +419,27 @@ impl Import {
                     counts.outside_attribution_window += held;
                     ambiguous += held;
                 }
-                if batch.rows == 0 && done {
+                // Persist a tail even if this pass saw no complete rows.
+                // Replacement or truncation cannot prove that an earlier
+                // pending JSONL observation was consumed by the new file.
+                let next = if scan_state == ScanState::Lost
+                    || (scan_state == ScanState::Unread
+                        && agent != Agent::Opencode
+                        && (batch.new_generation || (batch.rows == 0 && done && !batch.unread)))
+                {
+                    ScanState::Lost
+                } else if !done || batch.unread {
+                    ScanState::Unread
+                } else {
+                    ScanState::Complete
+                };
+                if batch.rows == 0
+                    && done
+                    && (next == scan_state
+                        || (scan_state == ScanState::Unknown
+                            && next == ScanState::Complete
+                            && counts.rows() == 0))
+                {
                     // SQLx queues an implicit rollback on drop. A following
                     // open can race the SQLite worker even after our file
                     // lock is released. Complete the empty transaction here.
@@ -482,7 +515,9 @@ impl Import {
                             .into_iter()
                             .take(16usize.saturating_sub(prefixes.len())),
                     );
+                    scan_state = next;
                     let checkpoint = Checkpoint {
+                        scan: scan_state,
                         prefixes: prefixes.clone(),
                         unsettled: unsettled.clone(),
                         cursor: cursor.clone(),

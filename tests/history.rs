@@ -1772,6 +1772,30 @@ entries=[{{id="a",kind="charge",nano_usd=0}},{{id="b",kind="subscription",nano_u
             "{missing}"
         );
         if missing == "none" {
+            // A complete JSON value is still pending without the newline.
+            // Exercise both a new zero-row pass and an existing cursor.
+            let mut extra = row.clone();
+            extra["requestId"] = json!("tail");
+            extra["message"]["usage"]["output_tokens"] = json!(20);
+            for file in ["one", "new"] {
+                let mut source = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(root.join(file))
+                    .unwrap();
+                use std::io::Write;
+                write!(source, "{extra}").unwrap();
+                for _ in 0..2 {
+                    assert_eq!(run(root, &scope, &["import", "--claude", file])["rows"], 0);
+                    assert!(report()["financial"]["estimate_minus_net_nano_usd"].is_null());
+                }
+                writeln!(source).unwrap();
+                assert_eq!(run(root, &scope, &["import", "--claude", file])["rows"], 1);
+                assert_eq!(
+                    report()["financial"]["estimate_minus_net_nano_usd"],
+                    1250000
+                );
+            }
             // Neither order of competing dates can establish that the
             // request is safely outside the billed interval.
             for (n, first) in [None, Some("2026-04-01T00:00:00Z")].into_iter().enumerate() {
@@ -1785,7 +1809,7 @@ entries=[{{id="a",kind="charge",nano_usd=0}},{{id="b",kind="subscription",nano_u
                 fs::write(root.join(&name), format!("{one}\n{two}\n")).unwrap();
                 run(root, &scope, &["import", "--claude", &name]);
                 let disputed = report();
-                assert_eq!(disputed["total"]["tokens"], 80);
+                assert_eq!(disputed["total"]["tokens"], 100);
                 assert_eq!(disputed["conflicts"], 0);
                 assert_eq!(
                     disputed["financial"]["disputed_or_undated_suppressions"],
