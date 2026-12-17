@@ -543,7 +543,23 @@ async fn late_provider_fills_a_missing_original_once() {
             "--apply",
         ],
     );
+    // A mismatched late copy must never become an accepted original,
+    // including when its provider arrives separately.
+    sqlx::query("UPDATE session_message SET data=json_set(data,'$.tokens.output',51)")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    run(root, &[], IMPORT);
     sqlx::query("UPDATE session_message SET data=json_set(data,'$.model.providerID','openai')")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    run(root, &[], IMPORT);
+    assert_eq!(
+        run(root, &[], &["report"])["by_provider"],
+        json!({"missing":1090})
+    );
+    sqlx::query("UPDATE session_message SET data=json_set(data,'$.tokens.output',50,'$.model.providerID','openai')")
         .execute(&mut db)
         .await
         .unwrap();

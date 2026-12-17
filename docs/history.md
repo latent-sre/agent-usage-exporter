@@ -99,7 +99,7 @@ Use an opaque 1–32 character account alias with ASCII letters, digits, undersc
 
 Run `report --assignments current.toml --preview-assignments candidate.toml`. The main groups use the current file. The preview gives signed token changes by account and billing method. Check unmatched references, conflicts and outside-interval entries in both the preview and `assignment_issues`. Unmatched includes references outside the selected report. Keep the desired file for future runs. CSV and the API reject both flags. The 50-sample explanation limit still applies.
 
-[Upgrade history](#upgrading-history) before writing provider evidence. Since arbitrary route names are discarded, a later allowlist addition requires replaying originals in a separate store to recover the service.
+[Upgrade history](#upgrading-history) before writing provider evidence. A quantity correction retains a keyed reference to the accepted original. Only compatible replays of that observation can update the corrected service. Earlier corrections without this evidence retain their recorded route. Since arbitrary route names are discarded, a later allowlist addition requires replaying originals in a separate store to recover the service.
 
 ## Shared durability
 
