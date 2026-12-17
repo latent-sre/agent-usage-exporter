@@ -4,6 +4,24 @@ Unless dated separately, the synthetic benchmarks below ran on a Linux x86-64 VM
 
 ## v0.2 combined rehearsal
 
+### Cross-PR regression checks
+
+On 2026-12-17 UTC the eight proposed changes were combined locally in numerical order on `61ccd6d`. PRs #23 through #30 used `58bf6b3`, `b12c56d`, `6ace6a0`, `6f683f7`, `bf8efcb`, `4989d50`, `3a76824` and `7697575`. Preserving all merges and preserving only #23 and #26 while squashing the other six produced the same development tree `3838ae0074862e62ba762f0b922006a29a670719`. The [version check](release.md#prepare-the-v02-version) refused the standalone preparation branch. In the disposable combined checkout it changed three files, yielding RC1 tree `12be60e998cd0c20b2b43ac519402682e9338df5`. This record was added afterward.
+
+| Check | Synthetic result |
+| --- | --- |
+| Local verification | 171 regular Rust tests, 25 PostgreSQL 18.7 tests and 20 packaging tests passed. Formatting, Clippy, rustdoc, shell, workflow, license and dependency checks passed |
+| Financial coverage | A sparse snapshot with 40 input and 10 output initially withheld the comparison. An independent copy proved 50 tokens worth 60 nanodollars. A single unchanged counter could not establish zero. A compatible earlier baseline widened the interval in both correction orders without changing the corrected 60 tokens |
+| OpenCode evidence | Reopening an assistant ID 200 ms later left usage unsettled. A completion one millisecond before creation was rejected. An excluded February step allowed a March comparison while an excluded March–April crossing withheld it |
+| Quota | A missing or invalid Go snapshot made readiness return 503. Restoration returned 200. Normal expiry preserved readiness. Forecast preflight rejected missing feeds and overlapping directories. Contradictory readings in either order supplied no backtest evidence. Equal rates of 15 percentage points per hour produced no warning |
+| Installation | All 20 packaging tests also passed against simulated RC2 and RC10 version files. The separate consumer rejected a valid signature over only `VERSION`. Fourteen additional signed inventories exercised each single omission, a duplicate, a duplicate hiding an omission and a rename. All failed before extraction |
+| Packaging | All 171 Linux amd64 musl tests passed. The static amd64 executable was 17,238,968 bytes and arm64 was 14,813,392 bytes. Each matched its Docker layer. After the fingerprint and eleven-file inventory checks, both extracted demos returned 32 events and 33,511 tokens. Local arm64 used QEMU |
+| Cross-PR checks | Chromium and Firefox read an actual authenticated empty March report from the combined exporter. Costs showed $0.00 and a −$20.00 difference, then Unknown on a narrower empty selection and $0.00 after reset. Pricing only OpenAI left all 1,090 disputed tokens unpriced and withheld the difference in both import orders |
+| Replay | Raw Prometheus samples, Prometheus through Alloy, Grafana queries and decoded OTLP HTTP and gRPC agreed. Replay added zero live usage. One offline OpenCode completion recovered 1,080 with zero live, followed by 1,080 live on the next completion. PostgreSQL and hybrid replay each preserved 2,240 tokens |
+| Recovery and capacity | The 600 completions after the scan sentinel reached 30,000 output tokens in 967 ms and finished the outage exercise at 30,100. The v0.1 RC1 upgrade counted 1,105 fresh Claude tokens once. Hitting the 4 MiB forecast cap dropped recorder health at all five destinations while quota continued updating. A 1.7 s ledger lock withheld the comparison but returned the 80 tokens |
+
+The earlier combined tree `9e3b9eb98169f9aeef1d7a898f588468df241a41` preceded the added unchanged-counter cases. All inputs were synthetic. These local checks used disposable keys. Repeat qualification on the approved main revision before any release.
+
 ### Standards and roadmap follow-up
 
 On 2026-12-17 UTC, an isolated rehearsal combined PRs #23 through #30 at `58bf6b3`, `8245110`, `1cae447`, `b126003`, `b7b1c8c`, `ec29006`, `6a42a30`, `f85054d` on `61ccd6d`. The development tree was `3249110cbcf7555ed22d707d7cf7ce1b13b62c70`. The [preparation step](release.md#prepare-the-v02-version) changed only the three version files in the disposable checkout. The resulting RC1 tree was `c3bd103afe93298cc3655fef357c61f1cafee32f`. At rehearsal time both main and the preparation PR retained the development version. These measurements describe proposed code only. Recheck the approved main revision before any release.
