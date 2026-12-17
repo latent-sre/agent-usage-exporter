@@ -350,6 +350,17 @@ class Candidate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing candidate"):
                 prepare_candidate.prepare(root, apply=True)
             self.assertEqual(before, (root / "Cargo.toml").read_bytes())
+            for path in prepare_candidate.FEATURES:
+                marker = root / path
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.touch()
+            prepare_candidate.prepare(root, apply=False)
+            self.assertEqual(before, (root / "Cargo.toml").read_bytes())
+            prepare_candidate.prepare(root, apply=True)
+            for name in prepare_candidate.INPUTS:
+                self.assertIn('"0.2.0-rc.1"', (root / name).read_text())
+            with self.assertRaisesRegex(ValueError, "unexpected version"):
+                prepare_candidate.prepare(root, apply=True)
 
     def test_signature_requires_exact_manifest_and_trusted_key(self):
         with tempfile.TemporaryDirectory() as tmp:

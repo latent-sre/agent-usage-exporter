@@ -37,6 +37,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.apply and rc.output("git", "status", "--porcelain", "--untracked-files=no"):
         parser.error("start with a clean branch")
+    tracked = rc.output("git", "ls-files", "-z", "--", *FEATURES).decode().split("\0")
+    if set(FEATURES).difference(tracked):
+        parser.error("missing candidate components in the Git index")
     try:
         prepare(rc.ROOT, apply=args.apply)
     except ValueError as error:
