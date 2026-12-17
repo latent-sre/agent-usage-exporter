@@ -74,11 +74,19 @@ def trial(binary, root):
             # More than the 512-entry pending set. The fallback must revisit
             # the overflow even if every row keeps the same primary key.
             batch(4096, 600, False)
-            time.sleep(1.5)
+            # SQLite assigns the sentinel a rowid after every pending row.
+            # Only complete them once this distinct input reaches the scrape.
+            now = time.time_ns() // 1_000_000
+            sentinel = fixture.message(now, now, route="openrouter")
+            sentinel["tokens"] = dict(input=1, output=0, reasoning=0, cache=dict(read=0, write=0))
+            db.execute(fixture.INSERT, ("sentinel", "other", 4696, now, now, json.dumps(sentinel)))
+            db.commit()
+            wait(url, 'ai_provider_tokens_total{agent="opencode",model="gpt-5",'
+                      'provider="openrouter",type="input"} 1')
             wait(url, output + "0")
             completed = time.time_ns() // 1_000_000
             db.execute("UPDATE session_message SET data=json_set(data,'$.time.completed',?), "
-                       "time_updated=? WHERE seq>=4096", (completed, completed))
+                       "time_updated=? WHERE seq>=4096 AND seq<4696", (completed, completed))
             db.commit()
             commit = time.monotonic()
             wait(url, output + "30000")
@@ -87,12 +95,12 @@ def trial(binary, root):
             # existing writer can still commit using the open descriptors.
             directory.rename(root / "away")
             wait(url, up + "0")
-            batch(4696, 1, True)
+            batch(4697, 1, True)
             wait(url, output + "30000")
             (root / "away").rename(directory)
             wait(url, up + "1")
             wait(url, output + "30050")
-            batch(4697, 1, True)
+            batch(4698, 1, True)
             wait(url, output + "30100")
             print("Outage recovered once. Peak KiB", resource(proc).peak_kib)
         finally:

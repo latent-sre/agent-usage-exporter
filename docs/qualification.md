@@ -217,3 +217,9 @@ Both x86-64 musl builds used Rust 1.100.1 and the same isolated test. Each sampl
 | Earlier combined tree `ef07b195` | 340, 330, 331 | 634, 641, 642 | 13,648, 13,760, 13,952 | 1, 0, 1 |
 
 Linux read character counts held steady. Median completion differed by 3 ms, within the observed spread. This tests the whole service with both builds. The [standalone parser trial](../trials/parser-comparison/README.md#opencode-live-reader) covers a different workload.
+
+### Verify pending overflow
+
+The earlier timings used a fixed wait before completing the 600 rows. They demonstrate the final counts but cannot establish that the reader first saw every row unfinished. On 2026-12-17 UTC an isolated Linux amd64 test of the optimized reader at `1cae447` waited for a distinct OpenRouter input token inserted after the unfinished rows. That sample proves the ordered scan reached the end before the updates. The sentinel contributed zero output. The 600 completions produced 30,000 output tokens in 938 ms from commit, followed by 30,050 and 30,100 after the outage.
+
+A disposable build delayed the first new scan by two seconds and disabled overflow rescanning. The earlier exercise passed that broken build. With the sentinel the same build timed out waiting for 30,000, as expected.
