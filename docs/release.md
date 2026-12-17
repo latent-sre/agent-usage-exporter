@@ -37,7 +37,12 @@ test "$(printf '%s\n' "$actual" | awk '{print $2}')" = "$EXPECTED_FINGERPRINT"
 gh release download v0.2.0-rc.1 --repo latent-sre/agent-usage-exporter
 ssh-keygen -Y verify -f "$SIGNERS" -I release -n agent-usage-exporter-release \
   -s SHA256SUMS.sig < SHA256SUMS
-sha256sum --strict --check SHA256SUMS
+# Recompute all eleven required checksums, including both archives on each platform.
+sums=$(sha256sum IMAGE REVISION VERSION \
+  ai-exporter-linux-amd64.docker.tar ai-exporter-linux-amd64.tar.gz \
+  ai-exporter-linux-arm64.docker.tar ai-exporter-linux-arm64.tar.gz \
+  amd64-provenance.json amd64-sbom.cdx.json arm64-provenance.json arm64-sbom.cdx.json)
+printf '%s\n' "$sums" | cmp - SHA256SUMS
 test "$(cat VERSION)" = 0.2.0-rc.1
 cat REVISION IMAGE
 ```
@@ -152,4 +157,4 @@ On a clean candidate checkout with the tools in [Contributing](../CONTRIBUTING.m
 python3 -B packaging/rehearse.py
 ```
 
-The [rehearsal](../packaging/rehearse.py) checks local provenance and checksums, assembles the two Docker archives into a local OCI index, then creates a disposable signing identity in temporary storage. The rehearsal signs the same manifest with two disposable keys and removes both private keys. A separate consumer process in a new directory receives the simulated fingerprint on standard input and constructs its own allowed-signers file. It verifies the approved signature, rejects both a changed manifest and a valid signature by the substitute key, checks every asset and runs both extracted demos. It creates no tags or releases and needs no registry or owner login. It cannot establish trust in a production release key or verify a tag workflow. For the actual candidate, follow the [maintainer procedure](#maintainer-procedure) with a dedicated release key and independently distributed fingerprint.
+The [rehearsal](../packaging/rehearse.py) checks local provenance and checksums, assembles the two Docker archives into a local OCI index, then creates a disposable signing identity in temporary storage. The rehearsal signs the same manifest with two disposable keys and removes both private keys. A separate consumer process in a new directory receives the simulated fingerprint on standard input and constructs its own allowed-signers file. It verifies the approved signature, rejects both a changed manifest and a valid signature by the substitute key, recomputes the entire eleven-file manifest from the expected names and runs both extracted demos only after an exact match. It creates no tags or releases and needs no registry or owner login. It cannot establish trust in a production release key or verify a tag workflow. For the actual candidate, follow the [maintainer procedure](#maintainer-procedure) with a dedicated release key and independently distributed fingerprint.

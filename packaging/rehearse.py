@@ -70,7 +70,17 @@ def consume(work, revision, digest, expected):
         result = subprocess.run(command, input=data, capture_output=True)
         rc.require(result.returncode != 0, reason + " accepted")
         print("Rejected", reason)
-    subprocess.run(["sha256sum", "--strict", "--check", "SHA256SUMS"], cwd=assets, check=True)
+    # Recompute the complete inventory independently. Checking a manifest
+    # with --check alone silently skips every file the signer omitted.
+    names = {"IMAGE", "REVISION", "VERSION"}
+    for arch in ("amd64", "arm64"):
+        names.update((f"ai-exporter-linux-{arch}.tar.gz", f"ai-exporter-linux-{arch}.docker.tar",
+                      f"{arch}-sbom.cdx.json", f"{arch}-provenance.json"))
+    rc.require({p.name for p in assets.iterdir()} == names | {"SHA256SUMS"}
+               and all(p.is_file() and not p.is_symlink() for p in assets.iterdir()),
+               "unexpected release files")
+    inventory = subprocess.check_output(["sha256sum", *sorted(names)], cwd=assets)
+    rc.require(inventory == manifest, "signed inventory mismatch")
     for name, expected in {"VERSION": rc.VERSION, "REVISION": revision,
                            "IMAGE": f"{rc.REGISTRY}@{digest}"}.items():
         rc.require((assets / name).read_text().strip() == expected, "unexpected release metadata")
