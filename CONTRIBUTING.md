@@ -10,7 +10,7 @@ Unless you explicitly state otherwise, contributions intentionally submitted for
 
 ## Branches and pull requests
 
-[PR #5](https://github.com/latent-sre/agent-usage-exporter/pull/5) merged the initial private candidate. For each follow-up section, start a separate short-lived branch from the latest remote `main`. Keep `main` releasable, preserve other contributors’ commits and avoid force pushes. Use a descriptive name such as `feat/claude-cache`, `fix/codex-replay`, `ci/static-build` or `docs/quickstart`.
+[PR #5](https://github.com/latent-sre/agent-usage-exporter/pull/5) merged the initial private candidate. Use one short-lived branch from the latest remote `main` for each independently reviewable workflow. Keep related implementation, regression tests, operator instructions and qualification evidence together in a larger PR. Split work when it needs independent review or rollback. Keep `main` releasable, preserve other contributors’ commits and avoid force pushes. Use a descriptive name such as `feat/claude-cache`, `fix/codex-replay`, `ci/static-build` or `docs/quickstart`.
 
 ```sh
 git fetch origin

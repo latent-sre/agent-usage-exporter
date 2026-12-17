@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0-rc.1 (private candidate)
+## [0.2.0-rc.1](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.2.0-rc.1) (private prerelease, 2026-12-17)
 
 This release adds OpenCode to the existing Claude Code, Codex and Antigravity readers. It includes an optional dashboard, local subscription forecasts and comparisons against operator-supplied statements. Linux amd64 and arm64 archives and Docker images are available through the private release process. Apache-2.0 remains unchanged.
 
@@ -22,7 +22,7 @@ This release adds OpenCode to the existing Claude Code, Codex and Antigravity re
 - Record bounded [subscription history](docs/forecast.md) per private profile. Inspect recent pace, sustainable consumption and conditional exhaustion estimates. Sparse or conflicting observations limit forecasts.
 - Use [effective prices and scoped statements](docs/financial.md) to distinguish API estimates, payments, fees and credits. Missing scanner evidence, uncertain pricing and unfinished usage can withhold a comparison. An estimated difference does not establish realized savings.
 
-Verification used synthetic data, including OpenCode 2.5.1 fixtures. Signed-in provider billing and forecast accuracy across real reset windows remain unverified. See the [qualification record](docs/qualification.md#v02-combined-rehearsal).
+Verification used synthetic data, including OpenCode 2.5.1 fixtures. Signed-in provider billing and forecast accuracy across real reset windows remain unverified. See the [published build and rollback checks](docs/qualification.md#private-v020-rc1-release).
 
 ## [0.1.0-rc.1](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.1.0-rc.1) (private prerelease, 2026-12-16)
 

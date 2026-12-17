@@ -24,11 +24,12 @@ OUTPUT = 'ai_tokens_total{agent="claude",model="demo",type="output"} '
 READER = 'ai_collector_up{agent="claude"} '
 
 
-def sandbox(binary, seconds):
+def sandbox(binary, seconds, previous):
     with tempfile.TemporaryDirectory() as folder:
         work = Path(folder)
         for name in ("state", "config", "projects"):
             (work / name).mkdir(mode=0o700)
+        (work / "state" / STATE.name).mkdir(mode=0o700)
         (work / "config/scrape.token").write_text(secrets.token_hex(32))
         (work / "config/exporter.toml").write_text(f'''version = 1
 port = 0
@@ -48,10 +49,11 @@ state_dir = "{STATE}"
             "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
             "--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", "/usr/local",
             "--ro-bind", binary.resolve(), APP, "--ro-bind", Path(__file__).resolve(), "/check.py",
+            *(["--ro-bind", previous.resolve(), "/previous"] if previous else []),
             "--ro-bind", Path(__file__).with_name(UNIT).resolve(), f"/etc/systemd/system/{UNIT}",
             "--ro-bind", work / "roots.conf", f"/etc/systemd/system/{INSTANCE}.d/roots.conf",
             "--bind", work / "config", "/setup", "--ro-bind", work / "config", CONFIG,
-            "--bind", work / "state", STATE,
+            "--bind", work / "state", STATE.parent,
             "--ro-bind", work / "projects", ROOT, "--bind", work / "projects", "/producer",
             "/usr/bin/python3", "/check.py", "--inside", "--offline-seconds", str(seconds)
         ], check=True)
@@ -95,8 +97,8 @@ def measure(pid, label, start):
 
 
 @contextmanager
-def serve():
-    proc = subprocess.Popen([APP, "serve", "--config", CONFIG / "exporter.toml"],
+def serve(binary=APP, recovered=None):
+    proc = subprocess.Popen([binary, "serve", "--config", CONFIG / "exporter.toml"],
                             stdout=subprocess.PIPE, text=True)
     try:
         url = proc.stdout.readline().strip()
@@ -119,13 +121,15 @@ def serve():
             while time.monotonic() < deadline:
                 lines = get("/metrics", auth=True)
                 totals = [int(line.split()[-1]) for line in lines if line.startswith(OUTPUT)]
-                if (READER + str(int(ready)) in lines and (totals or [0]) == [amount]
-                        and 'ai_collector_files_tracked{agent="claude"} 375' in lines):
+                if (READER + str(int(ready)) in lines and totals == [amount]
+                        and 'ai_collector_files_tracked{agent="claude"} 375' in lines
+                        and (recovered is None or
+                             f'ai_recovered_tokens_total{{agent="claude"}} {recovered}' in lines)):
                     get("/healthz")
                     get("/readyz", 200 if ready else 503)
                     return
                 time.sleep(0.1)
-            raise RuntimeError(f"Failed to reach ready={ready}, expected output {amount}")
+            raise RuntimeError(f"Failed to reach ready={ready}, output={amount}, recovered={recovered}")
 
         get("/metrics", 401)
         wait(True, 0)
@@ -142,8 +146,8 @@ def serve():
         proc.stdout.close()
 
 
-def cli(*args):
-    result = subprocess.run([APP, *args], cwd="/setup", text=True,
+def cli(*args, binary=APP):
+    result = subprocess.run([binary, *args], cwd="/setup", text=True,
                             capture_output=True, timeout=15, check=True)
     assert str(HOME) not in result.stdout + result.stderr
     return result.stdout
@@ -158,14 +162,21 @@ def exercise(seconds):
     config = CONFIG / "exporter.toml"
     assert os.statvfs(CONFIG).f_flag & os.ST_RDONLY
     original = config.read_bytes()
-    report = cli("discover", "--defaults")
+    upgrade = Path("/previous").is_file()
+    first = "/previous" if upgrade else APP
+    if upgrade:
+        old, new = (cli("--version", binary=b).strip() for b in (first, APP))
+        if old == new:
+            raise RuntimeError("Choose two different exporter versions for the upgrade check")
+        print(f"Testing {old} to {new}", flush=True)
+    report = cli("discover", "--defaults", binary=first)
     assert "claude status=found files=375" in report and report.count("status=missing") == 2
-    cli("configure", "claude", "--watch")
+    cli("configure", "claude", "--watch", binary=first)
     assert config.read_bytes() == original
-    cli("configure", "claude", "--watch", "--apply")
+    cli("configure", "claude", "--watch", "--apply", binary=first)
     assert "claude root readable=true files=375" in cli("doctor")
     source = producer / "0.jsonl"
-    with serve() as (proc, wait):
+    with serve(first) as (proc, wait):
         start = usage(proc.pid)
         time.sleep(5)
         measure(proc.pid, "Idle", start)
@@ -185,15 +196,32 @@ def exercise(seconds):
         wait(True, 80)
         proc.kill()
         proc.wait(timeout=5)
+    if upgrade:
+        # The writer has exited. Preserve the entire checkpoint, including
+        # any SQLite sidecars, and keep the watched file at the same inode.
+        snapshot = STATE.with_name("before-upgrade")
+        shutil.copytree(STATE, snapshot)
+        installed = config.read_bytes()
     with source.open("a") as out:
         out.write(row("offline"))
-    with serve() as (proc, wait):
+    with serve(recovered=80 if upgrade else None) as (proc, wait):
         start = usage(proc.pid)
         with source.open("a") as out:
             out.writelines(row(1000 + i) for i in range(256))
         wait(True, 256 * 80)
         measure(proc.pid, "Burst", start)
-    cli("configure", "claude", "--rollback", "--apply")
+    if upgrade:
+        assert config.read_bytes() == installed
+        STATE.rename(STATE.with_name("after-upgrade"))
+        snapshot.rename(STATE)
+        # The restored checkpoint predates both the offline row and burst.
+        # They can be recovered again, but neither may become live usage.
+        with serve(first, recovered=(1 + 256) * 80) as (_, wait):
+            with source.open("a") as out:
+                out.write(row("after-rollback") * 2)
+            wait(True, 80)
+        print("Upgrade recovered 80. Rollback recovered 20560 with zero live, then +80 once.")
+    cli("configure", "claude", "--rollback", "--apply", binary=first)
     assert config.read_bytes() == original
     print("Read-only discovery, preview, source recovery +80 once, restart baseline 0, "
           "new burst +20480 and exact config rollback passed.")
@@ -202,6 +230,8 @@ def exercise(seconds):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, default=Path("target/release/agent-usage-exporter"))
+    parser.add_argument("--upgrade-from", type=Path,
+                        help="previous verified binary for a stopped checkpoint upgrade and rollback")
     parser.add_argument("--offline-seconds", type=int, default=5)
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -211,4 +241,4 @@ if __name__ == "__main__":
     if args.inside:
         exercise(args.offline_seconds)
     else:
-        sandbox(args.binary, args.offline_seconds)
+        sandbox(args.binary, args.offline_seconds, args.upgrade_from)

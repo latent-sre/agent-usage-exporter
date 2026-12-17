@@ -17,6 +17,26 @@ The [exercise](check.py) verifies the unit and boot-target links in temporary st
 
 The probe prints CPU as a share of one core, process peak RSS and Linux `rchar`/`wchar` deltas for idle, outage and burst windows. The byte counts include socket and other system calls. Timing includes polling. The process runs directly under the harness. Actual system-manager sandboxing, logout and reboot require the host checks below.
 
+## Rehearse an upgrade and rollback
+
+Run the exercise from a current checkout on Linux with the same prerequisites as above. Extract the [verified archives](../../docs/release.md#run-the-verified-files) for the current and replacement versions in separate private directories. Set `old` and `new` to their absolute executable paths. For example, with both releases extracted under a private `releases` directory in your home directory, run
+
+```sh
+old="$HOME/releases/v0.1.0-rc.1/agent-usage-exporter"
+new="$HOME/releases/v0.2.0-rc.1/agent-usage-exporter"
+python3 examples/systemd/check.py --upgrade-from "$old" --binary "$new" --offline-seconds 1
+```
+
+The exercise requires two different versions. It runs each writer separately with the same read-only synthetic watch root and private settings. Your installed service and actual provider files stay outside the sandbox.
+
+| Phase | What the exercise checks |
+| --- | --- |
+| Previous binary | Establish the 375-file baseline, lose access, recover one 80-token increment from duplicate rows and stop the process. Copy the complete stopped checkpoint including any SQLite sidecars. |
+| Candidate | Append 80 while offline. Expect 80 recovered, zero live and then 20,480 live from 256 fresh rows. Stop the candidate and preserve its state separately. |
+| Restored binary | Restore the previous checkpoint to its original path. Expect 20,560 recovered and zero live. Append the same new 80-token request twice and expect a single increment. Verify the original configuration after rollback. |
+
+**Recovery counters can overlap after a rollback.** The restored checkpoint predates the offline append and the entire burst. Its recovery total includes work that the candidate already saw. Keep recovery separate from live counters and reconcile historical usage with the [ledger](../../docs/history.md). This trial covers live checkpoints. Database upgrades and hybrid delivery have [different rollback requirements](../../docs/history.md#upgrading-history).
+
 ## Measured behavior
 
 On 2026-12-12 the Linux amd64 release binary from `55e6d06` watched 375 synthetic files at one-second intervals. One run under systemd 259 tools and Bubblewrap measured 0.80% of one core over five idle seconds, with 248,120 bytes read and 32 written. During 180 seconds without source access it measured 0.17%, zero bytes read and 3,770 written. The highest sampled peak RSS was 14,712 KiB. Recovery credited one +80 and the forced restart produced no live spike. The +20,480 burst appeared within 1.01 seconds, including polling. These short samples are workload-specific, with CPU resolution limited to clock ticks.

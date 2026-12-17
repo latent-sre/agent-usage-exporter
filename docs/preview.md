@@ -1,6 +1,6 @@
 # Local live exporter
 
-This development build targets Linux and an isolated single-user environment. It reads selected regular JSONL files or explicitly configured directories. Start with synthetic data. Select private inputs only with permission and after checking access controls. The exporter never searches the home directory by default, logs into a provider or changes provider settings.
+The [private v0.2 candidate](release.md) targets Linux and an isolated single-user environment. It reads selected JSONL files, configured watch roots or a selected OpenCode SQLite database. Start with synthetic data. Select private inputs only with permission and after checking access controls. The exporter never searches the home directory by default, logs into a provider or changes provider settings.
 
 ## Try one increment
 
@@ -61,7 +61,7 @@ The discovery report includes absent agents and can succeed even with no matches
 
 ## OpenCode live input
 
-Use a v0.2 development build on Linux. The [OpenCode 2.5.1 trial](../trials/parser-comparison/README.md#opencode-live-reader) used synthetic records in a database created by the CLI. To try the [disposable Grafana example](../examples/README.md#opencode-and-codex), no personal database or login is needed.
+Use the v0.2 candidate on Linux. The [OpenCode 2.5.1 trial](../trials/parser-comparison/README.md#opencode-live-reader) used synthetic records in a database created by the CLI. To try the [disposable Grafana example](../examples/README.md#opencode-and-codex), no personal database or login is needed.
 
 For an authorized local installation, locate the database with [`opencode debug paths db`](https://opencode.ai/docs/cli/). Keep the result private. In a new private directory, provide the selected absolute filename as `OPENCODE_FILE` and run the following with the development executable on PATH.
 
@@ -284,7 +284,7 @@ For continuous file collection with a home directory available at boot, follow t
 
 The [user unit](../examples/systemd/ai-exporter-user.service) expects a binary under `~/.local/bin` and private TOML under `~/.config/ai-exporter`. Select only the necessary read-only files. The [system unit](../examples/systemd/ai-exporter.service) uses a dedicated service account with no home access. It suits loopback OTLP reception. The system config and token files must be owned by the service user with mode 0600. Set `state_dir = "/var/lib/ai-exporter"` in that config. For either unit, protect the scrape port, disable core dumps and check `doctor` as the intended user first.
 
-For a private upgrade, compare `REVISION` and verify the checksums in the [artifact directory](../CONTRIBUTING.md#verification-and-private-delivery). Test the new binary with a copy of the configuration and synthetic inputs in an isolated environment. Stop the old process before copying its whole private state directory. Keep the old executable and its matching state, key and configuration together. Start only one writer on a given state directory. Recheck readiness, fresh increments and both destinations. Roll back the complete saved set if any check fails. A restored live checkpoint establishes a fresh baseline. Review offline history for any missed interval. Do not restore a disconnected replica without reconciling outstanding revisions and deletions.
+Start with a [two-version rehearsal](../examples/systemd/README.md#rehearse-an-upgrade-and-rollback) using synthetic files. For a private upgrade, compare `REVISION` and verify the checksums in the [artifact directory](../CONTRIBUTING.md#verification-and-private-delivery). Test the new binary with a copy of the configuration and synthetic inputs in an isolated environment. Stop the old process before copying its whole private state directory. Keep the old executable and its matching state, key and configuration together. Start only one writer on a given state directory. Recheck readiness, fresh increments and both destinations. Roll back the complete saved set if any check fails. A restored live checkpoint establishes a fresh baseline. Review offline history for any missed interval. Do not restore a disconnected replica without reconciling outstanding revisions and deletions.
 
 ## Preview and roll back a passive integration
 
