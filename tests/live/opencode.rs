@@ -232,7 +232,7 @@ async fn unsupported_and_replaced_source_do_not_block_claude() {
 }
 
 #[tokio::test]
-async fn idle_wal_reopens_for_new_work_without_creating_sidecars() {
+async fn closed_snapshot_and_overlapping_wal_writes_are_credited_once() {
     let dir = tempdir().unwrap();
     let file = dir.path().join(SOURCE);
     let writer = database(&file).await;
@@ -246,13 +246,36 @@ async fn idle_wal_reopens_for_new_work_without_creating_sidecars() {
     let server = Server::start(dir.path(), &["--opencode-db", SOURCE]);
     server.expect(&[UP_OC]).await;
     check();
+    // The closed-to-closed transition must fit entirely between polls.
+    // Pause only our disposable exporter and wait for the stop to take effect.
+    server.pause();
     let mut writer = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&file))
         .await
         .unwrap();
     row_in(&mut writer, "new", "other", 3000, "openai", Some(millis())).await;
     writer.close().await.unwrap();
+    check();
+    server.resume();
     server.expect(&[&sample("openai", "output", 50)]).await;
+    check();
+
+    // Now force an overlapping WAL read. Only the last writable connection
+    // can clean up its own sidecars, so release the reader first.
+    let mut writer = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&file))
+        .await
+        .unwrap();
+    row_in(
+        &mut writer,
+        "overlap",
+        "other",
+        3000,
+        "openai",
+        Some(millis()),
+    )
+    .await;
+    server.expect(&[&sample("openai", "output", 100)]).await;
     drop(server);
+    writer.close().await.unwrap();
     check();
 }
 

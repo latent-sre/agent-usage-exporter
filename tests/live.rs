@@ -20,6 +20,21 @@ impl Drop for Server {
     }
 }
 impl Server {
+    fn pause(&self) {
+        use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
+        let pid = Pid::from_child(&self.0);
+        kill_process(pid, Signal::STOP).unwrap();
+        let (_, state) = waitpid(Some(pid), WaitOptions::UNTRACED)
+            .unwrap()
+            .expect("child state change");
+        assert!(state.stopped());
+    }
+
+    fn resume(&self) {
+        use rustix::process::{Pid, Signal, kill_process};
+        kill_process(Pid::from_child(&self.0), Signal::CONT).unwrap();
+    }
+
     fn start(dir: &Path, args: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
             .current_dir(dir)
