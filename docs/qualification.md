@@ -210,7 +210,7 @@ During a separate logout on the same boot, the operator user manager stayed stop
 
 ## Private RC1 release
 
-The [v0.1.0-rc.1 prerelease](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.1.0-rc.1) was published on 2026-12-16 UTC. The [tag build](https://github.com/latent-sre/agent-usage-exporter/actions/runs/49702590813) produced the amd64 and arm64 archives from the same approved commit. The [installation instructions](release.md#unsigned-v010-candidates) include the expected revision and registry digest. Signing begins at v0.2.0 RC1.
+The [v0.1.0-rc.1 prerelease](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.1.0-rc.1) was published on 2026-12-16 UTC. The [tag build](https://github.com/latent-sre/agent-usage-exporter/actions/runs/49702590813) produced the amd64 and arm64 archives from the same approved commit. The [installation instructions](release.md#unsigned-private-candidates) include the expected revision and registry digest. Signing begins at v0.2.0 RC1.
 
 The [first upload](https://github.com/latent-sre/agent-usage-exporter/actions/runs/49703677868) stopped at the visibility check. The registry denied anonymous access with HTTP 403 before upload and HTTP 401 afterward. The [recovery fix](https://github.com/latent-sre/agent-usage-exporter/pull/19) accepts only the two observed status and error-code pairs. It preserved the tag, all 12 draft assets and the image. The [successful promotion and consumption checks](https://github.com/latent-sre/agent-usage-exporter/actions/runs/49706173589) verified the published index digest, denied anonymous access and confirmed authenticated pulls. Separate read-only jobs downloaded the release and ran both the native binary and the image on each architecture. All four demos returned 32 events and 33,511 synthetic tokens.
 
@@ -224,9 +224,9 @@ The packaged amd64 build passed the [synthetic stack](../examples/README.md) wit
 
 A temporary Ed25519 key signed the [release manifest](release.md) for these local builds. Verification passed, including an all-platform OCI copy between local layouts with the digest preserved. The signing tests reject a different key or modified manifest. A local rehearsal using simulated GitHub responses verified all 13 assets and the draft, image and prerelease sequence. No release key, real tag, remote registry write or GitHub release was used.
 
-### Signing deferred until v0.2.0 RC1
+### Earlier v0.2 signing plan, superseded
 
-The signing rehearsal above predates the [candidate signing policy](release.md). On 2026-12-15 UTC, local preparation used both Linux archives from the [verified main build](https://github.com/latent-sre/agent-usage-exporter/actions/runs/49475055149) at `54bea0d` with simulated tag metadata in disposable copies. All 12 unsigned assets passed verification, including the digest of the two-platform OCI index. The [release tests](../packaging/test_prerelease.py) checked unsigned v0.1.0 RC1 and RC2, required signing for v0.2.0 RC1 and RC10, and rejected a damaged unsigned asset before publication. The signed test cases used disposable keys. No tag or release was created.
+The [current policy](release.md) defers signing to v0.3. The following measurements describe the earlier policy. On 2026-12-15 UTC, local preparation used both Linux archives from the [verified main build](https://github.com/latent-sre/agent-usage-exporter/actions/runs/49475055149) at `54bea0d` with simulated tag metadata in disposable copies. All 12 unsigned assets passed verification, including the digest of the two-platform OCI index. The [release tests](../packaging/test_prerelease.py) checked unsigned v0.1.0 RC1 and RC2, required signing for v0.2.0 RC1 and RC10, and rejected a damaged unsigned asset before publication. The signed test cases used disposable keys. No tag or release was created.
 
 ### RC1 installation and checkpoint upgrade
 

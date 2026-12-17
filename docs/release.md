@@ -1,30 +1,28 @@
 # Private release candidates
 
-Agent Usage Exporter targets Linux amd64 and arm64. The first [private release candidate](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.1.0-rc.1) is available for download. See the [changelog](../CHANGELOG.md) and [verification evidence](qualification.md#private-rc1-release).
+Agent Usage Exporter targets Linux amd64 and arm64. See the [private releases](https://github.com/latent-sre/agent-usage-exporter/releases), [changelog](../CHANGELOG.md) and [verification evidence](qualification.md).
 
 ## Install a private candidate
 
-**Signing starts at `v0.2.0-rc.1`.** All private `v0.1.0-rc.N` builds use unsigned SHA-256 manifests. Their checksums detect mismatched or corrupted files. Anyone able to replace both the files and the manifest can change them together. Use the authenticated [private GitHub Releases page](https://github.com/latent-sre/agent-usage-exporter/releases) and check the approved tag commit independently.
+**Dedicated Ed25519 signing starts at `v0.3.0-rc.1`.** Private v0.1.0 and v0.2.0 candidates use unsigned SHA-256 manifests. Checksums detect corruption. Anyone able to replace both an archive and its checksum can change them together. Confirm the approved commit independently and download through authenticated GitHub access.
 
-Choose the version before downloading. In a new directory, download all assets with the authenticated GitHub CLI. Use GNU coreutils and stop on any failure.
+Choose the version and use a new private directory. Run the matching download block and the complete inventory check below in the same shell with GNU coreutils. Stop on any failure.
 
-### Unsigned v0.1.0 candidates
+### Unsigned private candidates
 
-No signing key or trusted signers file is needed. Compare the downloaded RC1 files with the approved revision and two-platform image digest below. Confirm the revision independently before installation.
+After publication, set `version` to the approved candidate without the leading `v`. The earlier v0.1.0-rc.1 [release record](qualification.md#private-rc1-release) includes its revision and image digest.
 
 ```sh
 set -eu
 umask 077
-gh release download v0.1.0-rc.1 --repo latent-sre/agent-usage-exporter
-sha256sum --strict --check SHA256SUMS
-test "$(cat VERSION)" = 0.1.0-rc.1
-test "$(cat REVISION)" = 41b9b9190cc7ecbaceb1de1b05eeacc3ba6b8e21
-test "$(cat IMAGE)" = ghcr.io/latent-sre/agent-usage-exporter@sha256:44edcf06c824d17c4c495f90cb0735a91e78d0ecf35d51f7076b00b654591b9e
+version=0.2.0-rc.1
+printf '%s\n' "$version" | grep -Ex '0\.[12]\.0-rc\.[1-9][0-9]*'
+gh release download "v$version" --repo latent-sre/agent-usage-exporter
 ```
 
-### Signed v0.2.0 candidates
+### Signed v0.3.0 candidates
 
-Before downloading, obtain the dedicated Ed25519 public key from `latent-sre`. Compare its full SHA256 fingerprint **in person or by calling the maintainer on an independently known number**. Do not take the expected fingerprint from the release assets. Set `PUBLIC_KEY` to the protected public key path, `EXPECTED_FINGERPRINT` to the separately confirmed value and `SIGNERS` to a new absolute path in a private directory. No production fingerprint has been issued in this repository. Require [signature verification](https://man.openbsd.org/ssh-keygen#Y) for every v0.2.0 candidate. Stop if the signature is missing or invalid.
+Before downloading, obtain the dedicated Ed25519 public key from `latent-sre`. Compare its full SHA256 fingerprint **in person or by calling the maintainer on an independently known number**. Do not take the expected fingerprint from the release assets. Set `PUBLIC_KEY` to the protected public key path, `EXPECTED_FINGERPRINT` to the separately confirmed value and `SIGNERS` to a new absolute path in a private directory. No production fingerprint has been issued in this repository. Require [signature verification](https://man.openbsd.org/ssh-keygen#Y) for every v0.3.0 candidate. Stop if the signature is missing or invalid.
 
 ```sh
 set -eu
@@ -34,16 +32,25 @@ awk 'NR > 1 || $1 != "ssh-ed25519" {exit 1} END {if (NR != 1) exit 1}' "$PUBLIC_
 actual=$(ssh-keygen -lf "$PUBLIC_KEY" -E sha256)
 test "$(printf '%s\n' "$actual" | awk '{print $2}')" = "$EXPECTED_FINGERPRINT"
 (set -C && printf 'release %s\n' "$(cat "$PUBLIC_KEY")" > "$SIGNERS")
-gh release download v0.2.0-rc.1 --repo latent-sre/agent-usage-exporter
+version=0.3.0-rc.1
+gh release download "v$version" --repo latent-sre/agent-usage-exporter
 ssh-keygen -Y verify -f "$SIGNERS" -I release -n agent-usage-exporter-release \
   -s SHA256SUMS.sig < SHA256SUMS
-# Recompute all eleven required checksums, including both archives on each platform.
+```
+
+### Complete inventory check
+
+For either policy, verify every required file before extracting an archive or pulling an image. Checking only the names listed in a manifest would miss an omitted file.
+
+```sh
 sums=$(sha256sum IMAGE REVISION VERSION \
   ai-exporter-linux-amd64.docker.tar ai-exporter-linux-amd64.tar.gz \
   ai-exporter-linux-arm64.docker.tar ai-exporter-linux-arm64.tar.gz \
   amd64-provenance.json amd64-sbom.cdx.json arm64-provenance.json arm64-sbom.cdx.json)
 printf '%s\n' "$sums" | cmp - SHA256SUMS
-test "$(cat VERSION)" = 0.2.0-rc.1
+test "$(cat VERSION)" = "$version"
+test "$(cat REVISION)" = "$(gh api "repos/latent-sre/agent-usage-exporter/commits/tags/v$version" --jq .sha)"
+grep -Ex 'ghcr\.io/latent-sre/agent-usage-exporter@sha256:[0-9a-f]{64}' IMAGE
 cat REVISION IMAGE
 ```
 
@@ -74,20 +81,20 @@ For an offline install, load the verified `ai-exporter-linux-amd64.docker.tar` a
 
 ## Maintainer procedure
 
-Keep the repository and package private. The read-only [build workflow](../.github/workflows/verify.yml) retains artifacts for 14 days. A separate [Private release workflow](../.github/workflows/private-release.yml) promotes a verified v0.1.0 candidate on an explicit owner dispatch from `main`. A merge or tag alone never publishes a release.
+Keep the repository and package private. The read-only [build workflow](../.github/workflows/verify.yml) retains artifacts for 14 days. A separate [Private release workflow](../.github/workflows/private-release.yml) promotes verified private v0.1.0 and v0.2.0 candidates on an explicit owner dispatch from `main`. A merge or tag alone never publishes a release.
 
-### Owner dispatch for v0.1.0
+### Owner dispatch for unsigned candidates
 
 1. Confirm authorization for the private release and check the version, changelog and successful `main` build. Use a clean checkout. Check the registry first with **Actions → Private release → Run workflow** on `main` and leave the tag run field empty. The equivalent CLI invocation is `gh workflow run private-release.yml --ref main`. Confirm the promotion job ran and passed. This checks access without writing a release or image. Only a successful upload proves write permission.
 2. Push the approved version tag at the exact successful `main` commit. Wait for both native architecture jobs in the **Exporter** tag push run. Use its numeric ID as `RUN`. Rerun the entire build if necessary so both artifacts come from the same attempt.
 3. Prepare the [local verification](#local-verification-and-promotion) without publishing. Inspect the revision, assets and recorded digest. To publish, run `gh workflow run private-release.yml --ref main -f tag_run="$RUN"` or enter the same run ID in the workflow form. Supplying an ID authorizes publication of that verified build.
-4. Confirm both independent download jobs succeed. On native Linux amd64 and arm64 they validate the release checksums and revision, pull GHCR by digest and run both demos. Verify the [consumer download](#unsigned-v010-candidates) with a separate authenticated client.
+4. Confirm both independent download jobs succeed. On native Linux amd64 and arm64 they validate the release checksums and revision, pull GHCR by digest and run both demos. Verify the [consumer download](#unsigned-private-candidates) with a separate authenticated client.
 
 The promotion job uses the repository's [temporary GitHub token](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-in-a-github-actions-workflow) with artifact read, release write and package write permissions. It checks for denied anonymous pulls, checks existing authenticated tags and refuses to replace an image version. It verifies draft asset digests before copying the two-platform OCI index. The remote digest, authenticated registry access, denial of anonymous pulls and private repository visibility must all pass before announcing the prerelease. The download jobs use read-only tokens. No personal package token or signing key is stored in Actions.
 
 On a failure, check for a partial draft or uploaded image before retrying. Do not overwrite a version. A failed consumer check after publication requires review of both destinations. Withdraw faulty releases only with owner approval.
 
-### Recover a private v0.1.0 draft
+### Recover an unsigned private draft
 
 If an upload succeeded but publication stopped, keep the tag and image unchanged. Inspect the draft and the original tag run. Compare the downloaded files with a fresh local assembly. Use the same Skopeo version as the promotion runner. Different versions can encode the OCI index differently. In the RC1 trial, Ubuntu 24.04 Skopeo 1.13.3 reproduced all 12 draft files exactly. A local 1.21.0 development build changed `IMAGE` and its checksum. The native and Docker archives matched in both cases.
 
@@ -101,7 +108,7 @@ Recovery performs no image push or asset upload. It checks that the tag is an an
 
 ### Local verification and promotion
 
-Local verification needs Python 3.11+, Git, GNU coreutils, an authenticated GitHub CLI with asset digest support and Skopeo with OCI index support. Use a new directory outside the checkout. The [promotion tool](../packaging/prerelease.py) also supports local publication for an authorized maintainer. Use the local path for signed candidates starting at v0.2.0 RC1.
+Local verification needs Python 3.11+, Git, GNU coreutils, an authenticated GitHub CLI with asset digest support and Skopeo with OCI index support. Use a new directory outside the checkout. The [promotion tool](../packaging/prerelease.py) also supports local publication for an authorized maintainer. Use the local path for signed candidates starting at v0.3.0 RC1.
 
 For local publication only, check package access **before tagging**. The following read-only checks require the owner account, [package metadata access](https://docs.github.com/en/rest/packages/packages#list-packages-for-the-authenticated-users-namespace) and a [stored Skopeo login](https://github.com/containers/skopeo/blob/main/docs/skopeo-login.1.md) for GHCR. They do not prove write access.
 
@@ -118,13 +125,13 @@ If the metadata check returns 403 for missing scope, the owner can [refresh the 
 2. Use a clean checkout at the current main commit. Create and push the approved version tag at that exact commit. Wait for both architecture jobs in the **tag push** run. Use its numeric run ID as `RUN`. Rerun the whole workflow if necessary to keep both builds on one attempt.
 3. Use Python 3.11+, Git, GNU coreutils, a GitHub CLI with asset digest support and Skopeo with OCI index support. The version in `Cargo.toml` determines which command applies. Use a new directory outside the checkout.
 
-For private v0.1.0 candidates use the following command without signing options.
+For private v0.1.0 and v0.2.0 candidates use the following command without signing options.
 
 ```sh
 python3 -B packaging/prerelease.py "$RUN" "$HOME/rc1-check"
 ```
 
-For v0.2.0 candidates use OpenSSH. Set `KEY` to a dedicated signing key or its agent-backed public key, and `SIGNERS` to the independent trust file. Keep both outside the checkout. Never reuse an infrastructure login key.
+For v0.3.0 candidates use OpenSSH. Set `KEY` to a dedicated signing key or its agent-backed public key, and `SIGNERS` to the independent trust file. Keep both outside the checkout. Never reuse an infrastructure login key.
 
 ```sh
 python3 -B packaging/prerelease.py "$RUN" "$HOME/v0.2-rc1-check" --key "$KEY" --signers "$SIGNERS"
@@ -132,11 +139,11 @@ python3 -B packaging/prerelease.py "$RUN" "$HOME/v0.2-rc1-check" --key "$KEY" --
 
 Inspect `assets/` and run the matching install checks above against it. Both paths verify the repository, tag, workflow, artifact ZIP digests, checksums, revision, target, lock digest and provenance. Both assemble the two tested Docker archives into a multi-platform OCI index without rebuilding. Signed candidates also include a detached signature covering the manifest and its image digest.
 
-4. For an approved local publication, use the package owner account for GitHub CLI with release write and package read permissions, and authenticate Skopeo separately for GHCR package writes. Ensure exclusive control of the version tag and visibility during publication. Repeat the matching preparation command with a new output directory and add `--publish`. Keep both signing options for v0.2.0. This invocation repeats preparation, creates a draft, checks its asset digests, copies the OCI index and verifies the remote digest and private visibility before publishing the GitHub prerelease. It does not set a floating `latest` tag.
+4. For an approved local publication, use the package owner account for GitHub CLI with release write and package read permissions, and authenticate Skopeo separately for GHCR package writes. Ensure exclusive control of the version tag and visibility during publication. Repeat the matching preparation command with a new output directory and add `--publish`. Keep both signing options for v0.3.0. This invocation repeats preparation, creates a draft, checks its asset digests, copies the OCI index and verifies the remote digest and private visibility before publishing the GitHub prerelease. It does not set a floating `latest` tag.
 
 5. Repeat the consumer checks from a fresh directory. Keep the verified revision and digest in the release record. On failure, inspect both destinations before retrying. A private draft or pushed image can remain if a later step fails. The tool refuses an existing image tag. Never silently replace a candidate. Withdraw a faulty release under owner approval and use a new candidate version for corrected bytes.
 
-Before public distribution, review third-party obligations, verify [private vulnerability reporting](../SECURITY.md#reporting-a-vulnerability) and make a separate publication decision. This procedure supports only private v0.1.0 and v0.2.0 release candidates.
+Before public distribution, review third-party obligations, verify [private vulnerability reporting](../SECURITY.md#reporting-a-vulnerability) and make a separate publication decision. This procedure supports private v0.1.0, v0.2.0 and v0.3.0 release candidates only.
 
 ## Prepare the v0.2 version
 
@@ -157,4 +164,4 @@ On a clean candidate checkout with the tools in [Contributing](../CONTRIBUTING.m
 python3 -B packaging/rehearse.py
 ```
 
-The [rehearsal](../packaging/rehearse.py) checks local provenance and checksums, assembles the two Docker archives into a local OCI index, then creates a disposable signing identity in temporary storage. The rehearsal signs the same manifest with two disposable keys and removes both private keys. A separate consumer process in a new directory receives the simulated fingerprint on standard input and constructs its own allowed-signers file. It verifies the approved signature, rejects both a changed manifest and a valid signature by the substitute key, recomputes the entire eleven-file manifest from the expected names and runs both extracted demos only after an exact match. It creates no tags or releases and needs no registry or owner login. It cannot establish trust in a production release key or verify a tag workflow. For the actual candidate, follow the [maintainer procedure](#maintainer-procedure) with a dedicated release key and independently distributed fingerprint.
+The [rehearsal](../packaging/rehearse.py) checks local provenance and checksums, then assembles both Docker archives into a local OCI index. A separate consumer recomputes the eleven-file manifest before extracting either demo. For v0.2 this exercises the unsigned release path. For v0.3 the rehearsal additionally creates two disposable identities, verifies a simulated fingerprint and rejects a changed manifest and substitute signer. It needs no registry login and creates no tags or uploads. The [earlier signed rehearsals](qualification.md#v02-combined-rehearsal) remain historical evidence. They do not establish trust in a production key.

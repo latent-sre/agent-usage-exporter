@@ -1,4 +1,4 @@
-"""Prepare a private tag build. v0.1.0 candidates are unsigned. Signing starts at v0.2.0-rc.1."""
+"""Prepare a private tag build. Signing starts at v0.3.0-rc.1."""
 import argparse
 import hashlib
 import io
@@ -59,8 +59,15 @@ def check_recovery_diff(revision, head):
     require(set(paths.split(b"\0")) - {b""} <= allowed, "changes outside release automation")
 
 
+def requires_signature():
+    # Explicit release lines only. A new line must select its policy here.
+    match = re.fullmatch(r"0\.([123])\.0-rc\.[1-9][0-9]*", VERSION)
+    require(match, "expected a supported private release candidate")
+    return match[1] == "3"
+
+
 def check_source(revision, run, *, current_main=None):
-    require(re.fullmatch(r"0\.[12]\.0-rc\.[1-9][0-9]*", VERSION), "expected a v0.1 or v0.2 candidate")
+    requires_signature()
     project = repo()
     require(project["full_name"] == REPO and project["visibility"] == "private",
             "private repository required")
@@ -154,6 +161,20 @@ def assemble(builds, out, revision, run):
     return digest
 
 
+def verify_inventory(assets, manifest):
+    # Enumerate the required files independently of the assembly loop.
+    # sha256sum --check alone silently skips files omitted by the producer.
+    names = {"IMAGE", "REVISION", "VERSION"}
+    for arch in ("amd64", "arm64"):
+        names.update((f"ai-exporter-linux-{arch}.tar.gz", f"ai-exporter-linux-{arch}.docker.tar",
+                      f"{arch}-sbom.cdx.json", f"{arch}-provenance.json"))
+    require({p.name for p in assets.iterdir()} == names | {"SHA256SUMS"}
+            and all(p.is_file() and not p.is_symlink() for p in assets.iterdir()),
+            "unexpected release files")
+    inventory = subprocess.check_output(["sha256sum", *sorted(names)], cwd=assets)
+    require(inventory == manifest, "release inventory mismatch")
+
+
 def verify_command(signers, signature):
     return ["ssh-keygen", "-Y", "verify", "-f", signers, "-I", IDENTITY,
             "-n", NAMESPACE, "-s", signature]
@@ -168,12 +189,12 @@ def sign(assets, key, signers):
 
 def check_dispatch(env, revision):
     owner = REPO.split("/")[0]
-    require(re.fullmatch(r"0\.1\.0-rc\.[1-9][0-9]*", VERSION)
+    require(not requires_signature()
             and env.get("GITHUB_REPOSITORY") == REPO and env.get("GITHUB_SHA") == revision
             and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
             and env.get("GITHUB_REF") == "refs/heads/main"
             and env.get("GITHUB_ACTOR") == owner and env.get("GITHUB_TRIGGERING_ACTOR") == owner,
-            "only an owner dispatch on main can promote a private v0.1.0 candidate")
+            "only an owner dispatch on main can promote a private unsigned candidate")
 
 
 def check_anonymous_pull():
@@ -239,15 +260,24 @@ def check_registry():
                 "refusing to overwrite an existing image tag")
 
 
+def release_notes():
+    sections = re.split(r"^## ", (ROOT / "CHANGELOG.md").read_text(), flags=re.MULTILINE)[1:]
+    matches = [section for section in sections
+               if section.startswith((VERSION + " ", "[" + VERSION + "]("))]
+    require(len(matches) == 1, "expected one changelog section for this candidate")
+    notes = "## " + matches[0].strip() + "\n"
+    for folder in ("docs", "examples"):
+        notes = notes.replace(f"]({folder}/", f"](https://github.com/{REPO}/blob/{TAG}/{folder}/")
+    return notes
+
+
 def publish(out, digest):
     check_registry()
     remote = f"docker://{REGISTRY}"
     # Stage as a draft first. A failed push must never announce a release.
     release = ["gh", "release"]
     project = ["--repo", f"github.com/{REPO}"]
-    notes = (ROOT / "CHANGELOG.md").read_text().replace("private candidate, unreleased", "private candidate")
-    notes = notes.replace("](docs/", f"](https://github.com/{REPO}/blob/{TAG}/docs/")
-    notes = notes.replace("](examples/", f"](https://github.com/{REPO}/blob/{TAG}/examples/")
+    notes = release_notes()
     subprocess.run([*release, "create", TAG, *project, "--draft", "--prerelease", "--verify-tag",
                     "--title", TAG, "--notes-file", "-", *sorted((out / "assets").iterdir())],
                    input=notes.encode(), check=True)
@@ -276,9 +306,7 @@ def main():
         check_registry()
         print("Registry preflight passed. No write attempted.")
         return
-    # Only this release line is exempt. The operator cannot override the
-    # policy for a later candidate by omitting a key or passing a switch.
-    signed = not re.fullmatch(r"0\.1\.0-rc\.[1-9][0-9]*", VERSION)
+    signed = requires_signature()
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("run", type=int, help="successful tag workflow run ID")
     parser.add_argument("directory", type=Path, help="new private directory outside the repository")
@@ -313,9 +341,9 @@ def main():
             fetch(builds / arch, arch, revision, artifacts)
         digest = assemble(builds, out, revision, run)
     assets = out / "assets"
+    verify_inventory(assets, (assets / "SHA256SUMS").read_bytes())
     if signed:
         sign(assets, args.key, args.signers)
-    subprocess.run(["sha256sum", "--check", "--strict", "SHA256SUMS"], cwd=assets, check=True)
     if args.publish or recovery:
         latest = repo(f"/actions/runs/{args.run}")
         check_source(revision, latest, current_main=head)

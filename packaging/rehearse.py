@@ -1,8 +1,7 @@
-"""Offline rehearsal from two local builds with a disposable signing identity."""
+"""Exercise the candidate verification policy using two local builds."""
 import json
 from pathlib import Path
 import platform
-import re
 import shutil
 import subprocess
 import sys
@@ -25,7 +24,7 @@ def trust(public, expected, signers):
 
 
 def rehearse(builds, work):
-    rc.require(re.fullmatch(r"0\.2\.0-rc\.[1-9][0-9]*", rc.VERSION), "expected a v0.2 candidate")
+    signing = rc.requires_signature()
     revision = rc.output("git", "rev-parse", "HEAD").decode().strip()
     rc.require(not rc.output("git", "status", "--porcelain", "--untracked-files=no"),
                "tracked files differ from the build revision")
@@ -34,7 +33,9 @@ def rehearse(builds, work):
     digest = rc.assemble(builds, assembly, revision, None)
     with tempfile.TemporaryDirectory() as directory:
         consumer = Path(directory)
-        for name in ("trusted", "substitute"):
+        expected = ""
+        identities = ("trusted", "substitute") if signing else ()
+        for name in identities:
             key = work / name
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "rehearsal",
                             "-f", key], check=True)
@@ -57,11 +58,9 @@ def rehearse(builds, work):
                        cwd=consumer, input=expected, text=True, check=True)
 
 
-def consume(work, revision, digest, expected):
+def check_signature(work, expected, manifest):
     signers = work / "allowed"
     trust(work / "release.pub", expected, signers)
-    assets = work / "assets"
-    manifest = (assets / "SHA256SUMS").read_bytes()
     verify = rc.verify_command(signers, work / "trusted.sig")
     subprocess.run(verify, input=manifest, check=True)
     for command, data, reason in [
@@ -70,17 +69,14 @@ def consume(work, revision, digest, expected):
         result = subprocess.run(command, input=data, capture_output=True)
         rc.require(result.returncode != 0, reason + " accepted")
         print("Rejected", reason)
-    # Recompute the complete inventory independently. Checking a manifest
-    # with --check alone silently skips every file the signer omitted.
-    names = {"IMAGE", "REVISION", "VERSION"}
-    for arch in ("amd64", "arm64"):
-        names.update((f"ai-exporter-linux-{arch}.tar.gz", f"ai-exporter-linux-{arch}.docker.tar",
-                      f"{arch}-sbom.cdx.json", f"{arch}-provenance.json"))
-    rc.require({p.name for p in assets.iterdir()} == names | {"SHA256SUMS"}
-               and all(p.is_file() and not p.is_symlink() for p in assets.iterdir()),
-               "unexpected release files")
-    inventory = subprocess.check_output(["sha256sum", *sorted(names)], cwd=assets)
-    rc.require(inventory == manifest, "signed inventory mismatch")
+
+
+def consume(work, revision, digest, expected):
+    assets = work / "assets"
+    manifest = (assets / "SHA256SUMS").read_bytes()
+    if rc.requires_signature():
+        check_signature(work, expected, manifest)
+    rc.verify_inventory(assets, manifest)
     for name, expected in {"VERSION": rc.VERSION, "REVISION": revision,
                            "IMAGE": f"{rc.REGISTRY}@{digest}"}.items():
         rc.require((assets / name).read_text().strip() == expected, "unexpected release metadata")
@@ -96,12 +92,17 @@ def consume(work, revision, digest, expected):
         result = json.loads(subprocess.check_output([*cmd, "demo"], cwd=folder, timeout=120))
         rc.require((result["events"], result["tokens"]) == (32, 33511), "demo mismatch")
         print(arch, version, "32 events and 33,511 tokens")
-    print("Local rehearsal passed. Disposable identity only. No tag or upload.")
+    policy = "Disposable identity" if rc.requires_signature() else "Unsigned SHA-256"
+    print(f"Local rehearsal passed. {policy}. No tag or upload.")
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--consume":
         consume(Path.cwd(), sys.argv[2], sys.argv[3], sys.stdin.read().strip())
+    elif sys.argv[1:] == ["--check-download"]:
+        rc.require(not rc.requires_signature(), "expected an unsigned candidate")
+        rc.verify_inventory(Path.cwd(), Path("SHA256SUMS").read_bytes())
+        rc.require(Path("VERSION").read_text().strip() == rc.VERSION, "unexpected version")
     elif len(sys.argv) == 1:
         with tempfile.TemporaryDirectory() as directory:
             rehearse(rc.ROOT / "target/delivery", Path(directory))

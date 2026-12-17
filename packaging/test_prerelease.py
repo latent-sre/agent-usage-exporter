@@ -23,20 +23,36 @@ def tag_build(tag):
             "/actions/runs/17": run, "/actions/runs/17/artifacts": {"artifacts": []}}
 
 
+def inventory(assets, version):
+    assets.mkdir()
+    (assets / "VERSION").write_text(version + "\n")
+    (assets / "IMAGE").write_text(f"{rc.REGISTRY}@digest\n")
+    (assets / "REVISION").write_text("rev\n")
+    for arch in ("amd64", "arm64"):
+        for name in (f"ai-exporter-linux-{arch}.tar.gz", f"ai-exporter-linux-{arch}.docker.tar",
+                     f"{arch}-sbom.cdx.json", f"{arch}-provenance.json"):
+            (assets / name).write_bytes(b"synthetic")
+    data = "".join(f"{rc.sha(p.read_bytes())}  {p.name}\n" for p in sorted(assets.iterdir()))
+    (assets / "SHA256SUMS").write_text(data)
+
+
 class ActionsRelease(unittest.TestCase):
-    def test_promotion_is_owner_dispatched_from_main_for_private_v01_only(self):
+    def test_promotion_is_owner_dispatched_from_main_for_private_unsigned_candidates(self):
         env = dict(GITHUB_REPOSITORY=rc.REPO, GITHUB_REF="refs/heads/main",
                    GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_ACTOR="latent-sre",
                    GITHUB_TRIGGERING_ACTOR="latent-sre", GITHUB_SHA="a" * 40)
-        with patch.object(rc, "VERSION", "0.1.0-rc.1"):
-            rc.check_dispatch(env, "a" * 40)
+        for version in ("0.1.0-rc.1", "0.2.0-rc.1", "0.2.0-rc.10"):
+            with patch.object(rc, "VERSION", version):
+                rc.check_dispatch(env, "a" * 40)
+        with patch.object(rc, "VERSION", "0.2.0-rc.1"):
             for field, other in dict(GITHUB_REPOSITORY="other/repo", GITHUB_REF="refs/heads/topic",
                                      GITHUB_EVENT_NAME="pull_request", GITHUB_ACTOR="other",
                                      GITHUB_TRIGGERING_ACTOR="other", GITHUB_SHA="b" * 40).items():
                 with self.subTest(field=field), self.assertRaises(ValueError):
                     rc.check_dispatch(env | {field: other}, "a" * 40)
-        with patch.object(rc, "VERSION", "0.2.0-rc.1"), self.assertRaises(ValueError):
-            rc.check_dispatch(env, "a" * 40)
+        for version in ("0.2.0", "0.2.0-rc.0", "0.3.0-rc.1", "0.3.0-rc.10", "0.4.0-rc.1"):
+            with patch.object(rc, "VERSION", version), self.assertRaises(ValueError):
+                rc.check_dispatch(env, "a" * 40)
 
     def test_resume_only_allows_changes_to_release_automation(self):
         run = tag_build(rc.TAG)["/actions/runs/17"]
@@ -70,7 +86,7 @@ class ActionsRelease(unittest.TestCase):
                     self.assertEqual(run.call_args.args[0][:3], ["gh", "release", "edit"])
                     self.assertEqual([c.kwargs["draft"] for c in check.call_args_list], [True, False])
 
-    @patch.multiple(rc, VERSION="0.1.0-rc.1", TAG="v0.1.0-rc.1")
+    @patch.multiple(rc, VERSION="0.2.0-rc.1", TAG="v0.2.0-rc.1")
     def test_resume_main_may_only_advance_for_a_verified_tag(self):
         fixture = tag_build(rc.TAG)
         run = fixture["/actions/runs/17"]
@@ -143,7 +159,8 @@ class ActionsRelease(unittest.TestCase):
 class Candidate(unittest.TestCase):
     def test_candidate_signing_boundary(self):
         for version, signed in [("0.1.0-rc.1", False), ("0.1.0-rc.2", False),
-                                ("0.2.0-rc.1", True), ("0.2.0-rc.10", True)]:
+                                ("0.2.0-rc.1", False), ("0.2.0-rc.10", False),
+                                ("0.3.0-rc.1", True), ("0.3.0-rc.10", True)]:
             with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 out = root / "out"
@@ -157,10 +174,7 @@ class Candidate(unittest.TestCase):
                     options += ["--key", str(key), "--signers", str(signers)]
 
                 def assemble(builds, directory, revision, run):
-                    assets = directory / "assets"
-                    assets.mkdir()
-                    (assets / "VERSION").write_text(version)
-                    (assets / "SHA256SUMS").write_text(f"{rc.sha(version.encode())}  VERSION\n")
+                    inventory(directory / "assets", version)
                     return "synthetic"
 
                 fixture = tag_build(f"v{version}")
@@ -181,13 +195,12 @@ class Candidate(unittest.TestCase):
                 status = "signed" if signed else "unsigned"
                 self.assertIn(f"for {status} candidate", log.getvalue())
 
-    @patch.multiple(rc, VERSION="0.1.0-rc.1", TAG="v0.1.0-rc.1")
+    @patch.multiple(rc, VERSION="0.2.0-rc.1", TAG="v0.2.0-rc.1")
     def test_unsigned_candidate_still_checks_assets_before_publication(self):
         def damaged(builds, directory, revision, run):
             assets = directory / "assets"
-            assets.mkdir()
-            (assets / "VERSION").write_bytes(b"modified")
-            (assets / "SHA256SUMS").write_text(f"{rc.sha(b'original')}  VERSION\n")
+            inventory(assets, rc.VERSION)
+            (assets / "ai-exporter-linux-amd64.tar.gz").write_bytes(b"modified")
             return "synthetic"
 
         fixture = tag_build(rc.TAG)
@@ -199,13 +212,12 @@ class Candidate(unittest.TestCase):
             patch.object(rc, "fetch"),
             patch.object(rc, "assemble", side_effect=damaged),
             patch.object(rc, "publish") as publish,
-            self.assertRaises(subprocess.CalledProcessError) as failure,
+            self.assertRaisesRegex(ValueError, "inventory"),
         ):
             rc.main()
-        self.assertEqual(failure.exception.cmd[0], "sha256sum")
         publish.assert_not_called()
 
-    @patch.multiple(rc, VERSION="0.2.0-rc.1", TAG="v0.2.0-rc.1")
+    @patch.multiple(rc, VERSION="0.3.0-rc.1", TAG="v0.3.0-rc.1")
     def test_missing_signing_material_stops_before_network_or_publication(self):
         for options in [[], ["--key", "key"], ["--signers", "signers"]]:
             with (
@@ -240,7 +252,7 @@ class Candidate(unittest.TestCase):
                 rc.check_source(rev, run)
 
     def test_reject_non_candidate_versions_before_remote_access(self):
-        for version in ("0.1.0", "0.1.0-dev", "0.1.0-rc.0", "0.2.0", "0.3.0-rc.1"):
+        for version in ("0.1.0", "0.1.0-dev", "0.1.0-rc.0", "0.2.0", "0.2.0-rc.01", "0.3.0-rc.0", "0.4.0-rc.1"):
             with self.subTest(version=version), patch.object(rc, "VERSION", version), \
                     patch.object(rc, "repo") as repo:
                 with self.assertRaisesRegex(ValueError, "candidate"):
@@ -278,6 +290,7 @@ class Candidate(unittest.TestCase):
             with (
                 self.subTest(content=content), tempfile.TemporaryDirectory() as tmp,
                 patch.object(rc, "package_exists", side_effect=[False, True]),
+                patch.object(rc, "release_notes", return_value="fixture"),
                 patch.object(rc, "check_release") as check_release,
                 patch.object(rc, "repo", return_value={"visibility": "private"}),
                 patch.object(rc, "output", return_value=content),
@@ -363,18 +376,45 @@ class Candidate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unexpected version"):
                 prepare_candidate.prepare(root, apply=True)
 
+    @patch.object(rc, "VERSION", "0.2.0-rc.1")
+    def test_unsigned_consumer_checks_every_file_before_extraction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            assets = work / "assets"
+            inventory(assets, rc.VERSION)
+            manifest = assets / "SHA256SUMS"
+            lines = manifest.read_text().splitlines(keepends=True)
+            self.assertEqual(len(lines), 11)
+            for index in range(len(lines)):
+                manifest.write_text("".join(lines[:index] + lines[index + 1:]))
+                with self.subTest(omitted=index), self.assertRaisesRegex(ValueError, "inventory"):
+                    rehearse.consume(work, "rev", "digest", "")
+                self.assertFalse((work / "amd64").exists())
+            manifest.write_text("".join(lines))
+            with self.assertRaisesRegex(ValueError, "metadata"):
+                rehearse.consume(work, "wrong-revision", "digest", "")
+
+    def test_release_notes_cover_only_the_selected_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple(
+                rc, ROOT=Path(tmp), VERSION="0.2.0-rc.1", TAG="v0.2.0-rc.1"):
+            changelog = rc.ROOT / "CHANGELOG.md"
+            section = "## 0.2.0-rc.1 (private candidate)\n\n[Install](docs/release.md)\n"
+            changelog.write_text("## 0.2.0-rc.10 (later)\n" + section + "## 0.1.0-rc.1 (older)\n")
+            notes = rc.release_notes()
+            self.assertIn("/blob/v0.2.0-rc.1/docs/release.md", notes)
+            self.assertNotIn("older", notes)
+            self.assertNotIn("later", notes)
+            for text in ("## Unreleased\n", section * 2):
+                changelog.write_text(text)
+                with self.assertRaisesRegex(ValueError, "changelog"):
+                    rc.release_notes()
+
+    @patch.object(rc, "VERSION", "0.3.0-rc.1")
     def test_consumer_rejects_incomplete_signed_inventory_before_extraction(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             assets = work / "assets"
-            assets.mkdir()
-            for name, value in {"VERSION": rc.VERSION, "REVISION": "rev",
-                                "IMAGE": f"{rc.REGISTRY}@digest"}.items():
-                (assets / name).write_text(value + "\n")
-            for arch in ("amd64", "arm64"):
-                for name in (f"ai-exporter-linux-{arch}.tar.gz", f"ai-exporter-linux-{arch}.docker.tar",
-                             f"{arch}-sbom.cdx.json", f"{arch}-provenance.json"):
-                    (assets / name).write_bytes(b"unverified")
+            inventory(assets, rc.VERSION)
             # Both signatures are genuine, but the signed bytes cover only VERSION.
             manifest = work / "SHA256SUMS"
             manifest.write_text(f"{rc.sha((assets / 'VERSION').read_bytes())}  VERSION\n")
@@ -387,7 +427,7 @@ class Candidate(unittest.TestCase):
                 rc.sign(work, work / key, signers)
                 (work / "SHA256SUMS.sig").rename(work / signature)
             pin = rehearse.fingerprint(work / "release.pub")
-            with self.assertRaisesRegex(ValueError, "signed inventory"):
+            with self.assertRaisesRegex(ValueError, "release inventory"):
                 rehearse.consume(work, "rev", "digest", pin)
             self.assertFalse((work / "amd64").exists())
             self.assertFalse((work / "arm64").exists())

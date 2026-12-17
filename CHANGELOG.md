@@ -1,21 +1,34 @@
 # Changelog
 
-The [v0.2 preparation check](docs/release.md#prepare-the-v02-version) keeps the development version until the required sections are present. Starting with RC1, verify the signed manifest against the maintainer’s independently confirmed key. The [offline rehearsal](docs/release.md#offline-v02-rehearsal) uses only disposable keys. Tonic moves to 0.14.11. Rust 1.100.1 and Apache-2.0 are unchanged.
+## 0.2.0-rc.1 (private candidate)
 
-## Unreleased — v0.2
-- Add [provider-specific rates and scoped statement comparisons](docs/financial.md), including an operator-confirmed retirement path for a missing input.
+This release adds OpenCode to the existing Claude Code, Codex and Antigravity readers. It includes an optional dashboard, local subscription forecasts and comparisons against operator-supplied statements. Linux amd64 and arm64 archives and Docker images are available through the private release process. Apache-2.0 remains unchanged.
 
-- Include explicit Codex routes in `ai_provider_tokens_total` and the renamed Grafana panel 33. Add JSON breakdowns by provider, model, billing method and account with [private assignment previews](docs/history.md#report-time-assignments).
-- Add opt-in [OpenCode live collection](docs/preview.md#opencode-live-input) for one local SQLite database. Track completed assistant usage, exclude inherited fork messages and separate restart recovery from live activity.
-- Preserve the existing token labels and show the [provider breakdown](docs/metrics.md#token-consumption) in its own Grafana panel. OpenCode 2.5.1 verification used synthetic records. Check quota and prices independently.
-- [Upgrade history](docs/history.md#upgrading-history) to schema and protocol 2 before importing with v0.2. Back up all stores first. The v0.1 candidate refuses upgraded stores and rollback requires restoring those backups.
-- [Import OpenCode history](docs/history.md#opencode-snapshots) from an explicitly selected database. Reconcile copies, in-place completions and operator revisions across all three stores. Live collection and history both reject blank or whitespace-only message IDs.
+### Before upgrading
+
+- Verify [all SHA-256 checksums](docs/release.md#unsigned-private-candidates) and compare the revision with the approved tag. This private candidate is unsigned. Dedicated release signing starts with v0.3.
+- Back up the current binary, configuration and state. If you use historical accounting, stop all writers, drain hybrid queues and back up each ledger before [upgrading history](docs/history.md#upgrading-history) to schema and protocol 2. Upgrade peers together. Rolling back to v0.1 requires restoring the corresponding pre-upgrade stores.
+- Keep one live writer per state directory. Check [readiness, fresh usage and both destinations](docs/preview.md#service-and-upgrade-checks) after restart.
+
+### Collection and accounting
+
+- Read [OpenCode SQLite](docs/preview.md#opencode-live-input) locally. Completed steps contribute once. Pending steps, inherited fork copies and restart recovery stay separate from fresh activity. [Historical import](docs/history.md#opencode-snapshots) supports SQLite, PostgreSQL and hybrid replay.
+- Inspect [provider totals](docs/metrics.md#token-consumption) in Grafana panel 33 and JSON reports. Existing token labels stay unchanged. [Assignment previews](docs/history.md#report-time-assignments) preserve account boundaries. Correcting a quantity keeps disputed providers unknown.
+- Capture [OpenCode Go](docs/preview.md#opencode-go-quota) balances from a supplied response and its observation time. Rolling, weekly and monthly readings expire independently. A failed configured feed affects readiness.
+
+### Insights
+
+- Enable the [embedded dashboard](docs/dashboard.md) explicitly for authenticated live or historical views. Review usage, workload filters, quota readings, downloads and missing coverage.
+- Record bounded [subscription history](docs/forecast.md) per private profile. Inspect recent pace, sustainable consumption and conditional exhaustion estimates. Sparse or conflicting observations limit forecasts.
+- Use [effective prices and scoped statements](docs/financial.md) to distinguish API estimates, payments, fees and credits. Missing scanner evidence, uncertain pricing and unfinished usage can withhold a comparison. An estimated difference does not establish realized savings.
+
+Verification used synthetic data, including OpenCode 2.5.1 fixtures. Signed-in provider billing and forecast accuracy across real reset windows remain unverified. See the [qualification record](docs/qualification.md#v02-combined-rehearsal).
 
 ## [0.1.0-rc.1](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.1.0-rc.1) (private prerelease, 2026-12-16)
 
 Agent Usage Exporter reports coding agent usage locally and exports it to Prometheus, Grafana and OTLP collectors. Linux amd64 and arm64 are the initial binary and container targets.
 
-This private v0.1.0 candidate uses an unsigned SHA-256 manifest. Follow the [verification instructions](docs/release.md#unsigned-v010-candidates). Release signing starts at `v0.2.0-rc.1`.
+This private v0.1.0 candidate uses an unsigned SHA-256 manifest. Follow the [verification instructions](docs/release.md#unsigned-private-candidates).
 
 ### Included
 
