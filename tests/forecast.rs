@@ -411,3 +411,142 @@ fn an_explicit_profile_cannot_be_switched_or_removed_in_place() {
         );
     }
 }
+
+#[test]
+fn contradictory_instants_neither_score_nor_train_weekday_estimates() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = 10_000;
+    let reset = start + 10_800;
+    let next = start + 604_800;
+    let closed = [
+        sample(start, reset, 0.20),
+        sample(start + 1800, reset, 0.15),
+        sample(start + 3600, reset, 0.10),
+        sample(reset - 1, reset, 0.10),
+    ];
+    let current = [
+        sample(next, next + 10_800, 0.5),
+        sample(next + 1800, next + 10_800, 0.4),
+        sample(next + 3600, next + 10_800, 0.3),
+    ];
+    // Exact duplicate receipts are harmless. Neither order of contradictory
+    // terminal balances or third observations can establish a score.
+    for (index, other, accepted) in [(2, 0.10, 1), (3, 0.10, 1), (2, 0.08, 0), (3, 0.0, 0)] {
+        for offset in [0, 1] {
+            let mut rows = closed.to_vec();
+            let mut second = rows[index].clone();
+            second["remaining"] = json!(other);
+            rows.insert(index + offset, second);
+            rows.extend_from_slice(&current);
+            let value = forecast(dir.path(), &rows, next + 3600);
+            let meter = &value["meters"][0];
+            assert_eq!(meter["independent_windows"], 2);
+            assert_eq!(
+                meter["backtest"]["recent"]["windows"], accepted,
+                "index={index} offset={offset}"
+            );
+            assert_eq!(meter["backtest"]["same_weekday_utc"]["windows"], accepted);
+            assert_eq!(
+                meter["projection"]["same_weekday_utc"]["support_windows"],
+                accepted
+            );
+        }
+    }
+}
+
+#[test]
+fn exactly_sustainable_consumption_does_not_raise_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    for (initial, above) in [(0.45, false), (0.46, true)] {
+        let rows = [
+            sample(6400, 17200, initial),
+            sample(8200, 17200, 0.38),
+            sample(10000, 17200, 0.30),
+        ];
+        let value = forecast(dir.path(), &rows, 10000);
+        let estimate = &value["meters"][0]["projection"];
+        assert_eq!(estimate["sustainable_points_per_hour"], 15.0);
+        assert_eq!(estimate["points_per_hour"], if above { 16.0 } else { 15.0 });
+        assert_eq!(estimate["exhaustion_at"].is_u64(), above);
+        assert_eq!(estimate["above_sustainable_rate"], above);
+    }
+}
+
+fn invalid_profile(settings: &str, expected: &str) {
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
+    };
+    for action in ["doctor", "serve"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = root.join("profile.toml");
+        fs::write(root.join("source"), "").unwrap();
+        fs::write(&config, format!("port=0\n{settings}")).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut process = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
+            .current_dir(root)
+            .args([action, "--config", "profile.toml"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A regression can start a long-lived server. The first stdout line
+        // indicates a bind so it can be stopped before asserting failure.
+        let mut startup = String::new();
+        BufReader::new(process.stdout.take().unwrap())
+            .read_line(&mut startup)
+            .unwrap();
+        if action == "serve" && !startup.is_empty() {
+            let _ = process.kill();
+        }
+        let output = process.wait_with_output().unwrap();
+        assert!(
+            !output.status.success() && startup.is_empty(),
+            "{action} accepted {settings}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{action} missed validation"
+        );
+        assert_eq!(
+            fs::read_dir(root).unwrap().count(),
+            2,
+            "unexpected writer side effect"
+        );
+    }
+}
+
+#[test]
+fn forecast_needs_a_quota_feed_before_doctor_or_serve() {
+    invalid_profile(
+        "forecast_dir='trend'\n[sources]\nclaude=['source']",
+        "Select a quota feed",
+    );
+}
+
+#[test]
+fn forecast_rejects_overlapping_helper_directories_before_creation() {
+    invalid_profile(
+        "forecast_dir='state'\ncodex_quota=true\n[sources]\ncodex='source'",
+        "separate forecast",
+    );
+    for (provider, source) in [
+        ("claude", "claude=['source']"),
+        ("agy", "agy_headless='source'"),
+    ] {
+        for (trend, feed) in [
+            ("trend", "trend"),
+            ("./trend", "trend"),
+            ("trend", "trend/feed"),
+            ("trend/observations", "trend"),
+        ] {
+            invalid_profile(
+                &format!(
+                    "forecast_dir='{trend}'\n{provider}_quota_dir='{feed}'\n[sources]\n{source}"
+                ),
+                "separate forecast",
+            );
+        }
+    }
+}

@@ -370,7 +370,12 @@ impl Backtest {
         let Some(reset) = end.reset else { return };
         // An elapsed status line is valid evidence, but cannot establish
         // the outcome before expiry. Require an observed end or exhaustion.
+        // Exact repeats were collapsed after sorting. A remaining tie can
+        // change either the third observation or the apparent outcome.
         if end.at >= reset
+            || window
+                .windows(2)
+                .any(|pair| pair[0].instant() == pair[1].instant())
             || window
                 .iter()
                 .any(|r| r.reset != Some(reset) || r.remaining.is_none())
@@ -438,7 +443,7 @@ fn projection(
     Ok(json!({
         "points_per_hour":rounded(pace.speed),"exhaustion_at":deadline,
         "unused_percent":unused(pace.speed),"sustainable_points_per_hour":rounded(sustainable),
-        "above_sustainable_rate":pace.speed>sustainable,
+        "above_sustainable_rate":rounded(pace.speed)>rounded(sustainable),
         "assumption":"constant_recent_rate","confidence":"single_window",
         "support_windows":1,"observations":pace.observations,"span_seconds":pace.span_seconds,
         "scenarios":scenarios,

@@ -390,9 +390,6 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 ))
             }),
         );
-    if args.forecast_dir.is_some() && metrics.quota.is_none() {
-        return Err("Select a quota feed before enabling forecasts.");
-    }
     let mut recorder = args
         .forecast_dir
         .as_deref()

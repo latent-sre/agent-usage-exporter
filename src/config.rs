@@ -244,10 +244,45 @@ fn resolve(path: &Path, contents: &str) -> Check<Serve> {
     Ok(s)
 }
 
+// The writer may need to create these directories. Compare absolute path
+// components without requiring them to exist or following symlinks. The
+// private directory walker also rejects parent traversal.
+fn writer_path(path: &Path) -> Check<PathBuf> {
+    if path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err("Use directory paths without parent traversal.");
+    }
+    std::path::absolute(path).map_err(|_| "Check configured directory paths.")
+}
+
 impl Serve {
     pub fn validate(&self) -> Check<Access> {
         if self.codex_quota && self.inputs.codex.is_none() && self.watch.codex_root.is_none() {
             return Err("Select a Codex file or root before enabling local quota.");
+        }
+        if let Some(dir) = &self.forecast_dir {
+            let mut feeds = self
+                .claude_quota_dir
+                .iter()
+                .chain(&self.agy_quota_dir)
+                .peekable();
+            if !self.codex_quota && feeds.peek().is_none() {
+                return Err("Select a quota feed before enabling forecasts.");
+            }
+            let forecast = writer_path(dir)?;
+            let check_separate = |path: &Path| -> Check<()> {
+                let other = writer_path(path)?;
+                if forecast.starts_with(&other) || other.starts_with(&forecast) {
+                    return Err("Use separate forecast, state and provider quota directories.");
+                }
+                Ok(())
+            };
+            check_separate(&self.state_dir)?;
+            for feed in feeds {
+                check_separate(feed.as_path())?;
+            }
         }
         if let Some(profile) = &self.forecast_profile
             && (self.forecast_dir.is_none()
