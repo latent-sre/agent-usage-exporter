@@ -21,6 +21,42 @@ impl Drop for Server {
 }
 impl Server {
     fn start(dir: &Path, args: &[&str]) -> Self {
+        Self::launch(dir, args).expect("exporter startup")
+    }
+
+    // The receiver requires explicit ports. Between closing the probes
+    // and binding in the child, another test or the scrape listener can
+    // claim one. Only retry that startup failure, never an OTLP request.
+    fn native(dir: &Path, args: &[&str], grpc: bool) -> (Self, String, Option<String>) {
+        let probe = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        for attempt in 0..3 {
+            let http = probe();
+            let rpc = grpc.then(probe);
+            let hp = http.local_addr().unwrap().port().to_string();
+            let gp = rpc
+                .as_ref()
+                .map(|socket| socket.local_addr().unwrap().port().to_string());
+            let mut options = args.to_vec();
+            options.extend(["--receiver-token-file", "auth", "--receive-http", &hp]);
+            if let Some(port) = &gp {
+                options.extend(["--receive-grpc", port]);
+            }
+            drop((http, rpc));
+            match Self::launch(dir, &options) {
+                Ok(server) => return (server, hp, gp),
+                Err(reason)
+                    if attempt < 2
+                        && reason == "Check OTLP receiver ports and private token file." =>
+                {
+                    continue;
+                }
+                Err(reason) => panic!("receiver startup failed: {reason}"),
+            }
+        }
+        unreachable!()
+    }
+
+    fn launch(dir: &Path, args: &[&str]) -> Result<Self, String> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
             .current_dir(dir)
             .args([
@@ -33,6 +69,11 @@ impl Server {
                 "50",
             ])
             .args(args)
+            .stderr(if args.contains(&"--receive-http") {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            })
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -40,8 +81,12 @@ impl Server {
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
             .unwrap();
+        if line.is_empty() {
+            let output = child.wait_with_output().unwrap();
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+        }
         assert!(line.starts_with("http://127.0.0.1:"), "{line}");
-        Self(child, line.trim().into())
+        Ok(Self(child, line.trim().into()))
     }
     async fn expect(&self, samples: &[&str]) -> String {
         let until = Instant::now() + Duration::from_secs(6);
@@ -596,24 +641,8 @@ async fn native_writer_authenticated_replay_and_overlap() {
     let path = dir.path().join("claude");
     fs::write(&path, "").unwrap();
     let token = receiver_token(dir.path());
-    let h = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let g = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let hp = h.local_addr().unwrap().port().to_string();
-    let gp = g.local_addr().unwrap().port().to_string();
-    drop((h, g));
-    let server = Server::start(
-        dir.path(),
-        &[
-            "--claude",
-            "claude",
-            "--receive-http",
-            &hp,
-            "--receive-grpc",
-            &gp,
-            "--receiver-token-file",
-            "auth",
-        ],
-    );
+    let (server, hp, gp) = Server::native(dir.path(), &["--claude", "claude"], true);
+    let gp = gp.unwrap();
     server.expect(&[UP]).await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let post = || {
@@ -831,13 +860,7 @@ async fn native_cumulative_baselines_preserve_small_increments() {
     use std::time::{SystemTime, UNIX_EPOCH};
     let dir = tempdir().unwrap();
     let token = receiver_token(dir.path());
-    let h = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = h.local_addr().unwrap().port().to_string();
-    drop(h);
-    let server = Server::start(
-        dir.path(),
-        &["--receive-http", &port, "--receiver-token-file", "auth"],
-    );
+    let (server, port, _) = Server::native(dir.path(), &[], false);
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let start = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1444,9 +1467,6 @@ async fn explicit_native_mappings_require_matching_shape_and_unit() {
     for mapping in ["codex", "genai-agy"] {
         let dir = tempdir().unwrap();
         let token = receiver_token(dir.path());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port().to_string();
-        drop(listener);
         let out = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let output = out.local_addr().unwrap().port().to_string();
         let (tx, mut rx) = mpsc::channel(32);
@@ -1457,7 +1477,7 @@ async fn explicit_native_mappings_require_matching_shape_and_unit() {
                 .await
                 .unwrap()
         });
-        let server = Server::start(
+        let (server, port, _) = Server::native(
             dir.path(),
             &[
                 "--otlp-grpc",
@@ -1466,11 +1486,8 @@ async fn explicit_native_mappings_require_matching_shape_and_unit() {
                 "100",
                 "--native-mapping",
                 mapping,
-                "--receive-http",
-                &port,
-                "--receiver-token-file",
-                "auth",
             ],
+            false,
         );
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         for signal in ["logs", "traces"] {
