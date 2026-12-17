@@ -541,3 +541,37 @@ impl History {
         Ok((batch, done))
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/common/opencode.rs"]
+mod fixture;
+
+#[cfg(test)]
+#[tokio::test]
+async fn history_uses_one_wal_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("source.sqlite");
+    let mut writer = fixture::database(&path).await;
+    for i in 0..=PAGE {
+        fixture::row_in(&mut writer, &i.to_string(), "other", 2000, "openai", None).await;
+    }
+    let secret = &[0; 32];
+    let mut history = History::open(&path).await.unwrap();
+    assert!(!history.page(secret).await.unwrap().1);
+    sqlx::query(
+        "UPDATE session_message SET data=json_set(data,'$.time.completed',3000) WHERE rowid=?",
+    )
+    .bind((PAGE + 1) as i64)
+    .execute(&mut writer)
+    .await
+    .unwrap();
+    fixture::row_in(&mut writer, "late", "other", 2000, "openai", Some(3000)).await;
+    let (page, done) = history.page(secret).await.unwrap();
+    assert!(done);
+    assert_eq!((page.rows, page.unfinished, page.usage.len()), (1, 1, 0));
+    let mut next = History::open(&path).await.unwrap();
+    assert!(!next.page(secret).await.unwrap().1);
+    let (page, done) = next.page(secret).await.unwrap();
+    assert!(done);
+    assert_eq!((page.rows, page.unfinished, page.usage.len()), (2, 0, 2));
+}
