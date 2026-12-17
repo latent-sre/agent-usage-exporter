@@ -612,6 +612,11 @@ impl Writer<'_> {
                         revision = rev;
                     }
                     if revision > 1 && !canonical.deleted && deleted == 0 {
+                        // A peer may have corrected from a narrower baseline.
+                        if revision > rev && canonical.agent == Agent::Codex && conflicted == 0 {
+                            canonical.interval_start =
+                                prior.interval_start.min(canonical.interval_start);
+                        }
                         // Preserve the receiver's own selected original across
                         // independent corrections and retries. A disputed
                         // initial quantity is not a trustworthy route basis.
@@ -626,15 +631,23 @@ impl Writer<'_> {
                         canonical.provider =
                             crate::provider::Service::merge(prior.provider, canonical.provider);
                     }
-                    if revision > rev && deleted == 0 && canonical.span.is_some() {
-                        if canonical.agent == Agent::Codex && conflicted == 0 {
-                            canonical.interval_start =
-                                prior.interval_start.min(canonical.interval_start);
-                        }
-                        // Bind the peer's existing reservations to a correction.
-                        // Never infer a reservation from a rejected observation.
+                    if revision > rev
+                        && deleted == 0
+                        && (conflicted != 0 || canonical.span.is_some())
+                    {
                         let history = recovery::evidence(db, self.scope, self.secret, id).await?;
-                        bind_guards(&mut canonical, history.spans)?;
+                        if conflicted != 0 {
+                            // The selected payload alone cannot establish
+                            // a route when the quantities also disagree.
+                            canonical.provider = crate::provider::Service::merge(
+                                history.latest_provider,
+                                canonical.provider,
+                            );
+                        }
+                        if canonical.span.is_some() {
+                            // Bind only established reservations to a correction.
+                            bind_guards(&mut canonical, history.spans)?;
+                        }
                     } else if revision == rev
                         && canonical.retained.iter().flatten().all(|s| {
                             prior

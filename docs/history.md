@@ -80,7 +80,7 @@ agent-usage-exporter correct --event "$EVENT" --revision 1 --output 90
 agent-usage-exporter correct --event "$EVENT" --revision 1 --output 90 --apply
 ```
 
-For this example the original time bucket now holds 1,090. A stale revision cannot replace the correction. The output field means the recorded output class, preserving a separate reasoning component if present. A `--delete` revision permanently suppresses the event on replay. Earlier normalized evidence remains in the private revision log. This is logical suppression. It does not securely erase history or backups.
+For this example the original time bucket now holds 1,090. A stale revision cannot replace the correction. Correcting a quantity keeps the provider when the competing copies agree and reports `unknown` when their routes disagree, regardless of import order. The output field means the recorded output class, preserving a separate reasoning component if present. A `--delete` revision permanently suppresses the event on replay. Earlier normalized evidence remains in the private revision log. This is logical suppression. It does not securely erase history or backups.
 
 ## Report-time assignments
 
