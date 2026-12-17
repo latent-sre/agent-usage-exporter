@@ -168,6 +168,14 @@
           "quality": {"enum": ["readers_up","partial","unknown"]},
           "classified_tokens": {"type": ["integer","null"], "minimum": 0},
           "unclassified_tokens": {"type": ["integer","null"], "minimum": 0},
+          "forecast_recorder_up": {"type": ["boolean","null"], "description": "Latest profile recorder check, null if absent"},
+          "provider_tokens": {"type": "array", "description": "Recorded provider subset already reflected in classified tokens", "items": {
+            "type": "object", "required": ["agent","model","kind","provider","value"],
+            "properties": {
+              "agent": {"type": "string"}, "model": {"type": "string"}, "kind": {"type": "string"},
+              "provider": {"type": "string"}, "value": {"type": "integer", "minimum": 0}
+            }
+          }},
           "tokens": {"type": "array", "items": {
             "type": "object", "required": ["agent","model","kind","value"],
             "properties": {
@@ -178,6 +186,12 @@
           "readers": {"type": "object", "description": "By agent", "additionalProperties": {
             "type": "object", "properties": {
               "up": {"type": ["boolean","null"]},
+              "quota_up": {"type": ["boolean","null"]},
+              "parse_errors": {"type": ["integer","null"], "minimum": 0},
+              "discrepancies": {"type": ["integer","null"], "minimum": 0},
+              "sessions_started": {"type": ["integer","null"], "minimum": 0},
+              "turns_completed": {"type": ["integer","null"], "minimum": 0},
+              "versions": {"type": "array", "items": {"type": "string"}},
               "last_success": {"type": ["integer","null"]},
               "last_event": {"type": ["integer","null"]},
               "recovered": {"type": ["integer","null"]}

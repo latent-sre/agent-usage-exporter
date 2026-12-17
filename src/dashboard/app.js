@@ -146,23 +146,38 @@ function render() {
     return
   }
   if (active === 'usage') {
+    if (fullScope && data.by_provider) {
+      table('Recorded providers', ['Provider', 'Tokens'], Object.entries(data.by_provider).map(([k, v]) => [k, number(v)]),
+        'Full interval, already included above. Missing means no route. Unknown means unrecognized or disputed evidence.')
+    } else if (!fullScope) section('Provider totals hidden', 'Reset the filters for the full authorized breakdown.')
     table('Usage by day', ['Day','Agent','Model','Events','Tokens'], rows.map(r =>
       [r.date, r.agent, r.model, number(r.usage.events), number(r.usage.tokens)]),
       'Includes accepted corrections. Project and session identifiers are unavailable in this aggregate report.')
     return
   }
   if (active !== 'models') return
-  const models = new Map()
-  for (const r of rows) {
-    const key = r.agent + ' / ' + r.model
-    const entry = models.get(key) || {events: 0, tokens: 0}
-    entry.events += r.usage.events
-    entry.tokens += r.usage.tokens
-    models.set(key, entry)
+  function compare(title, groups, byWorkload) {
+    const models = new Map()
+    for (const r of groups) {
+      const labels = [r.agent, r.model]
+      if (byWorkload) labels.unshift(r.workload ?? 'Unknown')
+      const key = labels.join(' / ')
+      const entry = models.get(key) || {labels, events: 0, tokens: 0}
+      entry.events += r.usage.events
+      entry.tokens += r.usage.tokens
+      models.set(key, entry)
+    }
+    const headers = ['Agent', 'Model', 'Events', 'Tokens', 'Tokens / event']
+    if (byWorkload) headers.unshift('Workload')
+    table(title, headers, [...models.values()].map(v =>
+      [...v.labels, number(v.events), number(v.tokens), number(v.events ? Math.round(v.tokens / v.events) : null)]),
+      byWorkload ? 'Compare similar workloads only. Unknown groups lack a workload label. Version attribution is unavailable.' :
+        'An event may cover several requests. Compare sample sizes before drawing conclusions.')
   }
-  table('Models', ['Agent / model','Events','Tokens','Tokens / event'], [...models].map(([key,v]) =>
-    [key, number(v.events), number(v.tokens), number(Math.round(v.tokens / v.events))]),
-    'An event may cover several requests. Versions and workload mix are unavailable for comparison.')
+  compare('Models', rows, false)
+  if (Array.isArray(data.detail) && !data.detail_truncated) {
+    compare('Models by workload', data.detail.filter(r => selected(r, fields)), true)
+  }
 }
 function read(path, control) {
   return fetch(path, {headers: {Authorization:'Bearer ' + token},
@@ -233,6 +248,13 @@ function renderLive() {
     table('Since exporter start', ['Agent','Model','Class','Tokens'],
       data.tokens.map(r => [r.agent, r.model, r.kind, number(r.value)]),
       'Recovery is separate. Active session duration and context occupancy are unavailable.')
+    table('Recorded provider routes', ['Agent','Model','Provider','Class','Tokens'],
+      (data.provider_tokens ?? []).map(r => [r.agent, r.model, r.provider, r.kind, number(r.value)]),
+      'Already included in classified tokens. Routes may be absent and cannot identify a payer.')
+    const events = health.filter(([,r]) => r.sessions_started != null || r.turns_completed != null || r.versions?.length)
+    if (events.length) table('Session activity', ['Agent','Starts','Completed turns','Observed CLI versions'],
+      events.map(([agent,r]) => [agent, number(r.sessions_started), number(r.turns_completed), r.versions?.join(', ') || 'Unknown']),
+      'Counts since startup. A session start cannot establish whether a session is still open.')
   } else if (active === 'subscriptions') {
     table('Subscription meters',['Scope','Agent','Bucket','Window','Remaining','Observed','Reset'],data.meters.map(r => {
       const balance = r.ambiguous ? 'Ambiguous' : !r.available ? 'Stale or unavailable' :
@@ -242,8 +264,14 @@ function renderLive() {
     }), 'Each scope and window is independent. Times use the browser time zone.')
     projections()
   } else if (active === 'system') {
-    table('Readers', ['Agent','Status','Last check','Last activity','Recovered tokens'],health.map(([agent,r]) =>
-      [agent, r.up == null ? 'Unknown' : r.up ? 'Up' : 'Down', when(r.last_success), when(r.last_event), number(r.recovered)]))
+    const state = value => value == null ? 'Unknown' : value ? 'Up' : 'Down'
+    table('Readers', ['Agent','Source','Quota feed','Last source check','Last activity','Recovered tokens'],health.map(([agent,r]) =>
+      [agent, state(r.up), state(r.quota_up), when(r.last_success), when(r.last_event), number(r.recovered)]),
+      'Unknown means no check was reported. An expired balance can have a healthy quota feed.')
+    table('Collection gaps', ['Agent','Parse errors','Accounting discrepancies'], health.map(([agent,r]) =>
+      [agent, number(r.parse_errors), number(r.discrepancies)]), 'Counts since startup. Check the source before relying on partial totals.')
+    if (data.forecast_recorder_up != null) section('Forecast recorder', data.forecast_recorder_up
+      ? 'Up' : 'Down · History may be incomplete. Check directory permissions and the recording limit.')
   }
 }
 function nextDay(day, n) {

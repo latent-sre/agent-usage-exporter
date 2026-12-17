@@ -98,7 +98,17 @@ def verify(page, binary, root, live):
             assert snapshot["total"]["estimated_nano_usd"] == 30 * (400 * 2500 + 600 * 250 + 80 * 12500)
             assert snapshot["corrected_events"] == 0 and snapshot["oldest_pending_seconds"] is None
         if not live:
+            page.get_by_role("button", name="Models", exact=True).click()
+            comparison = page.get_by_role("table", name="Models by workload")
+            assert "interactive" in comparison.text_content()
+            page.locator("#agent").select_option("agy")
+            assert comparison.locator("tbody tr").count() == 1
+            assert comparison.locator("td").all_text_contents()[-3:] == ["1", "31", "31"]
+            page.locator("#reset").click()
+            page.get_by_role("button", name="Usage", exact=True).click()
+            assert "missing" in page.get_by_role("table", name="Recorded providers").text_content()
             page.locator("#model").select_option("gpt-5")
+            assert not page.get_by_role("table", name="Recorded providers").count()
             page.locator("#agent").select_option("claude")
             page.get_by_text("No matching usage").wait_for()
             assert page.locator(".stat b").last.text_content() == "Unknown"
@@ -186,6 +196,8 @@ def verify_calendar(page, binary, root):
 def verify_quota(page, binary, root):
     command = ["serve", "--codex", "codex.jsonl", "--codex-quota", "--scrape-token-file", "auth"]
     with opened(page, binary, root, command):
+        page.get_by_role("button", name="System", exact=True).click()
+        page.get_by_role("table", name="Readers").get_by_text("codex", exact=True).wait_for(timeout=12000)
         page.get_by_role("button", name="Subscriptions").click()
         page.get_by_text("35%", exact=True).wait_for(timeout=12000)
         meter = page.locator("tbody tr").first.locator("td").all_text_contents()

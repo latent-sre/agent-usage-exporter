@@ -333,6 +333,7 @@ claude = ["claude"]
         db = sqlite3.connect(work / "PRIVATE.db")
         db.executescript(oc_fixture.SCHEMA)
         config.write_text(f"""opencode_db = "PRIVATE.db"
+dashboard = {str(not args.upgrade_from).lower()}
 port = {scrape}
 prices = "prices.toml"
 scrape_token_file = "scrape-token"
@@ -488,6 +489,17 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
         check(13, "ai_unpriced_tokens", {("opencode", "gpt-5", None): 1080, ("codex", "gpt-5", None): 80})
         assert sum(expected.values()) == 2240 and sum(routes.values()) == 2240
         assert sum(n for k, n in routes.items() if k[2] == "openai") == 1160
+        if not args.upgrade_from:
+            raw = read(f"http://{LOCAL}:{scrape}/api/v1/activity", token=scrape_token)
+            assert "PRIVATE" not in raw and scrape_token not in raw
+            view = json.loads(raw)
+            assert view["classified_tokens"] == 2240
+            assert {(r["agent"], r["model"], r["provider"], r["kind"]): r["value"]
+                    for r in view["provider_tokens"]} == routes
+            assert view["readers"]["opencode"]["quota_up"] is True
+            assert "0.177.3" in view["readers"]["codex"]["versions"]
+            assert view["readers"]["codex"]["sessions_started"] == 1
+            print("Authenticated dashboard matched the provider breakdown with 2240 classified.", flush=True)
         # Import the same active WAL twice, then force fresh observations at
         # every sink. A new step would expose any history added to live usage.
         def history(*command):
