@@ -4,6 +4,22 @@ The synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM re
 
 ## v0.2 combined rehearsal
 
+### After the eight PR reviews
+
+On 2026-12-17 UTC, a disposable Linux amd64 checkout combined `04e87e4`, `7c8ba3a`, `866c5ed`, `681472e`, `bf299b6`, `bccc79e`, `3d3b07f` and `46ea7f4` (PRs #23 through #30) over `61ccd6d`. Both numerical order and the sequence #23, #26, #29, #24, #25, #28, #27, #30 produced tree `3786185f0cd27ae807ae427168d4c2f793ccfccd` without manual edits. The qualification record itself was added afterward. This tree is unmerged. Repeat the checks on approved main before signing.
+
+| Check | Result on synthetic inputs |
+| --- | --- |
+| Rust 1.100.1 | 146 regular tests on Linux amd64, 146 release tests with musl and 23 PostgreSQL 18.7 tests passed. Formatting, Clippy, rustdoc, lint, license, audit and content checks passed |
+| Storage | The checksum-verified private v0.1.0-rc.1 executable wrote 80 tokens. The new reader refused version 1 before upgrade. After applying schema and delivery protocol 2, verification matched the old output byte for byte, the old reader and writer refused the store and replay added zero. Two hybrid replicas with matching corrections and contradictory services retained 1,090 tokens under unknown |
+| Statements | A 31-day March ledger yielded 66,650,000 nanodollars at synthetic rates, or −19,933,350,000 after subtracting a $20 subscription. An outdated scan withheld the difference until an idle import. A fully priced OpenCode step spanning the upper bound widened the range by 620,000 nanodollars. A changed statement file left authenticated usage available |
+| Protocols | The scrape, Alloy to Prometheus, Grafana panel queries and decoded OTLP HTTP and gRPC points matched 2,240 tokens split 1,160 and 1,080 between OpenAI and OpenRouter. The priced portion was $0.0026 with 1,160 unpriced tokens. Replay added zero. Restart recovered 1,080 with zero live, then added 1,080 live. The RC1 state upgrade recovered 1,105 Claude, 37 Codex and 531 Antigravity tokens, then added 1,105 Claude tokens once |
+| Quota | A newer HTTP Date refreshed unchanged weekly exhaustion without a database. Three captures added 3, 0 and 3 history rows. At the 4 MiB cap the recorder gauge fell to zero while a new weekly balance of 2% remained visible on the live scrape |
+| Browser | Chromium and Firefox matched 33,511 tokens, CLI JSON, +80 live and recovery after 429 and 503. With the debug build both probed a missing forecast route once and locked on 401. Chromium also showed $19.90 net, explicit zero charges and 3.5 sustainable percentage points per hour. Browser password manager prompts were outside automation |
+| Distribution | The 16,931,768-byte amd64 and 14,576,080-byte arm64 binaries matched their Docker layers. Both extracted demos gave 32 events and 33,511 tokens. The disposable signer and clean verifier checked the manifest, checksums, SBOMs, provenance and two-platform image and rejected a changed manifest. Local arm64 execution used QEMU 10.2.1 |
+
+The offline Cargo update of the three Tonic packages from main reproduced the candidate lockfile after changing the application version. The resolver selected `windows-sys` 0.52.0 for errno, rustix and tempfile. Neither Linux musl dependency tree contains that package. The offline disk-pressure exercise recovered one +80 with no private marker in the scrape, process output or state. All tests used synthetic data. No trusted signing, deployment or publication was attempted.
+
 ### Earlier runs, superseded
 
 The next two runs after the initial table below used the same Linux amd64 and emulated arm64 workflow. Each passed 138 regular tests, 22 PostgreSQL tests and 138 musl tests, including replay, both package comparisons, disposable signature verification and rejection of a modified manifest. Both also passed the RC1 upgrade, disk-pressure, Grafana, OTLP and Chromium checks.
