@@ -308,3 +308,152 @@ async fn large_baseline_does_not_replay_on_idle_or_tail_replacement() {
     tx.commit().await.unwrap();
     server.expect(&[&sample("openai", "input", 800)]).await;
 }
+
+#[tokio::test]
+async fn go_quota_has_three_independent_meters_and_no_assumed_month_length() {
+    use serde_json::json;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let _db = database(&root.join(SOURCE)).await;
+    let feed = |input: serde_json::Value, ok: bool, options: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
+            .current_dir(root)
+            .args(["opencode-quota", "--directory", "go"])
+            .args(options)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes());
+        let result = child.wait_with_output().unwrap();
+        assert_eq!(result.status.success(), ok);
+        assert!(
+            result.stdout.is_empty()
+                && !String::from_utf8_lossy(&result.stderr).contains("PRIVATE")
+        );
+    };
+    let at = (time::OffsetDateTime::now_utc() + time::Duration::hours(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let base = time::OffsetDateTime::now_utc();
+    let observed = base
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let expiry = |days| {
+        (base + time::Duration::days(days))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    let capture = |data, ok| feed(data, ok, &["--observed-at", &observed]);
+    let mut response = json!({"PRIVATE":true,"usage":{
+        "rolling":{"status":"ok","percent":30,"resetsAt":at},
+        "weekly":{"status":"rate-limited","percent":100,"resetsAt":expiry(2)},
+        "monthly":{"status":"ok","percent":50,"resetsAt":expiry(12)}}});
+    feed(response.clone(), false, &[]);
+    assert!(!root.join("go").exists());
+    capture(response.clone(), true);
+    let file = root.join("go/opencode-quota.json");
+    let original = fs::read_to_string(&file).unwrap();
+    assert!(!original.contains("PRIVATE"));
+    capture(response.clone(), true);
+    for invalid in [
+        json!(101),
+        json!(-1),
+        json!("PRIVATE"),
+        json!(99.5),
+        json!(100),
+    ] {
+        response["usage"]["rolling"]["percent"] = invalid;
+        capture(response.clone(), false);
+    }
+    capture(json!({"error":{"message":"PRIVATE"}}), false);
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    let args = [
+        "--opencode-db",
+        SOURCE,
+        "--opencode-quota-dir",
+        "go",
+        "--quota-ttl",
+        "3",
+    ];
+    async fn ready(server: &Server, status: u16) {
+        let url = server.1.replace("/metrics", "/readyz");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while client.get(&url).send().await.unwrap().status() != status {
+            assert!(Instant::now() < until, "expected readiness {status}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    let server = Server::start(root, &args);
+    let body=server.expect(&[UP_OC,
+        r#"ai_quota_remaining_ratio{agent="opencode",bucket="go_rolling",scope="local",window="five_hour"} 0.7"#,
+        r#"ai_quota_remaining_ratio{agent="opencode",bucket="go_weekly",scope="local",window="weekly"} 0"#,
+        r#"ai_quota_remaining_ratio{agent="opencode",bucket="go_monthly",scope="local",window="monthly"} 0.5"#,
+    ]).await;
+    assert!(
+        !body.contains(r#"ai_quota_window_duration_seconds{agent="opencode",bucket="go_monthly""#)
+    );
+    let expired=server.expect(&[UP_OC,r#"ai_quota_available{agent="opencode",bucket="go_weekly",scope="local",window="weekly"} 0"#]).await;
+    assert!(!expired.contains("ai_quota_remaining_ratio{"));
+    ready(&server, 200).await;
+    let now = || {
+        time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    let stamp = now();
+    response["usage"]["rolling"]["percent"] = json!(100);
+    feed(response.clone(), false, &["--observed-at", &stamp]);
+    let body=server.expect(&[r#"ai_quota_exhausted{agent="opencode",bucket="go_weekly",scope="local",window="weekly"} 1"#]).await;
+    assert!(!body.contains(r#"ai_quota_remaining_ratio{agent="opencode",bucket="go_rolling""#));
+    let saved = fs::read_to_string(&file).unwrap();
+    response["usage"]["rolling"]["percent"] = json!(30);
+    response["usage"]["weekly"]["percent"] = json!(99);
+    response["usage"]["weekly"]["status"] = json!("ok");
+    for invalid in [&at[..], "2000-01-01T00:00:00Z", "PRIVATE"] {
+        feed(response.clone(), false, &["--observed-at", invalid]);
+    }
+    assert_eq!(saved, fs::read_to_string(&file).unwrap());
+    feed(response.clone(), true, &["--observed-at", &now()]);
+    drop(server);
+    let saved_feed = root.join("saved-go");
+    fs::rename(root.join("go"), &saved_feed).unwrap();
+    let standalone = Server::start(root, &["--opencode-quota-dir", "go"]);
+    let down = r#"ai_collector_feature_up{agent="opencode",feature="quota"} 0"#;
+    standalone.expect(&[down]).await;
+    ready(&standalone, 503).await;
+    fs::rename(saved_feed, root.join("go")).unwrap();
+    let body=standalone.expect(&[r#"ai_quota_remaining_ratio{agent="opencode",bucket="go_weekly",scope="local",window="weekly"} 0.01"#]).await;
+    assert!(!body.contains(r#"ai_tokens_total{agent="opencode""#));
+    ready(&standalone, 200).await;
+    let snapshot = fs::read(&file).unwrap();
+    fs::write(&file, b"{} invalid").unwrap();
+    standalone.expect(&[down]).await;
+    ready(&standalone, 503).await;
+    // An unchanged invalid snapshot must remain unhealthy on subsequent polls.
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    ready(&standalone, 503).await;
+    fs::write(&file, snapshot).unwrap();
+    ready(&standalone, 200).await;
+    response["usage"]["weekly"]["percent"] = json!(0);
+    response["usage"]["weekly"]["resetsAt"] = json!(expiry(7));
+    feed(response.clone(), true, &["--observed-at", &now()]);
+    standalone.expect(&[
+        r#"ai_quota_remaining_ratio{agent="opencode",bucket="go_weekly",scope="local",window="weekly"} 1"#,
+        &format!(r#"ai_quota_reset_timestamp_seconds{{agent="opencode",bucket="go_weekly",scope="local",window="weekly"}} {}"#,base.unix_timestamp()+7*86400),
+        &format!(r#"ai_quota_reset_timestamp_seconds{{agent="opencode",bucket="go_monthly",scope="local",window="monthly"}} {}"#,base.unix_timestamp()+12*86400)
+    ]).await;
+    response["usage"]["weekly"]["percent"] = json!(99);
+    capture(response, false);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&file).unwrap()).unwrap()["slots"]
+            [1]["used"],
+        0
+    );
+}

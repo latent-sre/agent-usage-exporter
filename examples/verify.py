@@ -342,6 +342,7 @@ otlp_http = {http}
 otlp_grpc = {grpc}
 poll_ms = 100
 export_ms = 500
+opencode_quota_dir = "go"
 [sources]
 codex = "codex"
 """)
@@ -421,6 +422,38 @@ codex = "codex"
     if args.opencode:
         # The routes come from the recorded model, independent of the model ID.
         start_time = time.monotonic()
+        observed = int(time.time())
+        deadlines = {"rolling": observed + 3600, "weekly": observed + 15, "monthly": observed + 864000}
+        dims = ("agent", "bucket", "scope", "window")
+        rolling = ("opencode", "go_rolling", "local", "five_hour")
+        weekly = ("opencode", "go_weekly", "local", "weekly")
+        monthly = ("opencode", "go_monthly", "local", "monthly")
+
+        def capture_go(when, used):
+            def stamp(at):
+                return datetime.datetime.fromtimestamp(at, datetime.timezone.utc).isoformat()
+            payload = {"usage": {key: dict(status="rate-limited" if pct == 100 else "ok",
+                                           percent=pct, resetsAt=stamp(deadlines[key]))
+                                 for key, pct in zip(("rolling", "weekly", "monthly"), used, strict=True)},
+                       "account": "PRIVATE"}
+            subprocess.run([initial, "opencode-quota", "--directory", work / "go",
+                            "--observed-at", stamp(when)], input=json.dumps(payload).encode(), check=True)
+
+        capture_go(observed, (30, 100, 50))
+        check(8, "ai_quota_remaining_ratio", {rolling: 0.7, weekly: 0, monthly: 0.5}, dims, gauge=True)
+        check(None, "ai_quota_reset_timestamp_seconds",
+              {rolling: observed + 3600, weekly: observed + 15, monthly: observed + 864000}, dims, gauge=True)
+        check(None, "ai_quota_window_duration_seconds", {rolling: 18000, weekly: 604800}, dims, gauge=True)
+        check(None, "ai_quota_last_observation_timestamp_seconds",
+              dict.fromkeys([rolling, weekly, monthly], observed), dims, gauge=True)
+        # Wait for only the weekly meter to expire. Then observe a new period.
+        check(15, "ai_quota_available", {rolling: 1, weekly: 0, monthly: 1}, dims, gauge=True)
+        renewed = int(time.time())
+        deadlines["weekly"] = renewed + 604800
+        capture_go(renewed, (30, 0, 50))
+        check(8, "ai_quota_remaining_ratio", {rolling: 0.7, weekly: 1, monthly: 0.5}, dims, gauge=True)
+        check(None, "ai_quota_reset_timestamp_seconds",
+              {rolling: observed + 3600, weekly: renewed + 604800, monthly: observed + 864000}, dims, gauge=True)
         counts = dict(input=400, output=50, reasoning=30, cache_read=600, cache_write=0)
         now = time.time_ns() // 1_000_000
         for mid, sid, created, route in [("copy", "child", 1999, "openai"),
