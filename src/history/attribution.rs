@@ -22,7 +22,7 @@ struct Assignment {
 }
 #[derive(Deserialize, Serialize, Ord, PartialOrd, Eq, PartialEq, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
-enum Billing {
+pub(super) enum Billing {
     Subscription,
     Api,
     Credits,
@@ -32,7 +32,7 @@ enum Billing {
 }
 #[derive(Deserialize, Serialize, Ord, PartialOrd, Eq, PartialEq, Default, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
-enum Evidence {
+pub(super) enum Evidence {
     #[default]
     Configured,
     Verified,
@@ -93,11 +93,11 @@ enum Resolution<'a> {
 }
 
 #[derive(Default, Serialize)]
-struct Grouping {
-    account: BTreeMap<String, u64>,
-    billing: BTreeMap<Billing, u64>,
-    evidence: BTreeMap<Evidence, u64>,
-    assigned: usize,
+pub(super) struct Grouping {
+    pub account: BTreeMap<String, u64>,
+    pub billing: BTreeMap<Billing, u64>,
+    pub evidence: BTreeMap<Evidence, u64>,
+    pub assigned: usize,
     conflicts: usize,
     outside_interval: usize,
     unmatched: usize,
@@ -139,7 +139,7 @@ impl Grouping {
         *self.account.entry(alias.to_owned()).or_default() += tokens;
         *self.billing.entry(billing).or_default() += tokens;
     }
-    fn diagnostics(&self) -> Value {
+    pub fn diagnostics(&self) -> Value {
         json!({"unmatched":self.unmatched,"conflicts":self.conflicts,"outside_interval":self.outside_interval})
     }
 }
@@ -199,20 +199,17 @@ impl<'a> Breakdown<'a> {
         }
         Ok(())
     }
-    pub fn write(self, report: &mut Value) {
-        let (_, current) = self.current;
-        if let Some((_, next)) = self.proposed {
-            let mut preview = next.diagnostics();
-            preview["assigned"] = next.assigned.into();
-            preview["account_delta"] = json!(delta(&current.account, &next.account));
-            preview["billing_delta"] = json!(delta(&current.billing, &next.billing));
-            preview["evidence_tokens"] = json!(next.evidence);
-            report["assignment_preview"] = preview;
-        }
-        report["assignment_issues"] = current.diagnostics();
-        report["assignment_evidence_tokens"] = json!(current.evidence);
-        report["by_billing"] = json!(current.billing);
-        report["by_account"] = json!(current.account);
-        report["assigned_events"] = current.assigned.into();
+    pub fn current(&self) -> &Grouping {
+        &self.current.1
+    }
+    pub fn preview(&self) -> Option<Value> {
+        let current = self.current();
+        let (_, next) = self.proposed.as_ref()?;
+        let mut preview = next.diagnostics();
+        preview["assigned"] = next.assigned.into();
+        preview["account_delta"] = json!(delta(&current.account, &next.account));
+        preview["billing_delta"] = json!(delta(&current.billing, &next.billing));
+        preview["evidence_tokens"] = json!(next.evidence);
+        Some(preview)
     }
 }

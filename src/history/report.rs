@@ -225,6 +225,12 @@ impl Report {
                     "groups":rows,
                     "by_provider":breakdown.provider,
                     "by_model":breakdown.model,
+                    "by_billing":breakdown.current().billing,
+                    "by_account":breakdown.current().account,
+                    "assigned_events":breakdown.current().assigned,
+                    "assignment_evidence_tokens":breakdown.current().evidence,
+                    "assignment_issues":breakdown.current().diagnostics(),
+                    "assignment_preview":breakdown.preview(),
                     "unknown_time":unknown_time,
                     "excluded_undated":bounded,
                     "conflicts":conflicts,
@@ -239,7 +245,6 @@ impl Report {
                     "provenance":"derived_from_observations",
                     "coverage":if conflicts>0||coverage.1>0||coverage.2>0||bounded&&unknown_time>0{"partial"}else{"selected_inputs"},
                 });
-                breakdown.write(&mut report);
                 if explain {
                     report["sample"] = serde_json::Value::Array(sample);
                 }
