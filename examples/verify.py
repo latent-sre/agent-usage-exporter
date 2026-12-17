@@ -368,6 +368,11 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
                                            model_provider="openai" if args.opencode else None))), file=out)
         print(json.dumps(dict(type="turn_context", payload=dict(model="gpt-5"))), file=out)
         print(json.dumps(fixture(0, 120)[1]), file=out)
+        if args.check_activity:
+            completed = dict(type="event_msg", timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                             payload=dict(type="task_complete", turn_id="demo"))
+            for _ in range(2):
+                print(json.dumps(completed), file=out)
     # Warm up a previously absent Codex series, then measure the next 80.
     if args.opencode:
         append(fixture(0, 200))
@@ -499,6 +504,7 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
             assert view["readers"]["opencode"]["quota_up"] is True
             assert "0.177.3" in view["readers"]["codex"]["versions"]
             assert view["readers"]["codex"]["sessions_started"] == 1
+            assert view["readers"]["codex"]["turns_completed"] == 1
             print("Authenticated dashboard matched the provider breakdown with 2240 classified.", flush=True)
         # Import the same active WAL twice, then force fresh observations at
         # every sink. A new step would expose any history added to live usage.

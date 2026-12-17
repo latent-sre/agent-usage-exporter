@@ -38,7 +38,7 @@ Counters reset at startup. Never add the history and activity totals together. R
 
 ## Checking collection coverage
 
-These additions are available in the post-RC1 development build. Activity shows classified usage and recorded routes separately. The [OpenCode and Codex check](../examples/README.md#opencode-and-codex) expects 1,080 tokens on each of two OpenCode routes and 80 on Codex. All three appear in the same 2,240 classified total. Never add the provider rows a second time. A service name cannot identify the paid account.
+These additions are available in the post-RC1 development build. Activity shows classified usage and recorded routes separately. Compare the route and classified totals with the [OpenCode and Codex check](../examples/README.md#opencode-and-codex) using `--check-activity`. Never add the provider rows a second time. A service name cannot identify the paid account.
 
 | Input and evidence | What to check |
 | --- | --- |
@@ -46,9 +46,9 @@ These additions are available in the post-RC1 development build. Activity shows 
 | [Codex 0.177.3 fixture and 0.177.4 installed checks](metrics.md#input-coverage) | Check explicit provider metadata, observed versions, session starts and completed turns separately. An observed build cannot identify the version behind each token. |
 | [Claude Code and Antigravity CLI checks](qualification.md#installed-cli-checks) | Inspect source and quota health independently. Missing provider points leave classified tokens visible. |
 
-The headline counts file readers, native OTLP writers and quota feeds separately. Each count includes only reported checks. A standalone Go feed appears under Quota feeds up even without a SQLite reader. System shows per-agent results and cumulative gaps. A failed native writer makes coverage partial even if its quota feed is healthy. After a feed recovers, a stale balance can remain unavailable. A failed forecast recorder can leave meters current while recording stops. Check the [recording limit](forecast.md) before relying on the history.
+The headline separates file readers, native OTLP writers and quota feeds. It shows Unknown until the first check, then counts only reported results. Open System for per-agent readings, cumulative gaps and forecast recorder health. See the [reader quality rules](interfaces.md#read-only-http-api) and [recording limit](forecast.md).
 
-In Usage, reset all filters to see the authorized provider totals. The daily rows cannot allocate routes to a selection. In Models, enable `--workloads` for a second table with event counts and mean tokens per event by workload, agent and model. An event can represent multiple requests. Unknown workloads and mixed versions limit comparisons. The exporter has no current context snapshot or verified session end in these counters. It leaves occupancy and duration unavailable.
+In Usage, reset all filters to see the authorized provider totals. The daily rows cannot allocate routes to a selection. In Models, enable `--workloads` for a second table with event counts and mean tokens per event by workload, agent and model. If detail is disabled or truncated, Models keeps the aggregate table and explains how to obtain the comparison. An event can represent multiple requests. Unknown workloads and mixed versions limit comparisons. The exporter has no current context snapshot or verified session end in these counters. It leaves occupancy and duration unavailable.
 
 ## Browser regression
 

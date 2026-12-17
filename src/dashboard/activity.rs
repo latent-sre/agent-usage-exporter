@@ -10,11 +10,7 @@ struct Reader {
     native_up: Option<bool>,
     quota_up: Option<bool>,
     #[serde(skip)]
-    tokens_enabled: Option<bool>,
-    #[serde(skip)]
-    native_enabled: bool,
-    #[serde(skip)]
-    tokens_up: Option<bool>,
+    checks: Checks,
     parse_errors: Option<u64>,
     discrepancies: Option<u64>,
     sessions_started: Option<u64>,
@@ -25,12 +21,33 @@ struct Reader {
     recovered: Option<u64>,
 }
 
-impl Reader {
-    fn checked(&self) -> bool {
-        if self.native_enabled {
-            return self.native_up.is_some();
+// Keep raw feature gauges separate from the published native writer status.
+#[derive(Default)]
+struct Checks {
+    file_registered: bool,
+    tokens_enabled: Option<bool>,
+    native_enabled: Option<bool>,
+    tokens_up: Option<bool>,
+    transport_up: Option<bool>,
+}
+
+impl Checks {
+    fn native_status(&self) -> Option<bool> {
+        match (self.native_enabled, self.transport_up, self.tokens_up) {
+            (Some(true), Some(false), _) | (Some(true), _, Some(false)) => Some(false),
+            (Some(true), Some(true), Some(true)) => Some(true),
+            _ => None,
         }
-        self.up.is_some() || (self.tokens_enabled == Some(false) && self.quota_up.is_some())
+    }
+
+    fn pending(&self, file_up: Option<bool>, quota_up: Option<bool>) -> bool {
+        if self.file_registered && file_up.is_none() {
+            return true;
+        }
+        if self.native_enabled == Some(true) {
+            return self.native_status().is_none();
+        }
+        file_up.is_none() && !(self.tokens_enabled == Some(false) && quota_up.is_some())
     }
 }
 
@@ -140,27 +157,37 @@ pub(super) fn snapshot(registry: &Registry) -> Option<String> {
                 }
                 "ai_unclassified_tokens_total" => add(&mut unclassified, integer(n)?)?,
                 "ai_collector_up" => readers.entry(agent).or_default().up = Some(n == 1.),
-                "ai_collector_feature_enabled" => {
-                    let reader = readers.entry(agent).or_default();
-                    match label("feature") {
-                        Some("tokens") => reader.tokens_enabled = Some(n == 1.),
-                        Some("native_otlp") => reader.native_enabled = n == 1.,
-                        _ => {}
-                    }
+                // Every configured file reader registers the zero-count scan
+                // before serving, even when OTLP owns this agent's tokens.
+                "ai_collector_records_processed_total" => {
+                    readers.entry(agent).or_default().checks.file_registered = true;
                 }
-                "ai_collector_feature_up" => {
+                name @ ("ai_collector_feature_enabled" | "ai_collector_feature_up") => {
                     let reader = readers.entry(agent).or_default();
-                    match label("feature") {
-                        Some("tokens") => reader.tokens_up = Some(n == 1.),
-                        Some("native_otlp") => reader.native_up = Some(n == 1.),
-                        Some("quota") => reader.quota_up = Some(n == 1.),
+                    let status = Some(n == 1.);
+                    match (name, label("feature")) {
+                        ("ai_collector_feature_enabled", Some("tokens")) => {
+                            reader.checks.tokens_enabled = status
+                        }
+                        ("ai_collector_feature_enabled", Some("native_otlp")) => {
+                            reader.checks.native_enabled = status
+                        }
+                        ("ai_collector_feature_up", Some("tokens")) => {
+                            reader.checks.tokens_up = status
+                        }
+                        ("ai_collector_feature_up", Some("native_otlp")) => {
+                            reader.checks.transport_up = status
+                        }
+                        ("ai_collector_feature_up", Some("quota")) => reader.quota_up = status,
                         _ => {}
                     }
                 }
                 "ai_sessions_started_total" => {
-                    readers.entry(agent).or_default().sessions_started = integer(n)
+                    readers.entry(agent).or_default().sessions_started = Some(integer(n)?)
                 }
-                "ai_turns_total" => readers.entry(agent).or_default().turns_completed = integer(n),
+                "ai_turns_total" => {
+                    readers.entry(agent).or_default().turns_completed = Some(integer(n)?)
+                }
                 "ai_agent_build_info" if n == 1. => {
                     readers
                         .entry(agent)
@@ -241,21 +268,15 @@ pub(super) fn snapshot(registry: &Registry) -> Option<String> {
             Reading { slot, meter }
         })
         .collect();
-    // A native writer can coexist with a file reader and a quota feed.
-    // Require both native checks before claiming success. Either can fail.
+    let mut pending = readers.is_empty();
     for reader in readers.values_mut() {
-        if reader.native_enabled {
-            reader.native_up = match (reader.native_up, reader.tokens_up) {
-                (Some(false), _) | (_, Some(false)) => Some(false),
-                (Some(true), Some(true)) => Some(true),
-                _ => None,
-            };
-        }
+        reader.native_up = reader.checks.native_status();
+        pending |= reader.checks.pending(reader.up, reader.quota_up);
         gaps |= [reader.up, reader.native_up, reader.quota_up].contains(&Some(false));
     }
     let quality = if gaps {
         "partial"
-    } else if readers.is_empty() || readers.values().any(|r| !r.checked()) {
+    } else if pending {
         "unknown"
     } else {
         "readers_up"
@@ -274,6 +295,57 @@ pub(super) fn snapshot(registry: &Registry) -> Option<String> {
 mod tests {
     use super::*;
     use prometheus::{GaugeVec, Opts};
+
+    #[test]
+    fn native_success_cannot_finish_a_pending_file_pass() {
+        use crate::{metrics::Metrics, provider::Agent};
+        use opentelemetry::metrics::MeterProvider;
+        use opentelemetry_sdk::metrics::SdkMeterProvider;
+
+        let registry = Registry::new();
+        let exporter = opentelemetry_prometheus::exporter()
+            .with_registry(registry.clone())
+            .without_units()
+            .without_target_info()
+            .scope_info_enabled(false)
+            .build()
+            .unwrap();
+        let provider = SdkMeterProvider::builder().with_reader(exporter).build();
+        let metrics = Metrics::new(&provider.meter("trial"), None, None);
+        let agent = Agent::Claude;
+        metrics.enable_source(agent, true, false);
+        metrics.feature(agent, "tokens", true);
+        metrics.feature(agent, "native_otlp", true);
+        let quality = || {
+            serde_json::from_str::<serde_json::Value>(&snapshot(&registry).unwrap()).unwrap()["quality"].clone()
+        };
+        assert_eq!(quality(), "readers_up");
+        // File registration precedes the first directory refresh and health check.
+        metrics.enable_source(agent, true, true);
+        metrics.scan(agent, 0, 0, 0, 0, &Default::default());
+        assert_eq!(quality(), "unknown");
+        metrics.health(agent, false, true, 1, 0, true);
+        assert_eq!(quality(), "partial");
+        metrics.health(agent, true, true, 1, 1, true);
+        assert_eq!(quality(), "readers_up");
+        metrics.feature(agent, "tokens", false);
+        assert_eq!(quality(), "partial");
+    }
+
+    #[test]
+    fn malformed_counts_fail_the_projection_instead_of_appearing_absent() {
+        for name in [
+            "ai_sessions_started_total",
+            "ai_turns_total",
+            "ai_collector_accounting_discrepancies_total",
+        ] {
+            let registry = Registry::new();
+            let counter = prometheus::CounterVec::new(Opts::new(name, "test"), &["agent"]).unwrap();
+            counter.with_label_values(&["codex"]).inc_by(0.5);
+            registry.register(Box::new(counter)).unwrap();
+            assert!(snapshot(&registry).is_none(), "{name}");
+        }
+    }
 
     #[test]
     fn standalone_quota_and_recorder_have_independent_health() {

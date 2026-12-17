@@ -148,7 +148,6 @@ async fn claude_quota_is_independent_of_tokens_codex_and_polling() {
 
 #[tokio::test]
 async fn native_writer_failure_is_visible_with_a_healthy_quota_feed() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempdir().unwrap();
     let root = dir.path();
     limits(
@@ -157,11 +156,7 @@ async fn native_writer_failure_is_visible_with_a_healthy_quota_feed() {
         true,
     );
     let receiver = receiver_token(root);
-    let scrape = blake3::hash(&getrandom::u64().unwrap().to_le_bytes())
-        .to_hex()
-        .to_string();
-    fs::write(root.join("scrape"), &scrape).unwrap();
-    fs::set_permissions(root.join("scrape"), fs::Permissions::from_mode(0o600)).unwrap();
+    let scrape = private_token(root, "scrape");
     let (server, port, _) = Server::native(
         root,
         &[

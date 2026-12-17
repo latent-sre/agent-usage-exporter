@@ -105,6 +105,15 @@ def verify(page, binary, root, live):
             assert comparison.locator("tbody tr").count() == 1
             assert comparison.locator("td").all_text_contents()[-3:] == ["1", "31", "31"]
             page.locator("#reset").click()
+            # Reuse the validated aggregate response with the API's truncation marker.
+            truncated = dict(snapshot, detail=[], detail_truncated=True)
+            page.route(endpoint, lambda route: route.fulfill(json=truncated), times=1)
+            page.locator("#refresh").click()
+            page.get_by_text("Detail limit exceeded.", exact=False).wait_for(timeout=3000)
+            assert comparison.count() == 0
+            assert page.get_by_role("table", name="Models", exact=True).count() == 1
+            page.locator("#refresh").click()
+            comparison.wait_for(timeout=3000)
             page.get_by_role("button", name="Usage", exact=True).click()
             assert "missing" in page.get_by_role("table", name="Recorded providers").text_content()
             page.locator("#model").select_option("gpt-5")
@@ -189,8 +198,41 @@ def verify_calendar(page, binary, root):
         assert page.locator(".stat b").all_text_contents() == ["30", "2", "30", "Unknown"]
         page.get_by_role("button", name="Workloads").click()
         page.get_by_text("Details unavailable", exact=True).wait_for()
+        page.get_by_role("button", name="Models", exact=True).click()
+        assert page.get_by_role("table", name="Models by workload").count() == 0
+        assert "Enable --workloads" in page.locator("#content").text_content()
         page.get_by_role("button", name="Costs").click()
         page.get_by_text("Payments unavailable", exact=True).wait_for()
+
+
+def verify_codex_activity(page, binary, root):
+    source = root / "session"
+    source.write_text("")
+    args = ["serve", "--scrape-token-file", "auth", "--codex", "session"]
+    with opened(page, binary, root, args):
+        page.locator("#scope").filter(has_text="readers up").wait_for(timeout=12000)
+        stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        rows = [dict(type="session_meta", timestamp=stamp,
+                     payload=dict(id="PRIVATE", cli_version="0.177.3", model_provider="openai")),
+                dict(type="turn_context", payload=dict(model="gpt-5"))]
+        for n in [0, 80]:
+            counts = dict(input_tokens=0, cached_input_tokens=0, output_tokens=n,
+                          reasoning_output_tokens=0, total_tokens=n)
+            rows.append(dict(type="event_msg", timestamp=stamp,
+                             payload=dict(type="token_count", info=dict(total_token_usage=counts))))
+        complete = dict(type="event_msg", timestamp=stamp, payload=dict(type="task_complete", turn_id="PRIVATE"))
+        with source.open("a") as out:
+            for row in [*rows, complete, complete]:
+                print(json.dumps(row), file=out)
+        routes = page.get_by_role("table", name="Recorded provider routes")
+        routes.get_by_text("80", exact=True).wait_for(timeout=12000)
+        route = routes.locator("tbody tr").filter(has_text="80")
+        assert route.locator("td").all_text_contents() == ["codex", "gpt-5", "openai", "output", "80"]
+        events = page.get_by_role("table", name="Session activity")
+        assert events.locator("td").all_text_contents() == ["codex", "1", "1", "0.177.3"]
+        page.get_by_role("button", name="System").click()
+        gaps = page.get_by_role("table", name="Collection gaps")
+        assert gaps.locator("td").all_text_contents() == ["codex", "0", "0"]
 
 
 def verify_reader_summary(page, binary, root):
@@ -206,10 +248,13 @@ def verify_reader_summary(page, binary, root):
         return dict(zip(page.locator(".stat span").all_text_contents(),
                         page.locator(".stat b").all_text_contents(), strict=True))
 
-    with opened(page, binary, root, [*args, "go"]):
+    with opened(page, binary, root, [*args, "go", "--forecast-dir", "trend"]):
         page.locator("#scope").filter(has_text="readers up").wait_for(timeout=12000)
         values = summary()
         assert values.get("Quota feeds up") == "1 / 1", values
+        page.get_by_role("button", name="System").click()
+        recorder = page.locator("article").filter(has_text="Forecast recorder")
+        assert recorder.locator("p").text_content() == "Up"
     (root / "source").write_text("")
     with opened(page, binary, root, [*args, "absent", "--claude", "source"]):
         page.locator("#scope").filter(has_text="partial").wait_for(timeout=12000)
@@ -246,6 +291,7 @@ if __name__ == "__main__":
         readers = Path(tmp) / "readers"
         readers.mkdir(mode=0o700)
         verify_reader_summary(tab, executable, readers)
+        verify_codex_activity(tab, executable, readers)
         calendar = Path(tmp) / "calendar"
         calendar.mkdir(mode=0o700)
         verify_calendar(tab, executable, calendar)

@@ -64,7 +64,8 @@ function render() {
   for (const b of $('views').children) b.setAttribute('aria-pressed', b.dataset.view === active)
   $('filters').hidden = live || active === 'system'
   if (live) return renderLive()
-  const detail = active === 'workloads' && Array.isArray(data.detail) && !data.detail_truncated
+  const detailAvailable = Array.isArray(data.detail) && !data.detail_truncated
+  const detail = active === 'workloads' && detailAvailable
   $('workloadFilter').hidden = $('projectFilter').hidden = !detail
   const fields = detail ? ['agent', 'model', 'workload', 'project'] : ['agent', 'model']
   const rows = (detail ? data.detail : data.groups).filter(r => selected(r, fields))
@@ -90,9 +91,12 @@ function render() {
   }
   stats([['Tokens', number(tokens)], ['Events', number(events)], ['Unpriced tokens', number(unpriced)],
          ['API estimate', usd(estimate)]])
-  if (active === 'workloads' && !detail) return section('Details unavailable',
-    data.detail_truncated ? 'Detail limit exceeded. Select a shorter reporting interval at startup.' :
-      'Enable --workloads on the historical API to include private groups.')
+  if (!detailAvailable && (active === 'workloads' || active === 'models')) {
+    section('Details unavailable', data.detail_truncated
+      ? 'Detail limit exceeded. Select a shorter reporting interval at startup.'
+      : 'Enable --workloads on the historical API to include private groups.')
+    if (active === 'workloads') return
+  }
   if (!rows.length && active !== 'costs') return data.groups.length
     ? section('No matching usage', 'Change the filters or import usage for this period.')
     : section('No recorded usage', 'This interval has no credited events. Check coverage under System.')
@@ -175,7 +179,7 @@ function render() {
         'An event may cover several requests. Compare sample sizes before drawing conclusions.')
   }
   compare('Models', rows, false)
-  if (Array.isArray(data.detail) && !data.detail_truncated) {
+  if (detailAvailable) {
     compare('Models by workload', data.detail.filter(r => selected(r, fields)), true)
   }
 }
@@ -246,7 +250,7 @@ function renderLive() {
   const meters = data.meters.filter(r => r.available != null)
   stats([['Classified tokens', number(data.classified_tokens)],
          ['Unclassified', number(data.unclassified_tokens)],
-         ...checks,
+         ...(checks.length ? checks : [['Reader checks', 'Unknown']]),
          ['Fresh meters', meters.length ? number(meters.filter(r => r.available).length) : 'Unknown']])
   if (active === 'activity') {
     table('Since exporter start', ['Agent','Model','Class','Tokens'],
