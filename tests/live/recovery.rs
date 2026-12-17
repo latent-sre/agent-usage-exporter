@@ -181,20 +181,7 @@ async fn unmarked_cursor_and_native_writer_do_not_claim_recovery() {
     drop(after);
     append(&path, &dated(&row("covered-by-native", 80)));
     super::receiver_token(dir.path());
-    let listener = super::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port().to_string();
-    drop(listener);
-    let native = Server::start(
-        dir.path(),
-        &[
-            "--claude",
-            "a",
-            "--receive-http",
-            &port,
-            "--receiver-token-file",
-            "auth",
-        ],
-    );
+    let (native, _, _) = Server::native(dir.path(), &["--claude", "a"], false);
     let body = native
         .expect(&[
             UP,
