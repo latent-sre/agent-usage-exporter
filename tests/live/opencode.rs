@@ -383,11 +383,22 @@ async fn go_quota_has_three_independent_meters_and_no_assumed_month_length() {
     let at = (time::OffsetDateTime::now_utc() + time::Duration::hours(1))
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
-    let capture = |data, ok| feed(data, ok, &[]);
+    let base = time::OffsetDateTime::now_utc();
+    let observed = base
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let expiry = |days| {
+        (base + time::Duration::days(days))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    let capture = |data, ok| feed(data, ok, &["--observed-at", &observed]);
     let mut response = json!({"PRIVATE":true,"usage":{
         "rolling":{"status":"ok","percent":30,"resetsAt":at},
-        "weekly":{"status":"rate-limited","percent":100,"resetsAt":at},
-        "monthly":{"status":"ok","percent":50,"resetsAt":at}}});
+        "weekly":{"status":"rate-limited","percent":100,"resetsAt":expiry(2)},
+        "monthly":{"status":"ok","percent":50,"resetsAt":expiry(12)}}});
+    feed(response.clone(), false, &[]);
+    assert!(!root.join("go").exists());
     capture(response.clone(), true);
     let file = root.join("go/opencode-quota.json");
     let original = fs::read_to_string(&file).unwrap();
@@ -447,4 +458,19 @@ async fn go_quota_has_three_independent_meters_and_no_assumed_month_length() {
     let standalone = Server::start(root, &["--opencode-quota-dir", "go"]);
     let body=standalone.expect(&[r#"ai_quota_remaining_ratio{agent="opencode",bucket="go_weekly",scope="local",window="weekly"} 0.01"#]).await;
     assert!(!body.contains(r#"ai_tokens_total{agent="opencode""#));
+    response["usage"]["weekly"]["percent"] = json!(0);
+    response["usage"]["weekly"]["resetsAt"] = json!(expiry(7));
+    feed(response.clone(), true, &["--observed-at", &now()]);
+    standalone.expect(&[
+        r#"ai_quota_remaining_ratio{agent="opencode",bucket="go_weekly",scope="local",window="weekly"} 1"#,
+        &format!(r#"ai_quota_reset_timestamp_seconds{{agent="opencode",bucket="go_weekly",scope="local",window="weekly"}} {}"#,base.unix_timestamp()+7*86400),
+        &format!(r#"ai_quota_reset_timestamp_seconds{{agent="opencode",bucket="go_monthly",scope="local",window="monthly"}} {}"#,base.unix_timestamp()+12*86400)
+    ]).await;
+    response["usage"]["weekly"]["percent"] = json!(99);
+    capture(response, false);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&file).unwrap()).unwrap()["slots"]
+            [1]["used"],
+        0
+    );
 }

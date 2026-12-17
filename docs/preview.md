@@ -303,16 +303,17 @@ Trace and log processing stay disabled. The only exposed OTLP service is Metrics
 
 ## OpenCode Go quota
 
-OpenCode's [Go usage endpoint](https://opencode.ai/docs/console/go/#usage) reports three separate meters for one subscription. The exporter makes **no request**. An operator who already obtains a fresh successful response can pipe its JSON directly to `agent-usage-exporter opencode-quota --directory go`. Keep the requesting tool, access key and provider response outside exporter configuration and logs. Check the request status before capture. Never pipe an authentication file. Use one ordered feed per private directory.
+OpenCode's [Go usage endpoint](https://opencode.ai/docs/console/go/#usage) reports three separate meters for one subscription. The exporter makes **no request**. An operator who already obtains a fresh successful response can pipe its JSON directly to `agent-usage-exporter opencode-quota --directory go --observed-at "$response_date"`. Keep the requesting tool, access key and provider response outside exporter configuration and logs. Check the request status before capture. Never pipe an authentication file. Use one ordered feed per private directory.
 
-Pass `--observed-at` with the original HTTP Date header or a trusted RFC 3339 observation time. A newer time refreshes unchanged readings. Future and older times are refused. Without this option, an unchanged weekly 100% reading disappears after the default five-minute TTL. A failed meter leaves its prior reading to expire while valid siblings update. Check the exit status.
+Pass `--observed-at` with the original HTTP Date header or a trusted RFC 3339 observation time. A newer time refreshes unchanged readings. Future and older times are refused. The helper rejects undated input. Never substitute a replay time. A failed meter leaves its prior reading to expire while valid siblings update. Check the exit status.
 
 For a synthetic trial use `serve --opencode-quota-dir go` alone or set `opencode_quota_dir = "go"` at the top of a profile. The database is optional. From that directory on Linux run the following commands.
 
 ```sh
+observed=$(date -u +%FT%TZ)
 reset=$(date -u -d '+1 hour' +%FT%TZ)
 printf '{"usage":{"rolling":{"status":"ok","percent":30,"resetsAt":"%s"},"weekly":{"status":"rate-limited","percent":100,"resetsAt":"%s"},"monthly":{"status":"ok","percent":50,"resetsAt":"%s"}}}\n' "$reset" "$reset" "$reset" |
-  agent-usage-exporter opencode-quota --directory go
+  agent-usage-exporter opencode-quota --directory go --observed-at "$observed"
 agent-usage-exporter doctor
 agent-usage-exporter serve --config exporter.toml
 ```

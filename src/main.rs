@@ -137,7 +137,7 @@ enum Command {
     OpencodeQuota {
         /// Trusted response Date header or RFC 3339 fetch time. Never use the replay time.
         #[arg(long)]
-        observed_at: Option<String>,
+        observed_at: String,
         #[arg(long)]
         directory: PathBuf,
     },
@@ -260,11 +260,11 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 "Check source, provider mode and private config. Preserve existing rollback and concurrent edits."
             });
         }
-        Command::ClaudeQuota {directory} => return quota::status::capture::<quota::claude::Snapshot>(&directory)
+        Command::ClaudeQuota {directory} => return quota::status::capture::<quota::claude::Snapshot>(&directory,None)
             .map_err(|_| "Check Claude status line input and private quota directory."),
-        Command::AgyQuota {directory} => return quota::status::capture::<quota::agy::Snapshot>(&directory)
+        Command::AgyQuota {directory} => return quota::status::capture::<quota::agy::Snapshot>(&directory,None)
             .map_err(|_| "Check Antigravity status line input and private quota directory."),
-        Command::OpencodeQuota {directory, observed_at} => return quota::status::capture_at::<quota::opencode::Snapshot>(&directory, observed_at.as_deref())
+        Command::OpencodeQuota {directory, observed_at} => return quota::status::capture::<quota::opencode::Snapshot>(&directory,Some(&observed_at))
             .map_err(|_| "Check Go input, observation time and private directory. Valid meters may have updated."),
         Command::ConfigSchema => return config::schema(),
         Command::Doctor { config } => return config::load(&config)?.doctor().await,
@@ -319,6 +319,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             );
         }
     }
+    let mut quota_sources: Vec<_> = quota::status::sources(&args).collect();
     let sdk = builder.build();
     let meter = sdk.meter("agent-usage-exporter");
     let metrics = Arc::new(Metrics::new(
@@ -406,21 +407,12 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
         let _ = axum::serve(listener, app).await;
     });
     println!("http://{addr}/metrics");
-    let mut claude_quota = args.claude_quota_dir.map(quota::status::Source::new);
-    let mut opencode_quota = args.opencode_quota_dir.map(quota::status::Source::new);
-    let mut agy_quota = args.agy_quota_dir.map(quota::status::Source::new);
     let mut next_discovery = std::time::Instant::now();
     let mut recovering = true;
     loop {
         if std::time::Instant::now() >= next_discovery {
-            if let Some(source) = &mut claude_quota {
-                source.poll::<quota::claude::Snapshot>(&metrics);
-            }
-            if let Some(source) = &mut opencode_quota {
-                source.poll::<quota::opencode::Snapshot>(&metrics);
-            }
-            if let Some(source) = &mut agy_quota {
-                source.poll::<quota::agy::Snapshot>(&metrics);
+            for source in &mut quota_sources {
+                source.poll(&metrics);
             }
             for dir in &mut directories {
                 dir.healthy = dir.refresh(&mut state).await.is_ok();

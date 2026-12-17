@@ -9,22 +9,22 @@ use std::{
 };
 use time::OffsetDateTime;
 
+#[derive(Default)]
+pub struct Merge {
+    pub changed: bool,
+    pub partial: bool,
+}
+
 pub trait Snapshot: Default + Serialize + DeserializeOwned {
     const AGENT: Agent;
     const NAME: &'static str;
     type Input;
     fn parse(data: &[u8]) -> Result<Option<Self::Input>>;
-    fn merge(&mut self, input: Self::Input, observed_ns: i64, confirmed: bool) -> Result<bool>;
-    fn partial(&self) -> bool {
-        false
-    }
+    fn merge(&mut self, input: Self::Input, observed_ns: i64) -> Result<Merge>;
     fn readings(&self) -> Result<Vec<Reading>>;
 }
 
-pub fn capture<S: Snapshot>(dir: &Path) -> Result<()> {
-    capture_at::<S>(dir, None)
-}
-pub fn capture_at<S: Snapshot>(dir: &Path, observed_at: Option<&str>) -> Result<()> {
+pub fn capture<S: Snapshot>(dir: &Path, observed_at: Option<&str>) -> Result<()> {
     const LIMIT: u64 = 1024 * 1024;
     let mut data = Vec::new();
     std::io::stdin()
@@ -59,18 +59,14 @@ pub fn capture_at<S: Snapshot>(dir: &Path, observed_at: Option<&str>) -> Result<
     if observed > now {
         return Err("future observation".into());
     }
-    let changed = snapshot.merge(
-        input,
-        observed.unix_timestamp_nanos().try_into()?,
-        observed_at.is_some(),
-    )?;
+    let result = snapshot.merge(input, observed.unix_timestamp_nanos().try_into()?)?;
     snapshot.readings()?;
-    if changed {
+    if result.changed {
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer(&mut tmp, &snapshot)?;
         tmp.persist(path)?;
     }
-    if snapshot.partial() {
+    if result.partial {
         return Err("partial capture".into());
     }
     Ok(())
@@ -89,15 +85,42 @@ pub fn check<S: Snapshot>(dir: &Path) -> bool {
         .is_ok()
 }
 
+// Keep the CLI, doctor, directory checks and polling on one list of
+// normalized file feeds. Codex quota comes from the session reader.
+pub fn sources(config: &crate::config::Serve) -> impl Iterator<Item = Source> {
+    [
+        Source::configured::<super::claude::Snapshot>(&config.claude_quota_dir),
+        Source::configured::<super::agy::Snapshot>(&config.agy_quota_dir),
+        Source::configured::<super::opencode::Snapshot>(&config.opencode_quota_dir),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 pub struct Source {
-    dir: PathBuf,
+    pub agent: Agent,
+    pub dir: PathBuf,
+    check: fn(&Path) -> bool,
+    update: fn(&mut Self, &Metrics),
     last: Option<blake3::Hash>,
 }
 impl Source {
-    pub fn new(dir: PathBuf) -> Self {
-        Self { dir, last: None }
+    fn configured<S: Snapshot>(dir: &Option<PathBuf>) -> Option<Self> {
+        Some(Self {
+            agent: S::AGENT,
+            dir: dir.clone()?,
+            check: check::<S>,
+            update: Self::read_new::<S>,
+            last: None,
+        })
     }
-    pub fn poll<S: Snapshot>(&mut self, metrics: &Metrics) {
+    pub fn readable(&self) -> bool {
+        (self.check)(&self.dir)
+    }
+    pub fn poll(&mut self, metrics: &Metrics) {
+        (self.update)(self, metrics)
+    }
+    fn read_new<S: Snapshot>(&mut self, metrics: &Metrics) {
         let Some(quota) = &metrics.quota else {
             return;
         };

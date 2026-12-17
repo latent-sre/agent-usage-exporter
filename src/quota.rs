@@ -169,10 +169,7 @@ impl FileOrder {
 type Slot = (&'static str, &'static str);
 pub struct Quota {
     values: Arc<Mutex<BTreeMap<Slot, Reading>>>,
-    codex: bool,
-    claude: bool,
-    agy: bool,
-    opencode: bool,
+    enabled: Vec<Agent>,
 }
 
 pub enum Update {
@@ -183,30 +180,23 @@ pub enum Update {
 
 impl Quota {
     pub fn enabled(&self, agent: Agent) -> bool {
-        match agent {
-            Agent::Claude => self.claude,
-            Agent::Codex => self.codex,
-            Agent::Agy => self.agy,
-            Agent::Opencode => self.opencode,
-        }
+        self.enabled.contains(&agent)
     }
 
     pub fn register(meter: &Meter, config: &crate::config::Serve) -> Option<Self> {
         let age = config.quota_ttl;
-        let codex = config.codex_quota;
-        let claude = config.claude_quota_dir.is_some();
-        let agy = config.agy_quota_dir.is_some();
-        let opencode = config.opencode_quota_dir.is_some();
-        if !codex && !claude && !agy && !opencode {
+        let mut enabled: Vec<_> = status::sources(config).map(|source| source.agent).collect();
+        if config.codex_quota {
+            enabled.push(Agent::Codex);
+        }
+        if enabled.is_empty() {
             return None;
         }
         let store = Self {
             values: Default::default(),
-            codex,
-            claude,
-            agy,
-            opencode,
+            enabled,
         };
+        let agy = store.enabled(Agent::Agy);
         // Observable gauges let a stale value disappear on both SDK readers.
         let register = |name, unit, measure: fn(&Reading, bool) -> Option<u64>| {
             let state = store.values.clone();

@@ -110,7 +110,7 @@ impl status::Snapshot for Snapshot {
         let windows = [q.gemini_five, q.gemini_week, q.third_five, q.third_week];
         Ok(windows.iter().any(Option::is_some).then_some(windows))
     }
-    fn merge(&mut self, input: Self::Input, observed_ns: i64, _: bool) -> Result<bool> {
+    fn merge(&mut self, input: Self::Input, observed_ns: i64) -> Result<status::Merge> {
         let mut changed = false;
         for (slot, window) in self.slots.iter_mut().zip(input) {
             if let Some(w) = window {
@@ -119,7 +119,10 @@ impl status::Snapshot for Snapshot {
                 *slot = Some(next);
             }
         }
-        Ok(changed)
+        Ok(status::Merge {
+            changed,
+            partial: false,
+        })
     }
     fn readings(&self) -> Result<Vec<Reading>> {
         let mut readings = Vec::new();

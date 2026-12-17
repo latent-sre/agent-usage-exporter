@@ -44,7 +44,7 @@ Add `--headless` to replace the interactive agy fixture with a repeated final JS
 
 ### OpenCode and Codex
 
-The OpenCode check feeds the [Go helper](../docs/preview.md#opencode-go-quota) one synthetic response and verifies 70% rolling, 0% weekly and 50% monthly remaining, three reset timestamps and only two fixed durations across all five destinations. No provider login or network access is required.
+The OpenCode check feeds the [Go helper](../docs/preview.md#opencode-go-quota) one synthetic response and verifies 70% rolling, 0% weekly and 50% monthly remaining, three distinct reset timestamps, the supplied observation time, only two fixed durations, independent weekly expiry and recovery to 100% across all five destinations. No provider login or network access is required.
 
 Run `python3 examples/verify.py --grafana-home /usr/share/grafana --opencode --alloy` with a v0.2 development build. The script creates a synthetic SQLite database in WAL mode and appends Codex JSONL. It requires no OpenCode installation or provider credentials.
 

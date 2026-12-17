@@ -261,27 +261,20 @@ impl Serve {
         {
             return Err("Select receiver ports and a private receiver token together.");
         }
-        if let Some(dir) = &self.opencode_quota_dir
-            && (dir == &self.state_dir
-                || Some(dir) == self.agy_quota_dir.as_ref()
-                || Some(dir) == self.claude_quota_dir.as_ref())
-        {
-            return Err("Use separate state and provider quota directories.");
-        }
-        if let Some(dir) = &self.agy_quota_dir {
-            if dir == &self.state_dir || Some(dir) == self.claude_quota_dir.as_ref() {
+        let mut directories = vec![self.state_dir.clone()];
+        for source in crate::quota::status::sources(self) {
+            if directories.contains(&source.dir) {
                 return Err("Use separate state and provider quota directories.");
             }
-            if self.inputs.agy.is_none()
-                && self.inputs.agy_headless.is_none()
-                && self.watch.agy_root.is_none()
-                && !(native && self.native_mapping.unwrap_or_default().agent() == Agent::Agy)
-            {
-                return Err("Select an Antigravity source before enabling local quota.");
-            }
+            directories.push(source.dir);
         }
-        if self.claude_quota_dir.as_ref() == Some(&self.state_dir) {
-            return Err("Use separate state and Claude quota directories.");
+        if self.agy_quota_dir.is_some()
+            && self.inputs.agy.is_none()
+            && self.inputs.agy_headless.is_none()
+            && self.watch.agy_root.is_none()
+            && !(native && self.native_mapping.unwrap_or_default().agent() == Agent::Agy)
+        {
+            return Err("Select an Antigravity source before enabling local quota.");
         }
         if self.claude_quota_dir.is_some()
             && self.inputs.claude.is_empty()
@@ -375,19 +368,9 @@ impl Serve {
             }
         };
         println!("state={state}");
-        if let Some(dir) = &self.claude_quota_dir {
-            let valid = crate::quota::status::check::<crate::quota::claude::Snapshot>(dir);
-            println!("claude quota readable={valid}");
-            ok &= valid;
-        }
-        if let Some(dir) = &self.agy_quota_dir {
-            let valid = crate::quota::status::check::<crate::quota::agy::Snapshot>(dir);
-            println!("agy quota readable={valid}");
-            ok &= valid;
-        }
-        if let Some(dir) = &self.opencode_quota_dir {
-            let valid = crate::quota::status::check::<crate::quota::opencode::Snapshot>(dir);
-            println!("opencode go quota readable={valid}");
+        for source in crate::quota::status::sources(&self) {
+            let valid = source.readable();
+            println!("{} quota readable={valid}", source.agent.name());
             ok &= valid;
         }
         if let Some(db) = &self.opencode_db {
