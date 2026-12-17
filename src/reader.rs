@@ -107,10 +107,24 @@ pub struct Source {
     token_valid: bool,
     partial: Option<(u64, u64, u64, i64, i64)>,
 }
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Prefix {
+    pub session: Key,
+    pub at: Option<i64>,
+    pub total: Option<u64>,
+    // A copy may prove a non-additive baseline using the same endpoint
+    // identity and explicit zero starts for both input and output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<Key>,
+}
+
 #[derive(Default)]
 pub(crate) struct Batch {
     pub(crate) inherited: u64,
     pub(crate) unfinished: u64,
+    // Exact OpenCode step creation times in milliseconds. Whole-second
+    // event dates alone cannot identify an assistant ID reused in a retry.
+    pub(crate) pending_messages: Vec<(Key, i64)>,
     pub(crate) rows: u64,
     pub(crate) invalid: u64,
     pub(crate) huge: u64,
@@ -123,10 +137,12 @@ pub(crate) struct Batch {
     pub(crate) activity: Vec<(Activity, Key, bool)>,
     pub(crate) version: Option<String>,
     pub(crate) quotas: Vec<(quota::Reading, bool)>,
-    new_generation: bool,
+    pub(crate) new_generation: bool,
+    pub(crate) unread: bool,
     quota_invalid: Vec<(&'static str, bool)>,
     pub(crate) token_seen: bool,
     pub(crate) baselines: u64,
+    pub(crate) prefixes: Vec<Prefix>,
 }
 
 fn guard(file: &mut File, offset: u64, secret: &Key) -> io::Result<Key> {
@@ -311,6 +327,7 @@ impl Source {
         let boundary = *self.baseline.get_or_insert(m.len());
         let len = (m.len() - c.offset).min((LIMIT + 1) as u64) as usize;
         if len == 0 {
+            batch.unread = c.skip;
             return Ok((c, batch, true));
         }
         file.seek(SeekFrom::Start(c.offset))?;
@@ -382,7 +399,21 @@ impl Source {
                 }
                 Ok(Record::Baseline) => {
                     batch.token_seen = true;
-                    batch.baselines += 1
+                    batch.baselines += 1;
+                    if live_cutoff.is_none()
+                        && let (Some(session), Some(base)) = (c.context.session, c.context.previous)
+                    {
+                        batch.prefixes.push(Prefix {
+                            session,
+                            at: base.observed,
+                            total: base.last.initial_total(),
+                            endpoint: base
+                                .last
+                                .initial_total()
+                                .is_none()
+                                .then(|| base.last.identity(secret, &session)),
+                        });
+                    }
                 }
                 Ok(Record::SessionStart {
                     time,
@@ -415,6 +446,9 @@ impl Source {
         if consumed > 0 {
             c.guard = guard(&mut file, c.offset, secret)?;
         }
+        // A poll may be caught up while a final row is missing its newline.
+        // History needs the stronger condition for financial comparisons.
+        batch.unread = c.skip || c.offset < m.len();
         let caught_up = c.offset == m.len()
             || (!batch.new_session && len <= LIMIT && batch.rows < BATCH as u64);
         Ok((c, batch, caught_up))

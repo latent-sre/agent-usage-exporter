@@ -1,4 +1,4 @@
-# Invented figures for the synthetic demo model only. One unit is 10^-9 USD.
+# Invented rates for synthetic examples. One unit is 10^-9 USD.
 version = 1
 currency = "USD"
 
@@ -8,3 +8,13 @@ model = "demo"
 from = 0
 until = 4102444800
 nano_usd = { input = 2500, cache_read = 250, cache_write = 4000, output = 12500 }
+
+# In v0.2, uncomment this block to price just the OpenAI OpenCode route.
+# Keep it commented when exercising the v0.1 upgrade fixture.
+# [[rates]]
+# agent = "opencode"
+# provider = "openai"
+# model = "gpt-5"
+# from = 0
+# until = 4102444800
+# nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, reasoning = 10000 }

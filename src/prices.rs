@@ -1,7 +1,7 @@
 //! Operator-provided offline estimates. Exact nanodollars until metric export.
 use crate::{
     access::private_text,
-    provider::{Agent, Model},
+    provider::{Agent, Model, Service},
     tokens::Tokens,
 };
 use serde::Deserialize;
@@ -19,6 +19,7 @@ pub struct Book {
 pub struct Rate {
     agent: Agent,
     model: String,
+    provider: Option<Service>,
     from: i64,
     until: i64,
     nano_usd: BTreeMap<String, u32>,
@@ -37,7 +38,8 @@ impl Book {
             return Err("Unsupported table version, currency or size.");
         }
         for (i, r) in book.rates.iter().enumerate() {
-            if r.agent == Agent::Opencode
+            if (r.agent == Agent::Opencode && r.provider.is_none())
+                || r.provider == Some(Service::Unknown)
                 || r.from >= r.until
                 || Model::parse(Some(&r.model)) == Model::Unknown
                 || r.nano_usd.is_empty()
@@ -48,7 +50,13 @@ impl Book {
                         .any(|(name, _)| k == name)
                 })
                 || book.rates[..i].iter().any(|a| {
-                    a.agent == r.agent && a.model == r.model && a.from < r.until && a.until > r.from
+                    a.agent == r.agent
+                        && a.model == r.model
+                        && (a.provider.is_none()
+                            || r.provider.is_none()
+                            || a.provider == r.provider)
+                        && a.from < r.until
+                        && a.until > r.from
                 })
             {
                 return Err("Unknown model, invalid category or overlapping price period.");
@@ -56,14 +64,26 @@ impl Book {
         }
         Ok(Some(book))
     }
-    pub fn rate(&self, agent: Agent, model: Model, at: Option<i64>) -> Option<&Rate> {
+    pub fn rate(
+        &self,
+        agent: Agent,
+        model: Model,
+        provider: Option<Service>,
+        at: Option<i64>,
+    ) -> Option<&Rate> {
         let t = at?;
-        self.rates
-            .iter()
-            .find(|r| r.agent == agent && r.model == model.name() && (r.from..r.until).contains(&t))
+        self.rates.iter().find(|r| {
+            r.agent == agent
+                && r.model == model.name()
+                && (r.provider.is_none() || r.provider == provider)
+                && (r.from..r.until).contains(&t)
+        })
     }
 }
 impl Rate {
+    pub fn covers_start(&self, start: i64) -> bool {
+        self.from <= start && start < self.until
+    }
     pub fn estimate(&self, kind: &str, n: u64) -> Option<u64> {
         n.checked_mul((*self.nano_usd.get(kind)?).into())
     }

@@ -18,6 +18,12 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    pub fn has_codex_parents(&self) -> bool {
+        (self.input_inclusive.is_some() || (self.input.is_some() && self.cache_read.is_some()))
+            && (self.output_inclusive.is_some()
+                || (self.output.is_some() && self.reasoning.is_some()))
+    }
+
     pub fn classified(&self) -> [(&'static str, Option<u64>); 7] {
         [
             ("input", self.input),
@@ -298,6 +304,14 @@ impl Span {
 }
 
 impl Totals {
+    // Only an explicit total or two known zero parents can prove that
+    // a baseline has no missing prefix. An absent field stays unknown.
+    pub fn initial_total(self) -> Option<u64> {
+        self.total_tokens.or_else(|| {
+            (self.input_tokens == Some(0) && self.output_tokens == Some(0)).then_some(0)
+        })
+    }
+
     fn from_coordinates(fields: [i64; 6]) -> Self {
         let [
             total_tokens,

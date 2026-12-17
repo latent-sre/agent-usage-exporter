@@ -556,6 +556,21 @@ impl Migrate {
         let actual = manifest(&mut writer.tx, &scope, &secret).await?;
         let matched = actual.digest == expected.digest && actual.tokens == expected.tokens;
         if matched {
+            // Migration transfers the ledger without source checkpoints.
+            // Record one receipt per destination scope in the same transaction.
+            // Transport identities are hex digests and sequences start at one,
+            // so a migration receipt can never acknowledge an outbox item.
+            sqlx::query(
+                "INSERT INTO aue_receipts(scope,installation,seq,digest,received)
+                 VALUES($1,'migration',0,$2,$3)
+                 ON CONFLICT(scope,installation,seq) DO UPDATE
+                 SET digest=excluded.digest,received=excluded.received",
+            )
+            .bind(&scope)
+            .bind(&expected.digest)
+            .bind(crate::now() as i64)
+            .execute(&mut *writer.tx)
+            .await?;
             writer.commit().await?;
         } else {
             writer.tx.rollback().await?;

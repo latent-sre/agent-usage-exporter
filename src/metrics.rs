@@ -305,7 +305,7 @@ impl Metrics {
         let rate = self
             .prices
             .as_ref()
-            .and_then(|b| b.rate(agent, u.model, u.time));
+            .and_then(|b| b.rate(agent, u.model, u.provider, u.time));
         let mut unpriced = u.tokens.unclassified.unwrap_or(0);
         for (kind, n) in u.tokens.classified() {
             if let Some(n) = n {

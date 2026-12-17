@@ -539,7 +539,20 @@ impl History {
             batch.rows += 1;
             match row.try_get::<Option<&str>, _>("usage")? {
                 Some("inherited") => batch.inherited += 1,
-                Some("pending") => batch.unfinished += 1,
+                Some("pending") => {
+                    if let Some(id) = row
+                        .try_get::<Option<&str>, _>("id")?
+                        .filter(|id| !id.trim().is_empty())
+                    {
+                        batch.unfinished += 1;
+                        batch.pending_messages.push((
+                            key(secret, &[b"opencode-message", id.as_bytes()]),
+                            row.try_get::<i64, _>("created")?,
+                        ));
+                    } else {
+                        batch.invalid += 1;
+                    }
+                }
                 _ => {
                     if let Some(event) = decode(&row, secret, &mut batch)? {
                         let created: i64 = row.try_get("created")?;

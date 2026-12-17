@@ -74,6 +74,8 @@ enum Command {
     Report(Box<history::Report>),
     /// Include private event references and revision evidence.
     Explain(Box<history::Report>),
+    /// Preview or confirm the last complete scan of a retired input.
+    RetireSource(Box<history::RetireSource>),
     /// Preview or apply a revision to a private event.
     Correct(Box<history::Correct>),
     /// Drain a hybrid history outbox to its configured PostgreSQL account.
@@ -202,6 +204,9 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             return args.run().await.map_err(|_| {
                 "Migration incomplete. Keep the original writer and compare the selected scopes before retrying."
             });
+        }
+        Command::RetireSource(args) => {
+            return args.run().await.map_err(|_| "Check the original scope, exact source selection, complete scan and retirement preview.");
         }
         Command::Retention(args) => {
             return args.run().await.map_err(|_| {

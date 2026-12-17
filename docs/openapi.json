@@ -155,7 +155,8 @@
           "tokens": {"type": "integer", "minimum": 0},
           "quantities": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
           "estimated_nano_usd": {"type": ["integer","null"], "minimum": 0},
-          "unpriced_tokens": {"type": "integer", "minimum": 0}
+          "unpriced_tokens": {"type": "integer", "minimum": 0},
+          "incomplete_events": {"type": "integer", "minimum": 0}
         }
       },
       "Activity": {
@@ -236,6 +237,39 @@
           }},
           "conflicts": {"type": "integer"},
           "unknown_time": {"type": "integer"},
+          "financial": {"type": "object", "description": "Optional matching startup statement. Missing categories are null. A timeout or mismatch omits this block without suppressing usage.", "properties": {
+            "currency": {"const": "USD"},
+            "source": {"const": "operator_statement"},
+            "statement_version": {"const": 1},
+            "statement_fingerprint": {"type":"string", "pattern":"^[a-f0-9]{64}$", "description":"Private reference keyed to the selected account and exact input bytes."},
+            "statement_provenance": {"const":"observed"},
+            "value_provenance": {"const":"estimated"},
+            "comparison_provenance": {"const":"calculated"},
+            "cash_savings_established": {"const":false},
+            "estimate_to_net_ratio": {"type":["number","null"], "minimum":0, "description":"API-equivalent estimate divided by positive net, only when the point difference is supported."},
+            "retired_sources": {"type":"integer","minimum":0},
+            "unresolved_baselines": {"type": "integer", "minimum": 0},
+            "disputed_or_undated_suppressions": {"type": "integer", "minimum": 0},
+            "period_ended": {"type": "boolean"},
+            "scans_after_period": {"type": "boolean"},
+            "comparison_gaps": {"type":"array","items":{"type":"string","enum":[
+              "period_open","scan_before_period_end","incomplete_scan","unsettled_usage","missing_scanner_evidence",
+              "unresolved_baseline","missing_quantities","unpriced_tokens","disputed_evidence","undated_usage",
+              "unbounded_exclusions","deleted_usage","incomplete_statement","unpriced_interval"
+            ]}},
+            "difference_min_nano_usd": {"type":["integer","null"]},
+            "difference_max_nano_usd": {"type":["integer","null"]},
+            "uncertain_intervals": {"type": "integer", "minimum": 0},
+            "all_scans_complete": {"type": "boolean"},
+            "unsettled_usage": {"type": "boolean"},
+            "scanner_evidence_available": {"type": "boolean"},
+            "charges_nano_usd": {"type": ["integer","null"]},
+            "subscriptions_nano_usd": {"type": ["integer","null"]},
+            "credits_nano_usd": {"type": ["integer","null"]},
+            "payments_nano_usd": {"type": ["integer","null"]},
+            "net_nano_usd": {"type": ["integer","null"]},
+            "estimate_minus_net_nano_usd": {"type": ["integer","null"]}
+          }},
           "pending": {"type": "integer"}
         }
       }

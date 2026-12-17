@@ -13,6 +13,257 @@ mod codex;
 #[path = "history/opencode.rs"]
 mod opencode;
 
+#[test]
+fn fully_priced_output_cannot_establish_missing_input_or_cache() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    private(root, "rates", include_str!("../examples/prices.toml"));
+    let fields = [
+        "input_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ];
+    for missing in ["none", fields[0], fields[1], fields[2], "all"] {
+        let mut usage = json!({"output_tokens":80});
+        for key in fields {
+            if key != missing && missing != "all" {
+                usage[key] = json!(0);
+            }
+        }
+        let row = json!({"type":"assistant","timestamp":START,"requestId":"r","message":{"id":"m","model":"demo","usage":usage}});
+        fs::write(root.join("one"), format!("{row}\n")).unwrap();
+        let scope = ["--account", missing];
+        run(root, &scope, &["import", "--claude", "one"]);
+        private(
+            root,
+            "bill",
+            &format!(
+                r#"version=1
+account="{missing}"
+scope="local"
+currency="USD"
+zone="UTC"
+since="2026-03-08"
+until="2026-03-09"
+entries=[{{id="a",kind="charge",nano_usd=0}},{{id="b",kind="subscription",nano_usd=0}},{{id="c",kind="credit",nano_usd=0}}]
+"#
+            ),
+        );
+        let report = || {
+            run(
+                root,
+                &scope,
+                &[
+                    "report",
+                    "--since",
+                    "2026-03-08",
+                    "--until",
+                    "2026-03-09",
+                    "--prices",
+                    "rates",
+                    "--statement",
+                    "bill",
+                ],
+            )
+        };
+        let r = report();
+        assert_eq!(r["total"]["unpriced_tokens"], 0);
+        assert_eq!(r["total"]["estimated_nano_usd"], 1000000);
+        assert_eq!(
+            r["total"]["incomplete_events"],
+            u64::from(missing != "none")
+        );
+        assert_eq!(
+            r["financial"]["estimate_minus_net_nano_usd"],
+            if missing == "none" {
+                json!(1000000)
+            } else {
+                Value::Null
+            },
+            "{missing}"
+        );
+        if missing == "none" {
+            // A complete JSON value is still pending without the newline.
+            // Exercise both a new zero-row pass and an existing cursor.
+            let mut extra = row.clone();
+            extra["requestId"] = json!("tail");
+            extra["message"]["usage"]["output_tokens"] = json!(20);
+            for file in ["one", "new"] {
+                let mut source = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(root.join(file))
+                    .unwrap();
+                use std::io::Write;
+                write!(source, "{extra}").unwrap();
+                for _ in 0..2 {
+                    assert_eq!(run(root, &scope, &["import", "--claude", file])["rows"], 0);
+                    assert!(report()["financial"]["estimate_minus_net_nano_usd"].is_null());
+                }
+                writeln!(source).unwrap();
+                assert_eq!(run(root, &scope, &["import", "--claude", file])["rows"], 1);
+                assert_eq!(
+                    report()["financial"]["estimate_minus_net_nano_usd"],
+                    1250000
+                );
+            }
+            // Neither order of competing dates can establish that the
+            // request is safely outside the billed interval.
+            for (n, first) in [None, Some("2026-04-01T00:00:00Z")].into_iter().enumerate() {
+                let mut one = row.clone();
+                one["requestId"] = json!(format!("dispute-{n}"));
+                one["timestamp"] = json!(first);
+                let mut two = one.clone();
+                two["message"]["usage"]["output_tokens"] = json!(90);
+                two["timestamp"] = Value::Null;
+                let name = format!("uncertain-{n}");
+                fs::write(root.join(&name), format!("{one}\n{two}\n")).unwrap();
+                run(root, &scope, &["import", "--claude", &name]);
+                let disputed = report();
+                assert_eq!(disputed["total"]["tokens"], 100);
+                assert_eq!(disputed["conflicts"], 0);
+                assert_eq!(
+                    disputed["financial"]["disputed_or_undated_suppressions"],
+                    n + 1
+                );
+                assert!(disputed["financial"]["estimate_minus_net_nano_usd"].is_null());
+            }
+        }
+    }
+}
+
+#[test]
+fn statement_comparison_requires_a_reconciled_codex_prefix_in_its_period() {
+    check_prefix(None);
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+fn direct_statement_comparison_resumes_after_prefix_recovery() {
+    check_prefix(Some(std::env::var("AUE_TEST_POSTGRES_FILE").unwrap()));
+}
+
+fn check_prefix(uri: Option<String>) {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut scope = vec!["--account", "lab"];
+    if let Some(file) = uri.as_deref() {
+        fixture(root);
+        scope.extend([
+            "--postgres-file",
+            file,
+            "--key-file",
+            "key",
+            "--installation",
+            "one",
+        ]);
+    }
+    private(
+        root,
+        "rates",
+        r#"version=1
+currency="USD"
+[[rates]]
+agent="codex"
+model="gpt-5"
+from=0
+until=4102444800
+nano_usd={input_inclusive=1,output_inclusive=2}
+"#,
+    );
+    private(
+        root,
+        "bill",
+        r#"version=1
+account="lab"
+scope="local"
+currency="USD"
+zone="UTC"
+since="2026-03-08"
+until="2026-03-09"
+entries=[{id="a",kind="charge",nano_usd=0},{id="b",kind="subscription",nano_usd=0},{id="c",kind="credit",nano_usd=0}]
+"#,
+    );
+    if uri.is_some() {
+        let bill = fs::read_to_string(root.join("bill")).unwrap();
+        private(root, "bill", &bill.replace("local", "shared"));
+    }
+    let report = || {
+        run(
+            root,
+            &scope,
+            &[
+                "report",
+                "--since",
+                "2026-03-08",
+                "--until",
+                "2026-03-09",
+                "--prices",
+                "rates",
+                "--statement",
+                "bill",
+            ],
+        )
+    };
+    let snapshot = |amount: u32, hour: u32| json!({"timestamp":format!("2026-03-08T{hour:02}:00:00Z"),"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":amount,"output_tokens":amount,"total_tokens":amount*2}}}});
+    let header = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"session\"}}\n{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5\"}}";
+    fs::write(
+        root.join("tail"),
+        format!("{header}\n{}\n{}\n", snapshot(40, 7), snapshot(50, 8)),
+    )
+    .unwrap();
+    run(root, &scope, &["import", "--codex", "tail"]);
+    let r = report();
+    assert_eq!(r["total"]["estimated_nano_usd"], 30);
+    assert_eq!(r["financial"]["unresolved_baselines"], 1);
+    assert_eq!(r["total"]["unpriced_tokens"], 0);
+    assert!(r["financial"]["estimate_minus_net_nano_usd"].is_null());
+    // An earlier copy proves the first 80 tokens. The explicit zero at
+    // its start and the now-reserved nonzero baseline are both safe.
+    fs::write(
+        root.join("prefix"),
+        format!("{header}\n{}\n{}\n", snapshot(0, 6), snapshot(40, 7)),
+    )
+    .unwrap();
+    run(root, &scope, &["import", "--codex", "prefix"]);
+    let full = report();
+    assert_eq!(full["total"]["tokens"], 100);
+    assert_eq!(full["financial"]["unresolved_baselines"], 0);
+    assert_eq!(full["financial"]["estimate_minus_net_nano_usd"], 150);
+    // A later delta can contain the entire selected day without its end
+    // appearing in the ordinary date-filtered report.
+    let mut prior = snapshot(0, 0);
+    prior["timestamp"] = json!("2026-03-07T23:59:00Z");
+    let mut after = snapshot(10, 0);
+    after["timestamp"] = json!("2026-03-09T00:00:00Z");
+    let other = header.replace("\"session\"", "\"spanning\"");
+    fs::write(
+        root.join("spanning"),
+        format!("{other}\n{prior}\n{after}\n"),
+    )
+    .unwrap();
+    run(root, &scope, &["import", "--codex", "spanning"]);
+    let crossed = report();
+    assert_eq!(crossed["total"]["tokens"], 100);
+    assert_eq!(crossed["financial"]["uncertain_intervals"], 1);
+    assert!(crossed["financial"]["estimate_minus_net_nano_usd"].is_null());
+    // This next session began on the statement day. Its first nonzero
+    // snapshot at midnight cannot date the beginning of that usage.
+    let late_header =
+        json!({"type":"session_meta","timestamp":"2026-03-08T23:58:00Z","payload":{"id":"later"}});
+    let mut late = snapshot(9, 23);
+    late["timestamp"] = json!("2026-03-09T00:00:00Z");
+    fs::write(root.join("later"), format!("{late_header}\n{late}\n")).unwrap();
+    run(root, &scope, &["import", "--codex", "later"]);
+    let uncertain = report();
+    assert_eq!(uncertain["total"]["tokens"], 100);
+    assert_eq!(uncertain["financial"]["unresolved_baselines"], 1);
+    assert!(uncertain["financial"]["estimate_minus_net_nano_usd"].is_null());
+}
+
+#[path = "history/statement.rs"]
+mod statement;
+
 fn command(root: &Path, store: &[&str], args: &[&str]) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
         .current_dir(root)

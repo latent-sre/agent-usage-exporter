@@ -8,6 +8,9 @@ pub use demo::demo;
 mod recovery;
 pub use recovery::{Backup, Migrate, Retention};
 mod report;
+mod retire;
+mod statement;
+pub use retire::RetireSource;
 mod store;
 use crate::{
     Result,
@@ -167,12 +170,49 @@ impl Exclusions {
             + self.accepted
     }
 }
+#[derive(Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+enum ScanState {
+    #[default]
+    Unknown,
+    Unread,
+    Lost,
+    Complete,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Checkpoint {
+    #[serde(default)]
+    scan_started: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retired_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scan_bounds: Option<(i64, i64)>,
+    // Subset of excluded rows whose full known interval is outside
+    // this source's fixed attribution bounds.
+    #[serde(default)]
+    bounded_exclusions: u64,
+    #[serde(default)]
+    scan: ScanState,
     #[serde(flatten)]
     cursor: reader::Cursor,
     #[serde(default)]
     counts: Exclusions,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prefixes: Vec<reader::Prefix>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unsettled: Option<Unsettled>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Unsettled {
+    // Older ledgers cannot distinguish two starts in the same second.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    ids: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    starts: std::collections::BTreeMap<String, i64>,
+    #[serde(default)]
+    steps: std::collections::BTreeSet<(String, i64)>,
+    incomplete: bool,
 }
 
 #[derive(Serialize, Default)]
@@ -248,37 +288,8 @@ impl Import {
         Ok(())
     }
     async fn execute(&self, scan: bool) -> Result<Summary> {
-        let bound = |s: &str| -> Result<i64> {
-            if s.len() == 10 {
-                return Ok(s
-                    .parse::<jiff::civil::Date>()?
-                    .at(0, 0, 0, 0)
-                    .in_tz("UTC")?
-                    .timestamp()
-                    .as_second());
-            }
-            let instant = s.parse::<jiff::Timestamp>()?;
-            if instant.subsec_nanosecond() != 0 {
-                return Err("attribution bounds require whole seconds".into());
-            }
-            Ok(instant.as_second())
-        };
-        let start = self
-            .since
-            .as_deref()
-            .map(bound)
-            .transpose()?
-            .unwrap_or(i64::MIN);
-        let end = self
-            .until
-            .as_deref()
-            .map(bound)
-            .transpose()?
-            .unwrap_or(i64::MAX);
-        if start >= end {
-            return Err("invalid attribution period".into());
-        }
-        let bounded = self.since.is_some() || self.until.is_some();
+        let (start, end, bounded) =
+            attribution_bounds(self.since.as_deref(), self.until.as_deref())?;
         let paths = self.paths()?;
         let mut store = if scan {
             None
@@ -296,6 +307,8 @@ impl Import {
         };
         let project = alias(b"project", &self.project);
         let task = alias(b"task", &self.task);
+        // Capture before opening a snapshot, never at the end of a long pass.
+        let scan_started = Some(i64::try_from(crate::now())?);
         for (agent, path, scope) in paths {
             let mut source = if agent == Agent::Opencode {
                 let (_, id) = reader::source_keys(agent, &path, &scope, &secret);
@@ -304,31 +317,18 @@ impl Import {
                 InputReader::Lines(Box::new(Source::new(agent, path, &scope, &secret)))
             };
             let host = store.as_ref().map_or("", |s| s.installation.as_str());
-            let within = |id: Key| {
-                if bounded {
-                    hex(key(
-                        &secret,
-                        &[
-                            b"attribution",
-                            &id,
-                            &start.to_le_bytes(),
-                            &end.to_le_bytes(),
-                        ],
-                    ))
-                } else {
-                    hex(id)
-                }
-            };
-            let id = within(key(
+            let within = |id| within_bounds(&secret, id, start, end, bounded);
+            let id = within(input_key(
                 &secret,
-                &[
-                    b"file",
-                    host.as_bytes(),
-                    self.storage.profile.as_bytes(),
-                    &source.id(),
-                ],
+                host,
+                &self.storage.profile,
+                &source.id(),
             ));
+            let mut scan_state = ScanState::Unknown;
+            let mut bounded_exclusions = 0u64;
             let mut counts = Exclusions::default();
+            let mut prefixes = Vec::new();
+            let mut unsettled = None;
             if let Some(db) = &mut store {
                 let cursor: Option<String> = sqlx::query_scalar(
                     "SELECT checkpoint FROM aue_sources WHERE scope=$1 AND source=$2",
@@ -339,7 +339,16 @@ impl Import {
                 .await?;
                 if let Some(c) = cursor {
                     let saved: Checkpoint = serde_json::from_str(&c)?;
+                    scan_state = saved.scan;
+                    bounded_exclusions = saved.bounded_exclusions;
                     counts = saved.counts;
+                    prefixes = saved.prefixes;
+                    unsettled = saved.unsettled.or_else(|| {
+                        (counts.unfinished != 0).then(|| Unsettled {
+                            incomplete: true,
+                            ..Default::default()
+                        })
+                    });
                     source.resume(saved.cursor)
                 }
             }
@@ -370,6 +379,25 @@ impl Import {
                 }
                 let (cursor, mut batch, done) = source.page(&secret).await?;
                 let invalid = batch.invalid + batch.huge;
+                // A missing source row is not evidence of settlement. Only
+                // an identified completion or a matching ledger credit can
+                // resolve an earlier observation. Never retain raw IDs.
+                if !batch.pending_messages.is_empty() {
+                    let pending = unsettled.get_or_insert_with(Unsettled::default);
+                    for (id, at) in &batch.pending_messages {
+                        let step = (hex(*id), *at);
+                        if pending.steps.len() + pending.ids.len() < 512 {
+                            pending.steps.insert(step);
+                        } else if !pending.steps.contains(&step) {
+                            pending.incomplete = true;
+                        }
+                    }
+                }
+                if let Some(pending) = &mut unsettled {
+                    for (id, created) in &batch.completed_steps {
+                        pending.steps.remove(&(hex(*id), *created));
+                    }
+                }
                 let mut ambiguous: u64 = batch.exclusions.values().sum();
                 let baselines = batch.baselines;
                 summary.rows += batch.rows;
@@ -398,6 +426,13 @@ impl Import {
                     let before = batch.usage.len();
                     batch.usage.retain(|(u, _)| {
                         u.time.is_some_and(|t| {
+                            let first = match agent {
+                                Agent::Codex | Agent::Opencode => u.interval_start,
+                                _ => Some(t),
+                            };
+                            if first.is_some_and(|a| a <= t && (t < start || a >= end)) {
+                                bounded_exclusions += 1;
+                            }
                             (start..end).contains(&t)
                                 && (agent != Agent::Codex
                                     || u.interval_start.is_some_and(|a| a >= start && a <= t))
@@ -408,15 +443,22 @@ impl Import {
                     counts.outside_attribution_window += held;
                     ambiguous += held;
                 }
-                if batch.rows == 0 && done {
-                    // SQLx queues an implicit rollback on drop. A following
-                    // open can race the SQLite worker even after our file
-                    // lock is released. Complete the empty transaction here.
-                    if let Some(writer) = writer {
-                        writer.tx.rollback().await?;
-                    }
-                    break;
-                }
+                // Persist a tail even if this pass saw no complete rows.
+                // Replacement or truncation cannot prove that an earlier
+                // pending JSONL observation was consumed by the new file.
+                let next = if scan_state == ScanState::Lost
+                    || (scan_state == ScanState::Unread
+                        && agent != Agent::Opencode
+                        && (batch.new_generation || (batch.rows == 0 && done && !batch.unread)))
+                {
+                    ScanState::Lost
+                } else if !done || batch.unread {
+                    ScanState::Unread
+                } else {
+                    ScanState::Complete
+                };
+                // A complete empty scan still proves how recently this
+                // source was examined, including a genuinely empty file.
                 if let Some(mut writer) = writer {
                     if let (Some(session), Some(totals)) =
                         (cursor.context.session, cursor.context.history_checkpoint())
@@ -479,7 +521,24 @@ impl Import {
                         }
                     }
                     counts.duplicate_or_superseded += repeats;
+                    // Normal files have one session. Bound rotations and
+                    // leave older or excess baselines explicitly unverified.
+                    prefixes.extend(
+                        batch
+                            .prefixes
+                            .into_iter()
+                            .take(16usize.saturating_sub(prefixes.len())),
+                    );
+                    scan_state = next;
                     let checkpoint = Checkpoint {
+                        scan_started,
+                        // A resumed source is active again, even on an idle pass.
+                        retired_at: None,
+                        scan_bounds: bounded.then_some((start, end)),
+                        bounded_exclusions,
+                        scan: scan_state,
+                        prefixes: prefixes.clone(),
+                        unsettled: unsettled.clone(),
                         cursor: cursor.clone(),
                         counts,
                     };
@@ -508,4 +567,53 @@ impl Import {
         }
         Ok(summary)
     }
+}
+
+fn attribution_bounds(since: Option<&str>, until: Option<&str>) -> Result<(i64, i64, bool)> {
+    let bound = |s: &str| -> Result<i64> {
+        if s.len() == 10 {
+            return Ok(s
+                .parse::<jiff::civil::Date>()?
+                .at(0, 0, 0, 0)
+                .in_tz("UTC")?
+                .timestamp()
+                .as_second());
+        }
+        let instant = s.parse::<jiff::Timestamp>()?;
+        if instant.subsec_nanosecond() != 0 {
+            return Err("attribution bounds require whole seconds".into());
+        }
+        Ok(instant.as_second())
+    };
+    let start = since.map(bound).transpose()?.unwrap_or(i64::MIN);
+    let end = until.map(bound).transpose()?.unwrap_or(i64::MAX);
+    if start >= end {
+        return Err("invalid attribution period".into());
+    }
+    let bounded = since.is_some() || until.is_some();
+
+    Ok((start, end, bounded))
+}
+
+fn within_bounds(secret: &Key, id: Key, start: i64, end: i64, bounded: bool) -> String {
+    if bounded {
+        hex(key(
+            secret,
+            &[
+                b"attribution",
+                &id,
+                &start.to_le_bytes(),
+                &end.to_le_bytes(),
+            ],
+        ))
+    } else {
+        hex(id)
+    }
+}
+
+fn input_key(secret: &Key, host: &str, profile: &str, source: &Key) -> Key {
+    key(
+        secret,
+        &[b"file", host.as_bytes(), profile.as_bytes(), source],
+    )
 }
