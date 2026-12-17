@@ -266,3 +266,286 @@ async fn retiring_a_missing_source_is_explicit_scoped_and_reversible() {
     assert!(!command(root, SCOPE, &selector).status.success());
     assert!(report(root)["estimate_minus_net_nano_usd"].is_null());
 }
+
+fn comparison_store<'a>(root: &Path, uri: Option<&'a str>) -> Vec<&'a str> {
+    let mut store = SCOPE.to_vec();
+    if let Some(url) = uri {
+        fixture(root);
+        store.extend([
+            "--postgres-file",
+            url,
+            "--key-file",
+            "key",
+            "--installation",
+            "a",
+        ]);
+    }
+    private(
+        root,
+        "bill",
+        &BILL.replace("local", if uri.is_some() { "shared" } else { "local" }),
+    );
+    private(
+        root,
+        "rates",
+        r#"version=1
+currency="USD"
+[[rates]]
+agent="codex"
+model="gpt-5"
+from=0
+until=4102444800
+nano_usd={input_inclusive=1,output_inclusive=2}
+[[rates]]
+agent="opencode"
+provider="openai"
+model="gpt-5"
+from=0
+until=4102444800
+nano_usd={input=1,output=1,reasoning=1,cache_read=1,cache_write=1}
+"#,
+    );
+    store
+}
+fn codex_copy(root: &Path, store: &[&str], name: &str, at: &str, base: Value, end: Value) {
+    let snapshot = |time: &str, usage: Value| json!({"timestamp":time,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":usage}}});
+    let header = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"PRIVATE\"}}\n{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5\"}}";
+    fs::write(
+        root.join(name),
+        format!(
+            "{header}\n{}\n{}\n",
+            snapshot(at, base),
+            snapshot("2026-03-01T00:02:00Z", end)
+        ),
+    )
+    .unwrap();
+    run(root, store, &["import", "--codex", name]);
+}
+
+fn sparse_comparison(uri: Option<&str>) {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let store = comparison_store(root, uri);
+    let end = json!({"input_tokens":40,"output_tokens":10});
+    codex_copy(
+        root,
+        &store,
+        "sparse",
+        "2026-03-01T00:01:00Z",
+        json!({"total_tokens":0}),
+        end.clone(),
+    );
+    let compare = || run(root, &[&store[..], PERIOD].concat(), &["report"]);
+    for _ in 0..2 {
+        let r = compare();
+        assert_eq!(r["financial"]["unresolved_baselines"], 1);
+        assert!(r["total"]["estimated_nano_usd"].is_null());
+        assert!(r["financial"]["estimate_minus_net_nano_usd"].is_null());
+        run(root, &store, &["import", "--codex", "sparse"]);
+    }
+    codex_copy(
+        root,
+        &store,
+        "full",
+        "2026-03-01T00:01:00Z",
+        json!({"input_tokens":0,"output_tokens":0}),
+        end,
+    );
+    let r = compare();
+    assert_eq!(r["total"]["tokens"], 50);
+    assert_eq!(r["financial"]["unresolved_baselines"], 0);
+    assert_eq!(
+        r["financial"]["estimate_minus_net_nano_usd"],
+        -19_999_999_940_i64
+    );
+}
+
+fn corrected_boundary(uri: Option<&str>) {
+    for correction_first in [true, false] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let store = comparison_store(root, uri);
+        let supply = |name, time| {
+            codex_copy(
+                root,
+                &store,
+                name,
+                time,
+                json!({"input_tokens":0,"output_tokens":0,"total_tokens":0}),
+                json!({"input_tokens":40,"output_tokens":10,"total_tokens":50}),
+            )
+        };
+        supply("first", "2026-03-01T00:01:00Z");
+        let event = run(root, &store, &["explain"]);
+        let id = event["sample"][0]["event"].as_str().unwrap();
+        let correct = || {
+            run(
+                root,
+                &store,
+                &[
+                    "correct",
+                    "--event",
+                    id,
+                    "--revision",
+                    "1",
+                    "--output",
+                    "20",
+                    "--apply",
+                ],
+            )
+        };
+        if correction_first {
+            correct();
+        }
+        supply("second", "2026-02-28T23:59:00Z");
+        if !correction_first {
+            correct();
+        }
+        let r = run(root, &[&store[..], PERIOD].concat(), &["explain"]);
+        assert_eq!(r["financial"]["uncertain_intervals"], 1);
+        assert_eq!(r["sample"][0]["revision"], 2);
+        assert_eq!(r["total"]["tokens"], 60);
+        assert_eq!(
+            r["financial"]["difference_min_nano_usd"],
+            -20_000_000_000_i64
+        );
+        assert_eq!(
+            r["financial"]["difference_max_nano_usd"],
+            -19_999_999_920_i64
+        );
+        assert!(r["financial"]["estimate_minus_net_nano_usd"].is_null());
+        assert_eq!(run(root, &store, &["verify"])["tokens"], 60);
+    }
+}
+
+async fn reopened_step(uri: Option<&str>) {
+    use super::opencode::source::*;
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let store = comparison_store(root, uri);
+    let mut db = database(&root.join("oc.db")).await;
+    let at = 1_772_323_200_000_i64;
+    row_in(&mut db, "step", "other", at, "openai", Some(at + 100)).await;
+    let import = || run(root, &store, &["import", "--opencode-db", "oc.db"]);
+    import();
+    // The same assistant ID is reused for a new step in the same second.
+    sqlx::query("UPDATE session_message SET time_created=time_created+200, data=json_set(data,'$.time.created',time_created+200,'$.time.completed',NULL)").execute(&mut db).await.unwrap();
+    assert_eq!(import()["unfinished"], 1);
+    let compare = || run(root, &[&store[..], PERIOD].concat(), &["report"]);
+    for _ in 0..2 {
+        let r = compare();
+        assert_eq!(r["financial"]["unsettled_usage"], true);
+        assert!(r["financial"]["estimate_minus_net_nano_usd"].is_null());
+        import();
+    }
+    // A copied old completion paired with the new creation time is
+    // impossible, even though both timestamps round to the same second.
+    sqlx::query("UPDATE session_message SET data=json_set(data,'$.time.completed',time_created-1)")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let impossible = import();
+    assert_eq!(impossible["invalid"], 1);
+    assert_eq!(impossible["conflicts"], 0);
+    assert_eq!(compare()["financial"]["unsettled_usage"], true);
+    // Returning an older settled snapshot must not clear the pending start.
+    sqlx::query("UPDATE session_message SET time_created=time_created-200, data=json_set(data,'$.time.created',time_created-200,'$.time.completed',time_created-100)").execute(&mut db).await.unwrap();
+    import();
+    assert_eq!(compare()["financial"]["unsettled_usage"], true);
+}
+
+async fn dated_exclusions(uri: Option<&str>) {
+    use super::opencode::source::*;
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let store = comparison_store(root, uri);
+    let mut db = database(&root.join("oc.db")).await;
+    let march = 1_772_323_200_000_i64;
+    let april = march + 31 * 86400 * 1000;
+    row_in(
+        &mut db,
+        "feb",
+        "other",
+        march - 20_000,
+        "openai",
+        Some(march - 10_000),
+    )
+    .await;
+    row_in(
+        &mut db,
+        "mar",
+        "other",
+        march + 1000,
+        "openai",
+        Some(march + 2000),
+    )
+    .await;
+    let import = || {
+        run(
+            root,
+            &store,
+            &[
+                "import",
+                "--opencode-db",
+                "oc.db",
+                "--since",
+                "2026-03-01",
+                "--until",
+                "2026-04-01",
+            ],
+        )
+    };
+    let compare = || run(root, &[&store[..], PERIOD].concat(), &["report"]);
+    for _ in 0..2 {
+        assert_eq!(import()["outside_window"], 1);
+        let r = compare();
+        assert_eq!(r["total"]["tokens"], 1080);
+        assert_eq!(r["financial"]["comparison_gaps"], json!([]));
+        assert_eq!(
+            r["financial"]["estimate_minus_net_nano_usd"],
+            -19_999_998_920_i64
+        );
+    }
+    row_in(
+        &mut db,
+        "cross",
+        "other",
+        april - 2000,
+        "openai",
+        Some(april + 2000),
+    )
+    .await;
+    assert_eq!(import()["outside_window"], 2);
+    assert_eq!(
+        compare()["financial"]["comparison_gaps"],
+        json!(["unbounded_exclusions"])
+    );
+}
+
+#[test]
+fn sparse_comparison_stays_unknown_until_reconciled() {
+    sparse_comparison(None)
+}
+#[test]
+fn corrected_boundary_preserves_earliest_start() {
+    corrected_boundary(None)
+}
+#[tokio::test]
+async fn reopened_step_needs_its_own_completion() {
+    reopened_step(None).await
+}
+#[tokio::test]
+async fn dated_exclusions_respect_the_billing_window() {
+    dated_exclusions(None).await
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn shared_statement_boundaries() {
+    let url = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    let uri = Some(url.as_str());
+    sparse_comparison(uri);
+    corrected_boundary(uri);
+    reopened_step(uri).await;
+    dated_exclusions(uri).await;
+}

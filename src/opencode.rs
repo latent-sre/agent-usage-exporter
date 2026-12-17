@@ -547,7 +547,7 @@ impl History {
                         batch.unfinished += 1;
                         batch.pending_messages.push((
                             key(secret, &[b"opencode-message", id.as_bytes()]),
-                            row.try_get::<i64, _>("created")?.div_euclid(1000),
+                            row.try_get::<i64, _>("created")?,
                         ));
                     } else {
                         batch.invalid += 1;
@@ -555,6 +555,14 @@ impl History {
                 }
                 _ => {
                     if let Some(event) = decode(&row, secret, &mut batch)? {
+                        let created: i64 = row.try_get("created")?;
+                        // A stale completion left on a restarted step cannot
+                        // settle it, even within the same whole second.
+                        if event.done < created {
+                            batch.invalid += 1;
+                            continue;
+                        }
+                        batch.completed_steps.insert(event.usage.id, created);
                         batch.usage.push((event.usage, Credit::Baseline));
                     }
                 }

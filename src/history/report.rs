@@ -304,6 +304,7 @@ impl Report {
             0
         };
         let mut unresolved_prefixes = baselines as u64;
+        let mut ambiguous_in_period = u64::try_from(ambiguous)?;
         let mut unsettled = false;
         let mut all_scans_complete = true;
         let mut found_source = false;
@@ -324,6 +325,14 @@ impl Report {
                     let saved: Checkpoint = serde_json::from_str(&checkpoint)?;
                     counts.add(&saved.counts);
                     if statement.is_some() {
+                        if saved
+                            .scan_bounds
+                            .is_some_and(|(start, end)| start <= since && until <= end)
+                        {
+                            ambiguous_in_period = ambiguous_in_period
+                                .checked_sub(saved.bounded_exclusions)
+                                .ok_or("invalid attribution exclusions")?;
+                        }
                         // A retired input can stop freshness checks only for
                         // periods starting after its last verified scan. Keep
                         // evaluating all unresolved prefixes and exclusions.
@@ -389,7 +398,7 @@ impl Report {
                             unpriced_tokens: total.unpriced_tokens != 0,
                             disputed,
                             undated_usage: unknown_time != 0,
-                            unbounded_exclusions: invalid != 0 || ambiguous != 0,
+                            unbounded_exclusions: invalid != 0 || ambiguous_in_period != 0,
                             deleted_usage: deleted != 0,
                             zero_tokens: total.tokens == 0,
                             boundary,

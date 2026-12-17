@@ -705,6 +705,15 @@ impl Context {
         if tokens.classified().iter().all(|(_, n)| n.unwrap_or(0) == 0)
             && tokens.reported.unwrap_or(0) == 0
         {
+            // A changed sparse snapshot with no common parent counters
+            // establishes a new baseline, never a measured zero increment.
+            if live_cutoff.is_none()
+                && tokens.reported.is_none()
+                && tokens.classified().iter().all(|(_, n)| n.is_none())
+                && total.initial_total() != Some(0)
+            {
+                return Ok(Record::Baseline);
+            }
             return Ok(Record::Ignore);
         }
         Ok(Record::Usage(Usage {

@@ -594,16 +594,21 @@ impl Writer<'_> {
                         && rev > 1
                         && deleted == 0
                         && conflicted == 0
-                        && canonical.provider.is_some()
+                        && (canonical.provider.is_some()
+                            || (canonical.agent == Agent::Codex
+                                && canonical.interval_start < prior.interval_start))
                         && matches_original(db, self.scope, self.secret, id, &prior, &canonical)
                             .await?
                     {
-                        // Project only the new service evidence. The existing
-                        // correction keeps its revision, times and reservations.
-                        // Its enriched digest also goes through the hybrid queue.
+                        // Keep the correction and its reservations. Propagate
+                        // only the route and a wider possible Codex interval.
                         let provider = canonical.provider;
+                        let start = canonical.interval_start;
                         canonical = prior.clone();
                         canonical.provider = provider;
+                        if canonical.agent == Agent::Codex {
+                            canonical.interval_start = prior.interval_start.min(start);
+                        }
                         revision = rev;
                     }
                     if revision > 1 && !canonical.deleted && deleted == 0 {
@@ -622,6 +627,10 @@ impl Writer<'_> {
                             crate::provider::Service::merge(prior.provider, canonical.provider);
                     }
                     if revision > rev && deleted == 0 && canonical.span.is_some() {
+                        if canonical.agent == Agent::Codex && conflicted == 0 {
+                            canonical.interval_start =
+                                prior.interval_start.min(canonical.interval_start);
+                        }
                         // Bind the peer's existing reservations to a correction.
                         // Never infer a reservation from a rejected observation.
                         let history = recovery::evidence(db, self.scope, self.secret, id).await?;

@@ -328,7 +328,32 @@ pub(super) async fn prefix_covered(
         return Ok(true);
     }
     let Some(total) = prefix.total.and_then(|v| i64::try_from(v).ok()) else {
-        return Ok(false);
+        let Some(endpoint) = prefix.endpoint else {
+            return Ok(false);
+        };
+        let payload: Option<String> = sqlx::query_scalar(
+            "SELECT payload FROM aue_events WHERE scope=$1 AND event_id=$2
+             AND deleted=0 AND conflicted=0 AND happened IS NOT NULL AND happened<$3",
+        )
+        .bind(scope)
+        .bind(super::hex(endpoint))
+        .bind(until)
+        .fetch_optional(db)
+        .await?;
+        let Some(payload) = payload else {
+            return Ok(false);
+        };
+        let fact: super::Fact = serde_json::from_str(&payload)?;
+        // A matching endpoint without a reported total cannot establish
+        // how much was credited before a partial start.
+        return Ok(fact.at == prefix.at
+            && fact.span.is_some_and(|span| {
+                let coordinates = span.endpoints();
+                span.session == prefix.session
+                    && [coordinates[1], coordinates[2]]
+                        .iter()
+                        .all(|&(start, end)| start == 0 && end >= 0)
+            }));
     };
     let covered: i64 = sqlx::query_scalar(
         "SELECT CAST(COALESCE(SUM(s.finish-s.begin_at),0) AS BIGINT)
@@ -356,30 +381,49 @@ pub(super) async fn has_unsettled(
     let Some(pending) = pending.filter(|p| !p.incomplete) else {
         return Ok(true);
     };
-    let ids: Vec<_> = pending
+    if pending
         .ids
         .iter()
-        .filter(|id| pending.starts.get(*id).is_none_or(|start| *start < until))
+        .any(|id| pending.starts.get(id).is_none_or(|start| *start < until))
+    {
+        return Ok(true);
+    }
+    let ids: Vec<_> = pending
+        .steps
+        .iter()
+        .filter(|(_, start)| start.div_euclid(1000) < until)
+        .map(|(id, _)| id)
         .collect();
     if ids.is_empty() {
         return Ok(false);
     }
-    // One bounded query per source, even when all 512 pending IDs have
-    // settled on another replica. Never interpolate an event ID into SQL.
+    // A bounded batch per source. Returning one projection per ID ensures
+    // one completion cannot satisfy multiple unresolved incarnations.
     let sql = match storage {
         Scope::Local => {
-            "SELECT COUNT(*) FROM aue_events WHERE scope=$1 AND conflicted=0 AND deleted=0
+            "SELECT event_id,payload FROM aue_events WHERE scope=$1 AND conflicted=0 AND deleted=0
             AND event_id IN (SELECT value FROM json_each($2))"
         }
         Scope::Shared => {
-            "SELECT COUNT(*) FROM aue_events WHERE scope=$1 AND conflicted=0 AND deleted=0
+            "SELECT event_id,payload FROM aue_events WHERE scope=$1 AND conflicted=0 AND deleted=0
             AND event_id IN (SELECT json_array_elements_text(CAST(CAST($2 AS TEXT) AS JSON)))"
         }
     };
-    let settled: i64 = sqlx::query_scalar(sql)
+    let settled: Vec<(String, String)> = sqlx::query_as(sql)
         .bind(scope)
         .bind(serde_json::to_string(&ids)?)
-        .fetch_one(db)
+        .fetch_all(db)
         .await?;
-    Ok(settled != i64::try_from(ids.len())?)
+    if settled.len() != ids.len() {
+        return Ok(true);
+    }
+    for (id, payload) in settled {
+        let fact: super::Fact = serde_json::from_str(&payload)?;
+        if fact.opencode_created_ms.is_none_or(|start| {
+            start.div_euclid(1000) >= until || !pending.steps.contains(&(id, start))
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

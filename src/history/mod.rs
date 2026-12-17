@@ -40,6 +40,8 @@ struct Fact {
     at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     interval_start: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opencode_created_ms: Option<i64>,
     tokens: Tokens,
     parser: u16,
     // Keyed reference to the selected revision-one evidence at correction.
@@ -88,6 +90,7 @@ impl Fact {
         self.model = Model::Unknown;
         self.provider = None;
         self.route_basis = None;
+        self.opencode_created_ms = None;
     }
 }
 
@@ -184,6 +187,10 @@ struct Checkpoint {
     retired_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scan_bounds: Option<(i64, i64)>,
+    // Subset of excluded rows whose full known interval is outside
+    // this source's fixed attribution bounds.
+    #[serde(default)]
+    bounded_exclusions: u64,
     #[serde(default)]
     scan: ScanState,
     #[serde(flatten)]
@@ -198,9 +205,13 @@ struct Checkpoint {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Unsettled {
+    // Older ledgers cannot distinguish two starts in the same second.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     ids: std::collections::BTreeSet<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     starts: std::collections::BTreeMap<String, i64>,
+    #[serde(default)]
+    steps: std::collections::BTreeSet<(String, i64)>,
     incomplete: bool,
 }
 
@@ -314,6 +325,7 @@ impl Import {
                 &source.id(),
             ));
             let mut scan_state = ScanState::Unknown;
+            let mut bounded_exclusions = 0u64;
             let mut counts = Exclusions::default();
             let mut prefixes = Vec::new();
             let mut unsettled = None;
@@ -328,6 +340,7 @@ impl Import {
                 if let Some(c) = cursor {
                     let saved: Checkpoint = serde_json::from_str(&c)?;
                     scan_state = saved.scan;
+                    bounded_exclusions = saved.bounded_exclusions;
                     counts = saved.counts;
                     prefixes = saved.prefixes;
                     unsettled = saved.unsettled.or_else(|| {
@@ -372,23 +385,17 @@ impl Import {
                 if !batch.pending_messages.is_empty() {
                     let pending = unsettled.get_or_insert_with(Unsettled::default);
                     for (id, at) in &batch.pending_messages {
-                        let id = hex(*id);
-                        if pending.ids.len() < 512 || pending.ids.contains(&id) {
-                            pending.ids.insert(id.clone());
-                            pending
-                                .starts
-                                .entry(id)
-                                .and_modify(|t| *t = (*t).min(*at))
-                                .or_insert(*at);
-                        } else {
+                        let step = (hex(*id), *at);
+                        if pending.steps.len() + pending.ids.len() < 512 {
+                            pending.steps.insert(step);
+                        } else if !pending.steps.contains(&step) {
                             pending.incomplete = true;
                         }
                     }
                 }
                 if let Some(pending) = &mut unsettled {
-                    for (usage, _) in &batch.usage {
-                        pending.ids.remove(&hex(usage.id));
-                        pending.starts.remove(&hex(usage.id));
+                    for (id, created) in &batch.completed_steps {
+                        pending.steps.remove(&(hex(*id), *created));
                     }
                 }
                 let mut ambiguous: u64 = batch.exclusions.values().sum();
@@ -419,6 +426,13 @@ impl Import {
                     let before = batch.usage.len();
                     batch.usage.retain(|(u, _)| {
                         u.time.is_some_and(|t| {
+                            let first = match agent {
+                                Agent::Codex | Agent::Opencode => u.interval_start,
+                                _ => Some(t),
+                            };
+                            if first.is_some_and(|a| a <= t && (t < start || a >= end)) {
+                                bounded_exclusions += 1;
+                            }
                             (start..end).contains(&t)
                                 && (agent != Agent::Codex
                                     || u.interval_start.is_some_and(|a| a >= start && a <= t))
@@ -480,6 +494,7 @@ impl Import {
                             provider: u.provider,
                             at: u.time,
                             interval_start: u.interval_start,
+                            opencode_created_ms: batch.completed_steps.get(&u.id).copied(),
                             tokens: u.tokens,
                             parser: 1,
                             route_basis: None,
@@ -520,6 +535,7 @@ impl Import {
                         // A resumed source is active again, even on an idle pass.
                         retired_at: None,
                         scan_bounds: bounded.then_some((start, end)),
+                        bounded_exclusions,
                         scan: scan_state,
                         prefixes: prefixes.clone(),
                         unsettled: unsettled.clone(),

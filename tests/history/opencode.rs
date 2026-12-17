@@ -1,6 +1,6 @@
 use super::*;
 #[path = "../common/opencode.rs"]
-mod source;
+pub(super) mod source;
 use source::{database, row_in};
 use sqlx::Connection;
 

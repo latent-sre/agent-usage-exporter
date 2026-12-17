@@ -112,13 +112,20 @@ pub(crate) struct Prefix {
     pub session: Key,
     pub at: Option<i64>,
     pub total: Option<u64>,
+    // A copy may prove a non-additive baseline using the same endpoint
+    // identity and explicit zero starts for both input and output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<Key>,
 }
 
 #[derive(Default)]
 pub(crate) struct Batch {
     pub(crate) inherited: u64,
     pub(crate) unfinished: u64,
+    // Exact OpenCode step creation times in milliseconds. Whole-second
+    // event dates alone cannot identify an assistant ID reused in a retry.
     pub(crate) pending_messages: Vec<(Key, i64)>,
+    pub(crate) completed_steps: std::collections::BTreeMap<Key, i64>,
     pub(crate) rows: u64,
     pub(crate) invalid: u64,
     pub(crate) huge: u64,
@@ -399,6 +406,11 @@ impl Source {
                             session,
                             at: base.observed,
                             total: base.last.initial_total(),
+                            endpoint: base
+                                .last
+                                .initial_total()
+                                .is_none()
+                                .then(|| base.last.identity(secret, &session)),
                         });
                     }
                 }
