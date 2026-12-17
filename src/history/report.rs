@@ -232,6 +232,17 @@ impl Report {
                                 .checked_add(uncertain.estimated_nano_usd.unwrap_or(0))
                                 .ok_or("boundary overflow")?;
                         }
+                    } else if statement.is_some()
+                        && end < until
+                        && tombstone == 0
+                        && conflict == 0
+                        && let Some(start) = fact.interval_start
+                        && rate.is_some_and(|r| !r.covers_start(start))
+                    {
+                        // The usage is inside the period, but its units cannot
+                        // be split across price changes or a missing prefix.
+                        // Keep the ordinary completion-time estimate separate.
+                        boundary.unpriced = true;
                     }
                     if end >= until {
                         continue;
@@ -283,7 +294,8 @@ impl Report {
             .bind(scope)
             .fetch_one(&mut *tx)
             .await?;
-        // Hybrid receipts do not carry the sender's scanner exclusions.
+        // Hybrid deliveries and ledger migrations both leave the
+        // originating scanner checkpoints and exclusions behind.
         let local_evidence = statement.is_none()
             || (sqlx::query_scalar::<_, i64>(
                 "SELECT CAST(1 AS BIGINT) FROM aue_receipts WHERE scope=$1 LIMIT 1",

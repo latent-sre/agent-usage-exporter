@@ -173,6 +173,20 @@ nano_usd=100000000
             "{rates}[[rates]]\nagent='opencode'\nprovider='openrouter'\nmodel='gpt-5'\nfrom=3\nuntil=4\nnano_usd={{input=0,cache_read=0,cache_write=0,output=0,reasoning=0}}\n"
         ),
     );
+    // A zero rate starting at completion cannot price the preceding second.
+    let at_completion = run(root, &scope, &report);
+    assert_eq!(
+        at_completion["financial"]["comparison_gaps"],
+        json!(["unpriced_interval"])
+    );
+    assert!(at_completion["financial"]["estimate_minus_net_nano_usd"].is_null());
+    private(
+        root,
+        "rates",
+        &fs::read_to_string(root.join("rates"))
+            .unwrap()
+            .replace("from=3", "from=2"),
+    );
     let complete = run(root, &scope, &report);
     assert_eq!(complete["total"]["unpriced_tokens"], 0);
     assert_eq!(

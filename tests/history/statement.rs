@@ -570,6 +570,129 @@ async fn dated_exclusions(uri: Option<&str>) {
 }
 
 #[test]
+fn internal_rate_change_or_gap_withholds_the_statement() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let store = comparison_store(root, None);
+    let snapshot = |day, n| {
+        json!({"timestamp":format!("2026-03-{day:02}T00:00:00Z"),
+        "type":"event_msg","payload":{"type":"token_count","info":{
+            "total_token_usage":{"input_tokens":n,"output_tokens":n}}}})
+    };
+    let header = r#"{"type":"session_meta","payload":{"id":"PRIVATE"}}
+{"type":"turn_context","payload":{"model":"gpt-5"}}"#;
+    fs::write(
+        root.join("session"),
+        format!("{header}\n{}\n{}\n", snapshot(2, 0), snapshot(20, 10)),
+    )
+    .unwrap();
+    run(root, &store, &["import", "--codex", "session"]);
+    // 10 input and 10 output tokens at one and two nanodollars.
+    assert_eq!(
+        report(root)["estimate_minus_net_nano_usd"],
+        -19_999_999_970_i64
+    );
+    let rates = fs::read_to_string(root.join("rates")).unwrap();
+    let change = 1_773_100_800; // March 10 UTC
+    let later = rates.replacen("from=0", &format!("from={change}"), 1);
+    let earlier = format!(
+        r#"
+[[rates]]
+agent="codex"
+model="gpt-5"
+from=0
+until={change}
+nano_usd={{input_inclusive=2,output_inclusive=3}}
+"#
+    );
+    for book in [&later, &format!("{later}{earlier}")] {
+        private(root, "rates", book);
+        let r = run(root, &[SCOPE, PERIOD].concat(), &["report"]);
+        assert_eq!(r["total"]["tokens"], 20);
+        let f = &r["financial"];
+        assert_eq!(f["uncertain_intervals"], 0);
+        assert_eq!(f["comparison_gaps"], json!(["unpriced_interval"]));
+        for field in [
+            "estimate_minus_net_nano_usd",
+            "difference_min_nano_usd",
+            "difference_max_nano_usd",
+            "estimate_to_net_ratio",
+        ] {
+            assert!(f[field].is_null(), "{field}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+fn migration_retains_missing_scanner_provenance_in_both_directions() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let pg = comparison_store(root, Some(&uri));
+    let local = [
+        "--account",
+        "demo",
+        "--key-file",
+        "key",
+        "--installation",
+        "a",
+    ];
+    private(root, "rates", include_str!("../../examples/prices.toml"));
+    let event = json!({"type":"assistant","timestamp":START,"requestId":"r","message":{"model":"demo","id":"m",
+        "usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":80}}});
+    fs::write(root.join("origin"), format!("{event}\ninvalid\n")).unwrap();
+    assert_eq!(
+        run(root, &local, &["import", "--claude", "origin"])["invalid"],
+        1
+    );
+    fs::write(root.join("clean"), "").unwrap();
+    let scan = ["import", "--claude", "clean"];
+    run(root, &pg, &scan);
+    let compare = |store: &[&str]| run(root, &[store, PERIOD].concat(), &["report"]);
+    run(root, &pg, &["migrate", "--to", "postgres"]);
+    assert_eq!(
+        compare(&pg)["financial"]["estimate_minus_net_nano_usd"],
+        -20_000_000_000_i64
+    );
+    let check = |r: Value| {
+        assert_eq!(r["total"]["tokens"], 80);
+        assert_eq!(r["total"]["estimated_nano_usd"], 1_000_000);
+        assert_eq!(r["financial"]["scanner_evidence_available"], false);
+        assert_eq!(
+            r["financial"]["comparison_gaps"],
+            json!(["missing_scanner_evidence"])
+        );
+        assert!(r["financial"]["estimate_minus_net_nano_usd"].is_null());
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            run(root, &pg, &["migrate", "--to", "postgres", "--apply"])["matched"],
+            true
+        );
+        run(root, &pg, &scan);
+        check(compare(&pg));
+    }
+    let dest = ["--history-dir", "restored"];
+    run(
+        root,
+        &pg,
+        &[
+            "migrate",
+            "--to",
+            "sqlite",
+            "--apply",
+            "--history-dir",
+            "restored",
+        ],
+    );
+    private(root, "bill", BILL);
+    let restored = [&local[..], &dest[..]].concat();
+    run(root, &restored, &scan);
+    check(compare(&restored));
+}
+
+#[test]
 fn sparse_comparison_stays_unknown_until_reconciled() {
     sparse_comparison(None)
 }

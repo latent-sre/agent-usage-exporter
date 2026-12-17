@@ -50,7 +50,7 @@ When a Codex session begins with an unproven nonzero snapshot, a later fully pri
 
 A change between sparse cumulative snapshots can lack any comparable counters. For example, a total of zero followed by only 40 input and 10 output tokens cannot establish an increment. This creates an unresolved baseline. The same applies when one comparable counter holds steady but the other becomes newly visible. An explicitly zero endpoint remains zero. A retained copy proving both parent counters began at zero and ending at the same session, counters and observation time can supply those 50 tokens once. The [statement regressions](../tests/history/statement.rs) price that recovered observation at 60 nanodollars on SQLite and PostgreSQL.
 
-Each source checkpoint retains up to 16 normalized baseline references. Older checkpoints and additional baselines without detailed evidence conservatively withhold the comparison. Rebuild in a separate empty ledger from the original inputs to reassess them. A store with no scanner evidence or with hybrid receipts also withholds the difference because receipts omit sender exclusions. Recorded amounts and partial estimates stay separate and visible.
+Each source checkpoint retains up to 16 normalized baseline references. Older checkpoints and additional baselines without detailed evidence conservatively withhold the comparison. Rebuild in a separate empty ledger from the original inputs to reassess them. A scope with no scanner evidence, hybrid deliveries or a ledger migration also withholds the difference. Deliveries and migrations omit the original scanner exclusions. A successful migration records one local receipt per destination scope. A later scan of an unrelated source cannot clear it. To reconcile, replay the original inputs in a fresh ledger and verify coverage, corrections and suppressions before comparing. Older migrations without receipts cannot be identified retroactively. Rebuild those scopes from retained inputs before relying on a comparison. Recorded amounts and partial estimates stay separate and visible.
 
 Unfinished OpenCode steps also withhold the comparison. The historical checkpoint retains up to 512 private keyed references per source. Matching requires both the keyed assistant ID and its creation millisecond. [OpenCode writes that timestamp](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/session/projector.ts#L568-L575) when an assistant is updated. A completion from a copy can resolve the same step, while an earlier incarnation with the same ID or a disappearing source row leaves the step pending. History rejects completions before creation. Compatible whole-second historical facts can gain precision on replay. Legacy pending records without exact creation evidence still require reconciliation. A pending step created at or after the upper bound cannot affect this period. The `unsettled_usage` flag is independent of cumulative unfinished examinations. Older checkpoints lacking these references and tracking overflow require a fresh reconciliation once the source settles.
 
@@ -62,7 +62,7 @@ The `uncertain_intervals` count includes Codex deltas and OpenCode creation-to-c
 
 Lifetime source diagnostics include observations excluded by import bounds. When those bounds cover the statement period, an excluded observation known to lie entirely outside the bounds does not block the comparison. For example, a February OpenCode step excluded at the start of March cannot affect March. An excluded step crossing from March into April still blocks the comparison. Earlier checkpoints may lack the evidence to make this distinction.
 
-An unknown start, price change within the interval, unpriced prefix or missing quantity cannot establish both bounds. The comparison also stays unavailable for invalid or ambiguous rows with no reliable time limits and for a lost unread tail. These gaps cannot be assigned to a month from cumulative counts. Inspect `comparison_gaps` and reconcile retained originals in a separate store. An old ledger can lack start evidence even after the format upgrade.
+An unknown start, price change within the interval, unpriced prefix or missing quantity cannot establish both bounds. Even for usage entirely inside the statement, a single applicable rate must cover the whole interval. For example, a March 2–20 increment with a March 10 price change retains its ordinary completion-time estimate but withholds the statement difference, range and ratio. The comparison also stays unavailable for invalid or ambiguous rows with no reliable time limits and for a lost unread tail. These gaps cannot be assigned to a month from cumulative counts. Inspect `comparison_gaps` and reconcile retained originals in a separate store. An old ledger can lack start evidence even after the format upgrade.
 
 ### Retiring an input
 
@@ -88,7 +88,7 @@ The [JSON contract](openapi.json) lists the values of `financial.comparison_gaps
 | `scan_before_period_end` | Import each active input after the period ends. Check the host clock and any retired sources. |
 | `incomplete_scan` | Finish the scan and check for lost tails or import bounds that exclude part of the period. |
 | `unsettled_usage` | Resolve unfinished OpenCode steps or missing settlement evidence. |
-| `missing_scanner_evidence` | Supply active scanner history. Delivery receipts alone cannot establish coverage. |
+| `missing_scanner_evidence` | Check for missing scans, hybrid deliveries or ledger migrations. Reconcile the original inputs in a fresh ledger. |
 | `unresolved_baseline` | Reconcile the missing prefix of a cumulative Codex observation. |
 | `missing_quantities` | Check whether every required token quantity is known. |
 | `unpriced_tokens` | Check effective dates, provider, model and available price classes. |
@@ -97,4 +97,4 @@ The [JSON contract](openapi.json) lists the values of `financial.comparison_gaps
 | `unbounded_exclusions` | Review invalid or ambiguous rows whose effect cannot be bounded to a period. |
 | `deleted_usage` | Review suppressed usage inside the period. |
 | `incomplete_statement` | Supply charges, subscriptions and credits, including explicit zeroes where known. |
-| `unpriced_interval` | Verify the whole crossing interval, including its start, quantities, status and applicable rate. |
+| `unpriced_interval` | Verify rate coverage for the full usage interval, including increments entirely inside the statement. |
