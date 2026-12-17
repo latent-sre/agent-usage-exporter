@@ -13,7 +13,7 @@ agent-usage-exporter --version
 agent-usage-exporter demo
 ```
 
-Expect `agent-usage-exporter 0.2.0-rc.1`, 32 events and 33,511 tokens. Alternatively, build from the repository root with `cargo build --locked --release` and use `target/release/agent-usage-exporter`.
+Check the version and compare the [expected demo totals](examples/README.md#try-the-synthetic-month). Alternatively, build from the repository root with `cargo build --locked --release` and use `target/release/agent-usage-exporter`.
 
 **Upgrading an existing installation?** [Rehearse a checkpoint upgrade and rollback](examples/systemd/README.md#rehearse-an-upgrade-and-rollback) first. Historical stores require a separate [schema and protocol upgrade](docs/history.md#upgrading-history). Back up each ledger before changing it. See the [changelog](CHANGELOG.md) and [published build checks](docs/qualification.md#private-v020-rc1-release).
 

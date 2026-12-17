@@ -12,6 +12,7 @@ Use the [installation checks](release.md#unsigned-private-candidates) with an in
 
 | Download | SHA-256 |
 | --- | --- |
+| `SHA256SUMS` | `28a5642612226616ced52d9ce6a4c32c80a15b1b94eba478b2631e0b58f20a43` |
 | Linux amd64 native archive | `bf6f2e7f22decbe593d8d05a3b88299e1958b38658d4a1bc7adf71c0dd88beef` |
 | Linux arm64 native archive | `da60c40a8bb2c1aa9bb50457c3dd1099c34a23baea0ce172d6a0e07c8db0c98a` |
 | Linux amd64 Docker archive | `acaa60f4a5125b029a831e9dead6c0014241f8f4408b1b5ba051107ebbfdc789` |
@@ -23,7 +24,9 @@ A separate authenticated download matched all twelve GitHub asset digests and th
 
 ### Live checkpoint upgrade and rollback
 
-The [isolated exercise](../examples/systemd/README.md#rehearse-an-upgrade-and-rollback) used the published Linux amd64 v0.1 and v0.2 RC1 binaries with 375 synthetic files. Both rejected anonymous scrapes. The v0.1 writer credited a repeated row once after an outage. With that writer stopped, the test saved its checkpoint and appended an 80-token row. The v0.2 writer recovered 80 with an explicit zero live counter. A burst of 256 new rows added 20,480 live tokens.
+On 2026-12-17 UTC the [isolated exercise](../examples/systemd/README.md#rehearse-an-upgrade-and-rollback) ran on an Ubuntu 26.04.1 x86-64 VM using Python 3.14.4 and Bubblewrap 0.11.1. The original amd64 run used `check.py` at `94b3a29`. An initial arm64 trial needed a temporary wrapper and an extra sandbox mount. The updated harness (Git blob `56c371128f40aa4f4a550b1e754573cf4d96fd24`) reproduced both runs with the published Linux v0.1 and v0.2 RC1 pairs and 375 synthetic files. The amd64 pair ran natively. The arm64 pair ran through QEMU 10.2.1 with `--emulator`, establishing functional behavior only.
+
+Both versions produced the same accounting results across architectures. Both rejected anonymous scrapes. The v0.1 writer credited a repeated row once after an outage. After forcing that writer to exit with SIGKILL, the test saved its checkpoint and appended an 80-token row. The v0.2 writer recovered 80 with an explicit zero live counter. A burst of 256 new rows added 20,480 live tokens.
 
 Restoring the old checkpoint with the old binary recovered 20,560 tokens with zero live credit. A new repeated request then added 80 live tokens once. The configuration matched its original bytes after rollback. This demonstrates why summing recovery counters across a restored checkpoint overstates usage. The test used an isolated service process. It does not test machine boot, a production account or a historical ledger downgrade.
 
@@ -239,7 +242,7 @@ During a separate logout on the same boot, the operator user manager stayed stop
 
 ## Private RC1 release
 
-The [v0.1.0-rc.1 prerelease](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.1.0-rc.1) was published on 2026-12-16 UTC. The [tag build](https://github.com/latent-sre/agent-usage-exporter/actions/runs/49702590813) produced the amd64 and arm64 archives from the same approved commit. The [installation instructions](release.md#unsigned-private-candidates) include the expected revision and registry digest. Signing begins at v0.2.0 RC1.
+The [v0.1.0-rc.1 prerelease](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.1.0-rc.1) was published on 2026-12-16 UTC. The [tag build](https://github.com/latent-sre/agent-usage-exporter/actions/runs/49702590813) produced the amd64 and arm64 archives from the same approved commit. The approved revision was `41b9b9190cc7ecbaceb1de1b05eeacc3ba6b8e21`. The unsigned `SHA256SUMS` file has SHA-256 `54ca81a422a3690f44e26b7e897cc696a5adf9ad61efda3c72aebe6564c13846`. Compare the verified `IMAGE` to `ghcr.io/latent-sre/agent-usage-exporter@sha256:44edcf06c824d17c4c495f90cb0735a91e78d0ecf35d51f7076b00b654591b9e`. Follow the [installation checks](release.md#unsigned-private-candidates) and the [signing policy](release.md#install-a-private-candidate) for the planned v0.3.0 RC1 transition.
 
 The [first upload](https://github.com/latent-sre/agent-usage-exporter/actions/runs/49703677868) stopped at the visibility check. The registry denied anonymous access with HTTP 403 before upload and HTTP 401 afterward. The [recovery fix](https://github.com/latent-sre/agent-usage-exporter/pull/19) accepts only the two observed status and error-code pairs. It preserved the tag, all 12 draft assets and the image. The [successful promotion and consumption checks](https://github.com/latent-sre/agent-usage-exporter/actions/runs/49706173589) verified the published index digest, denied anonymous access and confirmed authenticated pulls. Separate read-only jobs downloaded the release and ran both the native binary and the image on each architecture. All four demos returned 32 events and 33,511 synthetic tokens.
 

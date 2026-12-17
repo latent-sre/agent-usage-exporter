@@ -81,7 +81,7 @@ candidate/agent-usage-exporter --version
 candidate/agent-usage-exporter demo
 ```
 
-Expect the candidate version and 32 events totaling 33,511 synthetic tokens. Keep the directory together for the license notices and `ai-exporter` compatibility link. For a new profile, [preview and select session directories](preview.md#find-and-select-session-directories). Before switching an installed watch, run the [synthetic upgrade exercise](../examples/README.md#restart-recovery) and follow the [upgrade checks](preview.md#service-and-upgrade-checks).
+Check the candidate version and [expected demo totals](../examples/README.md#try-the-synthetic-month). Keep the directory together for the license notices and `ai-exporter` compatibility link. For a new profile, [preview and select session directories](preview.md#find-and-select-session-directories). Before switching an installed watch, run the [two-version checkpoint exercise](../examples/systemd/README.md#rehearse-an-upgrade-and-rollback) and follow the [upgrade checks](preview.md#service-and-upgrade-checks).
 
 Alternatively authenticate to the [private container registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) with read access. Pull the exact registry digest recorded in the checked `IMAGE` file.
 

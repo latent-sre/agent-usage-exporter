@@ -20,11 +20,13 @@ CONFIG = HOME / ".config/ai-exporter"
 STATE = HOME / ".local/state/ai-exporter"
 ROOT = HOME / ".claude/projects"
 APP = "/usr/local/bin/ai-exporter"
+PREVIOUS = "/previous"
+EMULATOR = "/emulator"
 OUTPUT = 'ai_tokens_total{agent="claude",model="demo",type="output"} '
 READER = 'ai_collector_up{agent="claude"} '
 
 
-def sandbox(binary, seconds, previous):
+def sandbox(binary, seconds, previous, emulator):
     with tempfile.TemporaryDirectory() as folder:
         work = Path(folder)
         for name in ("state", "config", "projects"):
@@ -49,13 +51,16 @@ state_dir = "{STATE}"
             "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
             "--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", "/usr/local",
             "--ro-bind", binary.resolve(), APP, "--ro-bind", Path(__file__).resolve(), "/check.py",
-            *(["--ro-bind", previous.resolve(), "/previous"] if previous else []),
+            *(["--ro-bind", previous.resolve(), PREVIOUS] if previous else []),
+            *(["--ro-bind", emulator.resolve(), EMULATOR] if emulator else []),
             "--ro-bind", Path(__file__).with_name(UNIT).resolve(), f"/etc/systemd/system/{UNIT}",
             "--ro-bind", work / "roots.conf", f"/etc/systemd/system/{INSTANCE}.d/roots.conf",
             "--bind", work / "config", "/setup", "--ro-bind", work / "config", CONFIG,
             "--bind", work / "state", STATE.parent,
             "--ro-bind", work / "projects", ROOT, "--bind", work / "projects", "/producer",
-            "/usr/bin/python3", "/check.py", "--inside", "--offline-seconds", str(seconds)
+            "/usr/bin/python3", "/check.py", "--inside", "--offline-seconds", str(seconds),
+            *(["--upgrade-from", PREVIOUS] if previous else []),
+            *(["--emulator", EMULATOR] if emulator else []),
         ], check=True)
 
 
@@ -97,8 +102,8 @@ def measure(pid, label, start):
 
 
 @contextmanager
-def serve(binary=APP, recovered=None):
-    proc = subprocess.Popen([binary, "serve", "--config", CONFIG / "exporter.toml"],
+def serve(binary, recovered=None):
+    proc = subprocess.Popen([*binary, "serve", "--config", CONFIG / "exporter.toml"],
                             stdout=subprocess.PIPE, text=True)
     try:
         url = proc.stdout.readline().strip()
@@ -146,37 +151,23 @@ def serve(binary=APP, recovered=None):
         proc.stdout.close()
 
 
-def cli(*args, binary=APP):
-    result = subprocess.run([binary, *args], cwd="/setup", text=True,
+def cli(binary, *args):
+    result = subprocess.run([*binary, *args], cwd="/setup", text=True,
                             capture_output=True, timeout=15, check=True)
     assert str(HOME) not in result.stdout + result.stderr
     return result.stdout
 
 
-def exercise(seconds):
-    producer = Path("/producer")
-    assert Path(__file__) == Path("/check.py") and os.getuid() != 0
-    assert os.statvfs(ROOT).f_flag & os.ST_RDONLY and producer.samefile(ROOT)
-    unit_check()
-    # The operator edits through /setup. The service sees the same config read-only.
-    config = CONFIG / "exporter.toml"
-    assert os.statvfs(CONFIG).f_flag & os.ST_RDONLY
-    original = config.read_bytes()
-    upgrade = Path("/previous").is_file()
-    first = "/previous" if upgrade else APP
-    if upgrade:
-        old, new = (cli("--version", binary=b).strip() for b in (first, APP))
-        if old == new:
-            raise RuntimeError("Choose two different exporter versions for the upgrade check")
-        print(f"Testing {old} to {new}", flush=True)
-    report = cli("discover", "--defaults", binary=first)
+def start_and_interrupt(binary, config, source, seconds):
+    report = cli(binary, "discover", "--defaults")
     assert "claude status=found files=375" in report and report.count("status=missing") == 2
-    cli("configure", "claude", "--watch", binary=first)
+    original = config.read_bytes()
+    cli(binary, "configure", "claude", "--watch")
     assert config.read_bytes() == original
-    cli("configure", "claude", "--watch", "--apply", binary=first)
-    assert "claude root readable=true files=375" in cli("doctor")
-    source = producer / "0.jsonl"
-    with serve(first) as (proc, wait):
+    cli(binary, "configure", "claude", "--watch", "--apply")
+    assert "claude root readable=true files=375" in cli(binary, "doctor")
+    producer = source.parent
+    with serve(binary) as (proc, wait):
         start = usage(proc.pid)
         time.sleep(5)
         measure(proc.pid, "Idle", start)
@@ -196,32 +187,61 @@ def exercise(seconds):
         wait(True, 80)
         proc.kill()
         proc.wait(timeout=5)
-    if upgrade:
-        # The writer has exited. Preserve the entire checkpoint, including
-        # any SQLite sidecars, and keep the watched file at the same inode.
-        snapshot = STATE.with_name("before-upgrade")
-        shutil.copytree(STATE, snapshot)
-        installed = config.read_bytes()
+
+
+def resume_and_append(binary, source, recovered=None):
     with source.open("a") as out:
         out.write(row("offline"))
-    with serve(recovered=80 if upgrade else None) as (proc, wait):
+    with serve(binary, recovered=recovered) as (proc, wait):
         start = usage(proc.pid)
         with source.open("a") as out:
             out.writelines(row(1000 + i) for i in range(256))
         wait(True, 256 * 80)
         measure(proc.pid, "Burst", start)
-    if upgrade:
-        assert config.read_bytes() == installed
-        STATE.rename(STATE.with_name("after-upgrade"))
-        snapshot.rename(STATE)
-        # The restored checkpoint predates both the offline row and burst.
-        # They can be recovered again, but neither may become live usage.
-        with serve(first, recovered=(1 + 256) * 80) as (_, wait):
-            with source.open("a") as out:
-                out.write(row("after-rollback") * 2)
-            wait(True, 80)
-        print("Upgrade recovered 80. Rollback recovered 20560 with zero live, then +80 once.")
-    cli("configure", "claude", "--rollback", "--apply", binary=first)
+
+
+def upgrade_and_restore(previous, candidate, config, source):
+    # Copy all sidecars after the forced exit. Keep the watched file at the same inode.
+    snapshot = STATE.with_name("before-upgrade")
+    shutil.copytree(STATE, snapshot)
+    installed = config.read_bytes()
+    assert "claude root readable=true files=375" in cli(candidate, "doctor")
+    resume_and_append(candidate, source, recovered=80)
+    assert config.read_bytes() == installed
+    STATE.rename(STATE.with_name("after-upgrade"))
+    snapshot.rename(STATE)
+    # The old checkpoint predates both the offline row and burst.
+    with serve(previous, recovered=(1 + 256) * 80) as (_, wait):
+        with source.open("a") as out:
+            out.write(row("after-rollback") * 2)
+        wait(True, 80)
+    print("Upgrade recovered 80. Rollback recovered 20560 with zero live, then +80 once.")
+
+
+def exercise(seconds, previous, emulator):
+    producer = Path("/producer")
+    assert Path(__file__) == Path("/check.py") and os.getuid() != 0
+    assert os.statvfs(ROOT).f_flag & os.ST_RDONLY and producer.samefile(ROOT)
+    unit_check()
+    # The operator edits through /setup. The service sees the same config read-only.
+    config = CONFIG / "exporter.toml"
+    assert os.statvfs(CONFIG).f_flag & os.ST_RDONLY
+    original = config.read_bytes()
+    source = producer / "0.jsonl"
+    prefix = [EMULATOR] if emulator else []
+    candidate = [*prefix, APP]
+    previous_binary = [*prefix, PREVIOUS] if previous else candidate
+    if previous:
+        old, new = (cli(binary, "--version").strip() for binary in (previous_binary, candidate))
+        if old == new:
+            raise RuntimeError("Choose two different exporter versions for the upgrade check")
+        print(f"Testing {old} to {new}", flush=True)
+    start_and_interrupt(previous_binary, config, source, seconds)
+    if previous:
+        upgrade_and_restore(previous_binary, candidate, config, source)
+    else:
+        resume_and_append(candidate, source)
+    cli(previous_binary, "configure", "claude", "--rollback", "--apply")
     assert config.read_bytes() == original
     print("Read-only discovery, preview, source recovery +80 once, restart baseline 0, "
           "new burst +20480 and exact config rollback passed.")
@@ -232,6 +252,8 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, default=Path("target/release/agent-usage-exporter"))
     parser.add_argument("--upgrade-from", type=Path,
                         help="previous verified binary for a stopped checkpoint upgrade and rollback")
+    parser.add_argument("--emulator", type=Path,
+                        help="static user-mode emulator for both verified binaries")
     parser.add_argument("--offline-seconds", type=int, default=5)
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -239,6 +261,6 @@ if __name__ == "__main__":
         parser.error("Enable assertions and choose a positive outage duration")
     os.umask(0o077)
     if args.inside:
-        exercise(args.offline_seconds)
+        exercise(args.offline_seconds, args.upgrade_from, args.emulator)
     else:
-        sandbox(args.binary, args.offline_seconds, args.upgrade_from)
+        sandbox(args.binary, args.offline_seconds, args.upgrade_from, args.emulator)

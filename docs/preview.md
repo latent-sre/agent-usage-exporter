@@ -63,7 +63,7 @@ The discovery report includes absent agents and can succeed even with no matches
 
 Use the v0.2 candidate on Linux. The [OpenCode 2.5.1 trial](../trials/parser-comparison/README.md#opencode-live-reader) used synthetic records in a database created by the CLI. To try the [disposable Grafana example](../examples/README.md#opencode-and-codex), no personal database or login is needed.
 
-For an authorized local installation, locate the database with [`opencode debug paths db`](https://opencode.ai/docs/cli/). Keep the result private. In a new private directory, provide the selected absolute filename as `OPENCODE_FILE` and run the following with the development executable on PATH.
+For an authorized local installation, locate the database with [`opencode debug paths db`](https://opencode.ai/docs/cli/). Keep the result private. In a new private directory, provide the selected absolute filename as `OPENCODE_FILE` and run the following with the v0.2 candidate executable on PATH.
 
 ```sh
 umask 077

@@ -27,12 +27,19 @@ new="$HOME/releases/v0.2.0-rc.1/agent-usage-exporter"
 python3 examples/systemd/check.py --upgrade-from "$old" --binary "$new" --offline-seconds 1
 ```
 
+For a functional check of arm64 packages on an amd64 host, set both paths to the extracted arm64 binaries and supply a static QEMU user-mode executable. The harness mounts only that executable in addition to the two binaries and runs both versions through it. Keep emulated timing and memory figures separate from native performance measurements.
+
+```sh
+python3 examples/systemd/check.py --upgrade-from "$old" --binary "$new" --offline-seconds 1 \
+  --emulator "$(command -v qemu-aarch64)"
+```
+
 The exercise requires two different versions. It runs each writer separately with the same read-only synthetic watch root and private settings. Your installed service and actual provider files stay outside the sandbox.
 
 | Phase | What the exercise checks |
 | --- | --- |
-| Previous binary | Establish the 375-file baseline, lose access, recover one 80-token increment from duplicate rows and stop the process. Copy the complete stopped checkpoint including any SQLite sidecars. |
-| Candidate | Append 80 while offline. Expect 80 recovered, zero live and then 20,480 live from 256 fresh rows. Stop the candidate and preserve its state separately. |
+| Previous binary | Run discovery, configuration and `doctor` using the previous binary. Establish the 375-file baseline, lose access, recover one 80-token increment from duplicate rows and force the writer to exit with SIGKILL. Copy the complete stopped checkpoint including any SQLite sidecars. |
+| Candidate | Run the candidate’s `doctor` against the saved configuration. Append 80 while offline. Expect 80 recovered, zero live and then 20,480 live from 256 fresh rows. Stop the candidate and preserve its state separately. |
 | Restored binary | Restore the previous checkpoint to its original path. Expect 20,560 recovered and zero live. Append the same new 80-token request twice and expect a single increment. Verify the original configuration after rollback. |
 
 **Recovery counters can overlap after a rollback.** The restored checkpoint predates the offline append and the entire burst. Its recovery total includes work that the candidate already saw. Keep recovery separate from live counters and reconcile historical usage with the [ledger](../../docs/history.md). This trial covers live checkpoints. Database upgrades and hybrid delivery have [different rollback requirements](../../docs/history.md#upgrading-history).
