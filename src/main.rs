@@ -79,6 +79,8 @@ enum Command {
     Sync(Box<history::Sync>),
     /// Check revision fingerprints, projections and pending deliveries.
     Verify(Box<history::Storage>),
+    /// Preview or apply the database-wide history format upgrade after backup.
+    UpgradeHistory(Box<history::Upgrade>),
     /// Snapshot the whole local history directory and verify the selected scope.
     Backup(Box<history::Backup>),
     /// Restore a snapshot into a separate empty history directory.
@@ -170,6 +172,9 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             return args.run().await.map_err(|_| {
                 "Sync incomplete. Check hybrid settings, schema, receipts and destination. Retry to drain pending work."
             });
+        }
+        Command::UpgradeHistory(args) => {
+            return args.run().await.map_err(|_| "Upgrade failed. Check the existing store and both version markers.");
         }
         Command::Verify(args) => {
             return args.verify().await.map_err(|_| {

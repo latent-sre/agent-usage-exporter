@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{AnyConnection, Connection};
 use std::path::PathBuf;
 use store::Applied;
-pub use store::Storage;
+pub use store::{Storage, Upgrade};
 
 fn hex(k: Key) -> String {
     blake3::Hash::from_bytes(k).to_hex().to_string()

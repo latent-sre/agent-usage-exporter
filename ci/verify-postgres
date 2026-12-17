@@ -53,7 +53,8 @@ if "$exporter" sync "${options[@]}"; then
     exit 1
 fi
 "$exporter" verify "${options[@]}" | python3 -c 'import json,sys; assert json.load(sys.stdin)["pending"]==1'
-psql -X -v ON_ERROR_STOP=1 -c 'UPDATE aue_protocol SET version=1'
+psql -X -v ON_ERROR_STOP=1 -c 'UPDATE aue_schema SET version=1; UPDATE aue_protocol SET version=1'
+"$exporter" upgrade-history "${options[@]:1}" --apply | python3 -c 'import json,sys; assert json.load(sys.stdin)["changed"]'
 "$exporter" sync "${options[@]}" | python3 -c 'import json,sys; assert json.load(sys.stdin)["acknowledged"]==1'
 
 # An empty restore has no pending local deliveries. Compare, repair from
