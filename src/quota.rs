@@ -2,7 +2,10 @@
 //! pool, never inferred from their duration or from a session's creator ID.
 pub mod agy;
 pub mod claude;
+pub mod opencode;
 pub mod status;
+
+pub mod forecast;
 use crate::{now, provider::Agent};
 use opentelemetry::{KeyValue, metrics::Meter};
 use serde::{Deserialize, Serialize};
@@ -11,6 +14,15 @@ use std::{
     sync::{Arc, Mutex},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+const CODEX_WINDOWS: [(u32, &str); 4] = [
+    (60, "hourly"),
+    (300, "five_hour"),
+    (1440, "daily"),
+    (10080, "weekly"),
+];
+const CODEX_BUCKETS: [&str; 2] = ["primary", "secondary"];
+const SPARK_BUCKETS: [&str; 2] = ["spark_primary", "spark_secondary"];
 
 #[derive(Deserialize)]
 struct Window {
@@ -57,7 +69,7 @@ pub struct Reading {
     bucket: &'static str,
     window: &'static str,
     observed: OffsetDateTime,
-    duration: u64,
+    duration: Option<u64>,
     reset: Option<u64>,
     balance: Balance,
 }
@@ -94,8 +106,8 @@ pub fn decode(row: &[u8]) -> Result<Vec<Reading>, &'static str> {
     let event: Envelope = serde_json::from_slice(row).map_err(|_| "schema")?;
     let limits = event.payload.rate_limits;
     let buckets = match limits.limit_id.as_deref() {
-        Some("codex") => ["primary", "secondary"],
-        Some("codex_spark" | "codex-spark") => ["spark_primary", "spark_secondary"],
+        Some("codex") => CODEX_BUCKETS,
+        Some("codex_spark" | "codex-spark") => SPARK_BUCKETS,
         _ => return Err("unknown_bucket"),
     };
     let timestamp = event.timestamp.ok_or("timestamp")?;
@@ -109,13 +121,10 @@ pub fn decode(row: &[u8]) -> Result<Vec<Reading>, &'static str> {
     let mut result = Vec::new();
     for (slot, window) in buckets.into_iter().zip([limits.primary, limits.secondary]) {
         let Some(w) = window else { continue };
-        let name = match w.window_minutes {
-            60 => "hourly",
-            300 => "five_hour",
-            1440 => "daily",
-            10080 => "weekly",
-            _ => return Err("unsupported_window"),
-        };
+        let (_, name) = CODEX_WINDOWS
+            .into_iter()
+            .find(|(minutes, _)| *minutes == w.window_minutes)
+            .ok_or("unsupported_window")?;
         if !w.used_percent.is_finite()
             || w.used_percent < 0.0
             || w.resets_at <= seconds
@@ -128,7 +137,7 @@ pub fn decode(row: &[u8]) -> Result<Vec<Reading>, &'static str> {
             bucket: slot,
             window: name,
             observed,
-            duration: u64::from(w.window_minutes) * 60,
+            duration: Some(u64::from(w.window_minutes) * 60),
             reset: Some(w.resets_at),
             balance: Balance::Ratio((100.0 - w.used_percent).max(0.0) / 100.0),
         });
@@ -168,9 +177,7 @@ impl FileOrder {
 type Slot = (&'static str, &'static str);
 pub struct Quota {
     values: Arc<Mutex<BTreeMap<Slot, Reading>>>,
-    codex: bool,
-    claude: bool,
-    agy: bool,
+    enabled: Vec<Agent>,
 }
 
 pub enum Update {
@@ -181,28 +188,23 @@ pub enum Update {
 
 impl Quota {
     pub fn enabled(&self, agent: Agent) -> bool {
-        match agent {
-            Agent::Claude => self.claude,
-            Agent::Codex => self.codex,
-            Agent::Agy => self.agy,
-            Agent::Opencode => false,
-        }
+        self.enabled.contains(&agent)
     }
 
     pub fn register(meter: &Meter, config: &crate::config::Serve) -> Option<Self> {
         let age = config.quota_ttl;
-        let codex = config.codex_quota;
-        let claude = config.claude_quota_dir.is_some();
-        let agy = config.agy_quota_dir.is_some();
-        if !codex && !claude && !agy {
+        let mut enabled: Vec<_> = status::sources(config).map(|source| source.agent).collect();
+        if config.codex_quota {
+            enabled.push(Agent::Codex);
+        }
+        if enabled.is_empty() {
             return None;
         }
         let store = Self {
             values: Default::default(),
-            codex,
-            claude,
-            agy,
+            enabled,
         };
+        let agy = store.enabled(Agent::Agy);
         // Observable gauges let a stale value disappear on both SDK readers.
         let register = |name, unit, measure: fn(&Reading, bool) -> Option<u64>| {
             let state = store.values.clone();
@@ -232,7 +234,7 @@ impl Quota {
             r.reset.filter(|_| f && r.balance.value().is_some())
         });
         register("ai_quota_window_duration_seconds", "s", |r, f| {
-            (f && r.balance.value().is_some()).then_some(r.duration)
+            r.duration.filter(|_| f && r.balance.value().is_some())
         });
         register("ai_quota_exhausted", "1", |r, f| {
             r.balance.value().filter(|_| f).map(|n| u64::from(n == 0.0))

@@ -111,9 +111,15 @@ Storage and collector modes are independent. For a collector, `passive` reads lo
 | `backup`, `restore --verify-only` | Produce or check a consistent snapshot without overwriting the live store |
 | `retention status`, `maintenance compact` | Explain deletion boundaries and recover space safely |
 
+## Live forecast access
+
+The separate loopback scrape listener implements `GET /api/v1/forecast` when it has a private scrape credential and a forecast directory. The [OpenAPI contract](openapi.json) specifies local scope and the scrape bearer. See [recording and scenario assumptions](forecast.md) before enabling this route. This file-backed endpoint never queries the report ledger or fetches provider data.
+
 ## Read-only HTTP API
 
-The [private daily report](history.md#private-report-endpoint) implements one bounded route. Additional routes below remain proposals. Keep query access private by default. Restrict remote clients to authorized accounts, enforce request limits, paginate long intervals and return structured errors without filesystem details. Never expose a SQL console, raw transcripts or configuration mutations.
+The [private daily report](history.md#private-report-endpoint) runs on the historical listener. On the separate live listener, `serve --dashboard` enables `GET /api/v1/activity` under the same bearer as `/metrics`. It projects selected readings directly from that registry, preserving quota scope and last observation. A missing series returns null. Ambiguous balances are withheld. The response includes process scope, collection time and quality. A failed reader, parse error, accounting discrepancy or ambiguous meter yields `partial`. A failed configured quota reader counts even when its transcript remains readable. A valid reading that expires leaves reader health unchanged. Missing reader checks give `unknown`. Otherwise `readers_up` means checks passed for the selected readers. This cannot establish that every source was selected. The [OpenAPI contract](openapi.json) records limits and optional fields.
+
+The following table describes target coverage including proposed routes. Keep query access private by default. Restrict remote clients to authorized accounts, enforce request limits, paginate long intervals and return structured errors without filesystem details. Never expose a SQL console, raw transcripts or configuration mutations.
 
 | Route | Proposed answer |
 | --- | --- |

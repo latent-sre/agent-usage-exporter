@@ -150,7 +150,13 @@ Unmapped models, absent event times, missing classes and total-only remainders c
 
 Run `agent-usage-exporter api --today --token-file report.token` with the appropriate historical storage flags, or choose `--since` and `--until` up to 31 days apart. Set `--zone` and `--prices` as for a CLI report. Use an independent random bearer in an owner-only file. The server listens at `127.0.0.1:9109` by default. The [OpenAPI description](openapi.json) is also available via `agent-usage-exporter openapi`.
 
-The only data route is `GET /api/v1/usage/daily`. It uses the same aggregate JSON as `report --daily`, including usage, price coverage and pending counts. The operator selects one account and interval at startup. A token cannot override them. Query parameters, mutations and unrecognized credentials fail. No event samples are included. Requests have a five-second query deadline, a single query slot and a 512 KiB response ceiling. Use the CLI for larger ranges. A local writer can temporarily prevent a report from acquiring its lock. Keep this loopback endpoint private. It is independent of the live scrape and OTLP listeners.
+`GET /api/v1/usage/daily` uses the same aggregate JSON as `report --daily`, including usage, price coverage and pending counts. The operator selects one account and interval at startup. A token cannot override them. Query parameters, mutations and unrecognized credentials fail. No event samples are included. Requests have a five-second query deadline, a single query slot and a 512 KiB response ceiling. Use the CLI for larger ranges. A local writer can temporarily prevent a report from acquiring its lock. Keep this loopback endpoint private. It is independent of the live scrape and OTLP listeners.
+
+Historical JSON includes `corrected_events` for credited events at revisions above one. `oldest_pending_seconds` measures the age of the oldest queued delivery for this scope, across all event dates. It is null for an empty queue or an invalid timestamp. A local queue alone cannot establish the freshness of other machines.
+
+Enable `--workloads` on this listener or a JSON report to include `detail` groups by day (with daily reports), agent, model, workload and optional project and session numbers. `corrected` counts corrected events in each group. Workload hints come from recorded execution mode or fork evidence. An import's `--project` alias and any Codex session key become response-local numbers. Unknown fields are null. Raw keys and original aliases stay private. More than 256 groups returns an empty array and `detail_truncated: true` while preserving aggregate totals. Narrow the interval to retry. CSV rejects this option.
+
+The optional [embedded dashboard](dashboard.md) serves its public shell at `/`, `/app.js` and `/app.css`. The [live activity endpoint](interfaces.md#read-only-http-api) runs on a separate listener with its own credential.
 
 ## Reading an exclusion
 

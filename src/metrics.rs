@@ -139,7 +139,7 @@ impl Metrics {
                     .add(0, &[labels[0].clone(), KeyValue::new("result", result)]);
             }
         }
-        enabled("tokens", true);
+        enabled("tokens", file || native);
         enabled("account_attribution", false);
         enabled(
             "quota",

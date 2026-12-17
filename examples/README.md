@@ -16,6 +16,8 @@ The script warms up Codex with one output token, then appends the same synthetic
 | Codex | 400 uncached input, 600 reads, 50 output, 30 reasoning, followed by 37 total-only tokens | 51 output including warm-up, 1,118 reported including warm-up, 37 unclassified |
 | agy | 100 input, 400 cache reads, 31 inclusive output | 531 on `gemini-4-neon-high` |
 
+Add `--forecast --alloy` to the automated test to check the **Forecast recorder** panel. The harness fills the disposable 4 MiB file, updates Claude’s five-hour meter and verifies recorder health falls from 1 to 0 while the remaining quota changes from 76.5% to 45% on all five outputs.
+
 The three diagnostic panels separate accounting exclusions, quota rejections and suppressed duplicates. The test sends one regressing Codex total and one unsupported quota pool. It expects one exclusion, one rejected quota observation and one aggregate discrepancy. A subsequent valid increment still uses the original baseline. See the [reason catalog](../docs/metrics.md#reader-health-and-accounting-quality).
 
 The [counting rules](../docs/metrics.md#token-consumption) explain why the Codex reported total already includes the 37. The chart uses a five-minute rate estimate. Stat panels show the exact values. Times printed are cumulative elapsed times for sequential checks and include polling delays.
@@ -48,11 +50,15 @@ For storage coverage, add `--shared-history` to the [OpenCode test](#opencode-an
 
 ### OpenCode and Codex
 
+The OpenCode check feeds the [Go helper](../docs/preview.md#opencode-go-quota) one synthetic response and verifies 70% rolling, 0% weekly and 50% monthly remaining, three distinct reset timestamps, the supplied observation time, only two fixed durations, independent weekly expiry and recovery to 100% across all five destinations. No provider login or network access is required.
+
 Run `python3 examples/verify.py --grafana-home /usr/share/grafana --opencode --alloy` with a v0.2 development build. The script creates a synthetic SQLite database in WAL mode and appends Codex JSONL. It requires no OpenCode installation or provider credentials.
 
 The original panel must show 2,160 OpenCode tokens and 80 Codex tokens for the same model. The provider panel splits the 2,160 evenly between OpenAI and OpenRouter and adds 80 to OpenAI using explicit Codex session metadata. Expect 1,160 and 1,080. A pre-fork copy contributes zero. The script checks both panels against the raw scrape, Prometheus and decoded OTLP HTTP and gRPC results. Never add the two panels together. The harness also imports both inputs twice during live collection. Expect 2,240 historical tokens after replay. A fresh OpenRouter completion then raises both the live and historical totals to 3,320, including Codex.
 
 ### Restart recovery
+
+For the OpenCode exercise, add `--recovery` to keep the WAL writer open across two restarts. The first has no intervening write and must show zero recovered and zero live. The second adds a completion while the exporter is stopped. Verify 1,080 recovered with zero live usage at all five destinations. A fresh step must then add only 1,080 live. See the [load exercise](../docs/qualification.md#opencode-operating-checks) for resource and outage checks.
 
 Run `python3 examples/verify.py --grafana-home /usr/share/grafana --recovery` in the isolated environment above. After the regular file checks, the script stops the exporter, appends duplicate synthetic usage while it is offline and restarts with the same checkpoints. The recovery panels should show 1,105 Claude tokens, 37 Codex tokens and 531 agy tokens, with zero live usage. One undated and one stale Claude row remain excluded. The script compares both [recovery metrics](../docs/metrics.md#restart-recovery) across all five destinations. This mode also checks the restored Antigravity amount. When that bucket switches to a fraction and another is disabled, the ratio panel changes and the last absolute gauge disappears across all five destinations. The test also drops a known reset at an unchanged weekly balance and checks that only the reset disappears. A replacement Codex file carries a fork cutoff but omits its parent ID. Its copied 80 → 100 snapshots must produce two inheritance exclusions, zero additional usage and no restored Codex quota at all five destinations. The next fixture establishes a parent baseline of 80 and appends a truncated fork header. Totals of 100 and 115 must add two more exclusions, no live tokens and no child quota. The test uses file readers and ends automatically.
 

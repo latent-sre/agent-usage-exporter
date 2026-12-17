@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en" data-mode="{{mode}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent Usage Exporter</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header><div class="wrap bar">
+  <strong><svg aria-hidden="true" width="28" height="28" viewBox="0 0 28 28"><rect width="28" height="28" rx="7" fill="#265fd8"/><path d="M7 21V13M14 21V6M21 21V10" stroke="white" stroke-width="3"/></svg>Agent Usage Exporter</strong>
+  <div class="actions"><button id="theme">Theme</button><button id="lock" hidden>Lock</button></div>
+</div></header>
+<main class="wrap">
+  <form id="login">
+    <p class="eyebrow" id="mode"></p>
+    <h1>Open dashboard</h1>
+    <label for="secret" id="credential">Report token</label>
+    <input type="password" autocomplete="one-time-code" spellcheck="false" autocapitalize="none" id="secret" required maxlength="128" autofocus>
+    <button class="primary">Open</button>
+    <p>Access lasts until you lock or leave this page.</p>
+  </form>
+  <p role="status" id="status"></p>
+  <section id="workspace" hidden>
+    <div class="bar"><div><h1 id="title"></h1><p id="scope"></p></div>
+      <div class="actions"><button id="refresh">Refresh</button><button class="primary" id="download">Download</button></div>
+    </div>
+    <nav aria-label="Dashboard views" id="views"></nav>
+    <div id="filters" hidden>
+      <label>From<input id="from" type="date"></label><label>Through<input id="through" type="date"></label>
+      <label>Agent<select id="agent"></select></label>
+      <label>Model<select id="model"></select></label>
+      <label hidden id="workloadFilter">Workload<select id="workload"></select></label>
+      <label hidden id="projectFilter">Project<select id="project"></select></label>
+      <button id="reset">Reset</button>
+    </div>
+    <div id="content"></div>
+  </section>
+</main>
+</body></html>

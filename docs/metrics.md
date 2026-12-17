@@ -35,7 +35,7 @@ These are candidate sources for version-specific tests. Publish verified support
 | `claude` | Recursive usage records and native OTLP | Optional status line snapshots | Native active time, code changes, commits, pull requests and permission decisions |
 | `codex` | Current and archived sessions, turn deltas and native OTLP | Rate-limit snapshots and supported app-server interfaces | Request and turn durations, retries, errors and model changes |
 | `agy` | Interactive step records or headless usage for the same run | Quota command and optional status line snapshots | Agent state and subagent observations |
-| `opencode` | Completed assistant messages from one SQLite file | Unknown | Validate quota independently of sign-in and cost |
+| `opencode` | Completed assistant messages from one SQLite file | [Go usage response](#opencode-go) | Other plans and context remain unverified |
 | `generic` | Versioned OTel mappings with declared units | Only explicit mapped readings | Approved structured instruments |
 
 Select one live writer per measure as described in [telemetry](telemetry.md). All agent families below apply only to verified inputs in this matrix. The exporter supplies its own health, delivery and storage measurements. Keep a specific capability disabled when the source lacks the needed evidence.
@@ -136,6 +136,12 @@ Every series uses the same identity. `scope` is a configured non-identifying ali
 
 Keep reset time out of labels. Expire readings on the earlier of the reset boundary and the configured freshness deadline. Compute a ratio from absolute units only with a known positive matching denominator. Keep independent model, shared and purchased pools separate. Test four buckets across two window values, including a weekly primary, stale data, a temporary dip and a subsequent reset.
 
+#### OpenCode Go
+
+The optional [capture helper](preview.md#opencode-go-quota) accepts a [Go response](https://opencode.ai/docs/console/go/#usage). Rolling, weekly and monthly used percentages must be whole numbers in 0–100. Require `ok` below 100 and `rate-limited` at 100. Validate each reset and status independently. A partial response updates valid meters atomically, retains any prior reading for rejected meters and exits nonzero. Only percentages, reset seconds and observation times enter the private file. A newer trusted response time renews even an identical exhausted meter. Capture requires the response time. An expired response cannot restore availability. The five-hour and weekly durations follow the [Go limit definitions](https://opencode.ai/docs/console/go/#usage). The reader assumes reset deadlines at most one window ahead, allowing a minute for clock skew and at most 31 days for monthly. A ChatGPT sign-in supplies no Go evidence. With no explicit feed, quota is unknown and the quota feature is disabled for the database reader.
+
+For example, 30% used gives `ai_quota_remaining_ratio{agent="opencode",bucket="go_rolling",scope="local",window="five_hour"} 0.7` and an OTLP gauge of the same name and attributes with unit `1`. The other buckets are `go_weekly` / `weekly` and `go_monthly` / `monthly`. The duration gauge supplies 18,000 and 604,800 seconds for the first two. Omit monthly duration because the billing cycle start is unknown. Each meter expires at its reset or TTL, whichever comes first. No cost, token count or database route determines the reading.
+
 #### Antigravity quota
 
 The [status line helper](preview.md#antigravity-cli-quota) reads the top-level [quota map](https://antigravity.google/docs/cli/statusline/). Google documents the fields and a `gemini-weekly` example. The four exact keys and duration mappings below follow [observed CLI payloads](https://agy-powerline.com/docs/payload/). These are format assumptions subject to version qualification. Unknown keys never become labels. A shared bucket appears once regardless of how many models use it. Keep third-party pools under `agent="agy"`, separate from a Claude Code subscription.
@@ -149,6 +155,14 @@ The [status line helper](preview.md#antigravity-cli-quota) reads the top-level [
 - A disabled bucket suppresses any old balance. Its availability is zero and the last disabled state remains visible after expiry. A present bucket without either value also withdraws the balance, with unknown exhaustion. An omitted bucket keeps its previous expiry. [Upstream release notes](https://github.com/google-antigravity/antigravity-cli/releases) describe older clients representing missing amounts as zero. Use a version with the omission fix.
 - Prefer RFC 3339 `reset_time`. When only `reset_in_seconds` is present, anchor the countdown to local capture time. A zero countdown without an absolute reset or an elapsed absolute reset expires only that bucket. Keep the first known deadline across positive countdown repaints at an unchanged balance. An explicit new absolute deadline or changed balance can refresh the window. A countdown-only rollover at an identical balance may remain stale until the next change. A reported balance with neither reset field clears a previous deadline and uses TTL alone, even at an unchanged balance. Identical repeats without a reset retain that observation time. Omitting the entire bucket leaves it unchanged.
 - Observations expire at the earlier of reset and TTL. Keep enabled and disabled status distinct from freshness. File failures affect quota feature health independently of token health. Use one trusted status feed per account because the CLI supplies no cross-session ordering timestamp.
+
+#### Forecast recording
+
+| Example | Kind | Source and meaning |
+| --- | --- | --- |
+| `ai_forecast_recorder_up 1` | G | Exporter [forecast recorder](forecast.md) accepts writes. A write failure or the 4 MiB cap changes it to 0 until restart. Omit when recording is off |
+
+The raw scrape above corresponds to OTLP `ai_forecast_recorder_up`, Gauge, unit `1`, integer value 1 and no point attributes. The [stack exercise](../examples/README.md) checks both states on Grafana panel 34, Prometheus and decoded OTLP HTTP and gRPC. This reports writer health only. Check observation timestamps for freshness. If recording stops, check disk space, stop the exporter, archive the protected observations and restart. Token and quota measurement continue independently.
 
 ### Agent activity, versions and capabilities
 

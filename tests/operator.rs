@@ -26,6 +26,23 @@ impl Drop for Process {
     }
 }
 
+fn listener(root: &Path, args: &[&str]) -> (Process, String) {
+    let mut server = Process(
+        Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
+            .current_dir(root)
+            .args(args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut url = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut url)
+        .unwrap();
+    assert!(url.starts_with("http://127.0.0.1:"));
+    (server, url)
+}
+
 #[tokio::test]
 async fn private_configuration_diagnostics_and_scrape() {
     let dir = tempfile::tempdir().unwrap();
@@ -59,9 +76,16 @@ async fn private_configuration_diagnostics_and_scrape() {
     let auth = credentials.join("auth");
     fs::write(&auth, &token).unwrap();
     fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+    let rejected = run(
+        dir.path(),
+        &["serve", "--dashboard", "--claude", "profile/PRIVATE.jsonl"],
+    );
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("private scrape token"));
     let settings = format!(
         "scrape_token_file='credentials/auth'\n{}",
         original
+            .replace("dashboard = false", "dashboard = true")
             .replace("port = 9108", "port = 0")
             .replace("poll_ms = 1000", "poll_ms = 50")
     );
@@ -71,21 +95,32 @@ async fn private_configuration_diagnostics_and_scrape() {
     let result = run(dir.path(), &doctor);
     fs::set_permissions(&credentials, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(result.status.success());
-    let mut server = Process(
-        Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
-            .current_dir(dir.path())
-            .args(["serve", config[0], config[1]])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut url = String::new();
-    BufReader::new(server.0.stdout.take().unwrap())
-        .read_line(&mut url)
-        .unwrap();
+    let (_server, url) = listener(dir.path(), &["serve", config[0], config[1]]);
     let url = url.trim();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let status = |route: &str| client.get(url.replace("metrics", route));
+    let page = status("").send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    assert!(
+        page.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'")
+    );
+    let html = page.text().await.unwrap();
+    assert!(html.contains("autocomplete=\"one-time-code\"") && !html.contains(&token));
+    assert!(html.contains("data-mode=\"live\""));
+    let activity = || status("api/v1/activity");
+    assert_eq!(activity().send().await.unwrap().status(), 401);
+    assert_eq!(
+        status("api/v1/activity?scope=other")
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
     assert_eq!(status("healthz").send().await.unwrap().status(), 200);
     assert_eq!(status("metrics").send().await.unwrap().status(), 401);
     assert_eq!(
@@ -108,6 +143,29 @@ async fn private_configuration_diagnostics_and_scrape() {
         })
         .await
         .unwrap();
+        let live = activity()
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(live.headers()["cache-control"], "no-store");
+        let body = live.text().await.unwrap();
+        assert!(!body.contains("PRIVATE") && !body.contains(&token));
+        let snapshot: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(snapshot["scope"], "process");
+        assert_eq!(
+            snapshot["quality"],
+            if expected == 200 {
+                "readers_up"
+            } else {
+                "partial"
+            }
+        );
+        assert!(snapshot["observed_at"].as_u64().unwrap() > 0);
+        assert_eq!(snapshot["classified_tokens"], serde_json::Value::Null);
+        assert_eq!(snapshot["unclassified_tokens"], serde_json::Value::Null);
         let data = status("metrics")
             .bearer_auth(&token)
             .send()
@@ -216,6 +274,14 @@ async fn fixed_scope_report_api_rejects_overrides_and_writes() {
         doc["paths"]["/api/v1/usage/daily"]["get"]["operationId"],
         "dailyUsage"
     );
+    assert_eq!(
+        doc["paths"]["/api/v1/activity"]["get"]["security"][0]["scrapeToken"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        doc["components"]["schemas"]["Report"]["properties"]["detail"]["maxItems"],
+        256
+    );
     for (scope, amount) in [("a", 80), ("b", 900)] {
         let row = serde_json::json!({"type":"assistant","requestId":"PRIVATE","timestamp":"2026-03-08T09:00:00Z","message":{"id":"PRIVATE","model":"demo","usage":{"output_tokens":amount}}});
         fs::write(root.join(scope), format!("{row}\n")).unwrap();
@@ -243,24 +309,39 @@ async fn fixed_scope_report_api_rejects_overrides_and_writes() {
         "2026-03-08",
     ];
     assert!(!run(root, &base).status.success());
+    assert!(
+        !run(root, &["report", "--workloads", "--format", "csv"])
+            .status
+            .success()
+    );
     let db = root.join("history/ledger.sqlite");
     let before = fs::read(&db).unwrap();
-    let mut server = Process(
-        Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
-            .current_dir(root)
-            .args(base)
-            .args(["--until", "2026-03-09"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
+    let (_server, url) = listener(
+        root,
+        &[
+            base.as_slice(),
+            &["--until", "2026-03-09", "--dashboard", "--workloads"],
+        ]
+        .concat(),
     );
-    let mut url = String::new();
-    BufReader::new(server.0.stdout.take().unwrap())
-        .read_line(&mut url)
-        .unwrap();
     let url = url.trim();
-    assert!(url.starts_with("http://127.0.0.1:"));
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let home = url.strip_suffix("/api/v1/usage/daily").unwrap();
+    for asset in ["/", "/app.js", "/app.css"] {
+        let page = client.get(format!("{home}{asset}")).send().await.unwrap();
+        assert_eq!(page.status(), 200);
+        assert!(
+            page.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .contains("frame-ancestors 'none'")
+        );
+        let text = page.text().await.unwrap();
+        assert!(!text.contains(&token) && !text.contains("PRIVATE"));
+        if asset == "/" {
+            assert!(text.contains(r#"data-mode="history""#));
+        }
+    }
     assert_eq!(client.get(url).send().await.unwrap().status(), 401);
     assert_eq!(
         client
@@ -305,6 +386,10 @@ async fn fixed_scope_report_api_rejects_overrides_and_writes() {
     assert!(!raw.contains("PRIVATE") && !raw.contains(&token));
     let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(report["total"]["tokens"], 80);
+    assert_eq!(report["detail"][0]["usage"]["tokens"], 80);
+    assert_eq!(report["detail_truncated"], false);
+    assert_eq!(report["corrected_events"], 0);
+    assert!(report["oldest_pending_seconds"].is_null());
     assert!(report.get("sample").is_none());
     assert_eq!(fs::read(db).unwrap(), before);
 }
@@ -501,4 +586,197 @@ fn multi_agent_setup_respects_overrides_and_the_live_selection_rules() {
     assert!(doctor.contains("claude root readable=true files=1"));
     assert!(doctor.contains("agy root readable=true files=1"));
     assert!(!doctor.contains("codex"));
+}
+
+#[path = "common/codex.rs"]
+mod codex;
+
+#[test]
+fn private_workload_ordinals_corrections_and_truncation() {
+    use serde_json::{Value, json};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let key = root.join("key");
+    fs::write(
+        &key,
+        blake3::hash(&getrandom::u64().unwrap().to_le_bytes())
+            .to_hex()
+            .as_bytes(),
+    )
+    .unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let read = |args: &[&str]| -> Value {
+        let result = run(
+            root,
+            &[
+                args,
+                &[
+                    "--hybrid",
+                    "--key-file",
+                    "key",
+                    "--account",
+                    "test",
+                    "--postgres-file",
+                    "offline",
+                    "--installation",
+                    "test",
+                ],
+            ]
+            .concat(),
+        );
+        assert!(result.status.success(), "{}", args[0]);
+        serde_json::from_slice(&result.stdout).unwrap()
+    };
+    fs::create_dir(root.join("sessions")).unwrap();
+    let add = |i| {
+        let [header, usage] = codex::first_turn(&format!("PRIVATE-{i}"), "2026-03-08T06:00:00Z");
+        fs::write(
+            root.join(format!("sessions/{i}.jsonl")),
+            format!("{header}\n{usage}\n"),
+        )
+        .unwrap()
+    };
+    let import =
+        |project: &str| read(&["import", "--codex-root", "sessions", "--project", project]);
+    let report = || read(&["report", "--daily", "--workloads"]);
+    add(0);
+    import("PRIVATE-project");
+    let initial = read(&["explain"]);
+    assert!(initial.get("detail").is_none());
+    let id = initial["sample"][0]["event"].as_str().unwrap();
+    read(&[
+        "correct",
+        "--event",
+        id,
+        "--revision",
+        "1",
+        "--output",
+        "17",
+        "--apply",
+    ]);
+    for i in 1..256 {
+        add(i);
+    }
+    import("PRIVATE-other");
+    let full = report();
+    assert_eq!(full["detail_truncated"], false);
+    assert_eq!(full["total"]["tokens"], 256 * 80 + 10);
+    let rows = full["detail"].as_array().unwrap();
+    assert_eq!(rows.len(), 256);
+    let mut sessions = rows
+        .iter()
+        .map(|r| r["session"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    sessions.sort_unstable();
+    assert_eq!(sessions, (1..=256).collect::<Vec<_>>());
+    let fixed = rows.iter().find(|r| r["corrected"] == 1).unwrap();
+    assert_eq!(fixed["usage"]["tokens"], 90);
+    let other = if fixed["project"] == 1 {
+        json!(2)
+    } else {
+        assert_eq!(fixed["project"], 2);
+        json!(1)
+    };
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r["project"] == other && r["corrected"] == 0)
+            .count(),
+        255
+    );
+    assert_eq!(full["corrected_events"], 1);
+    assert_eq!(full["pending"], 257);
+    assert!(full["oldest_pending_seconds"].is_u64());
+    add(256);
+    read(&[
+        "import",
+        "--codex",
+        "sessions/256.jsonl",
+        "--project",
+        "PRIVATE-other",
+    ]);
+    let oversized = report();
+    assert_eq!(oversized["detail_truncated"], true);
+    assert_eq!(oversized["detail"], json!([]));
+    assert_eq!(oversized["corrected_events"], 1);
+    assert_eq!(oversized["total"]["tokens"], 257 * 80 + 10);
+}
+
+#[tokio::test]
+async fn activity_distinguishes_failed_quota_reader_from_expired_balance() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("transcript"), "").unwrap();
+    let token = blake3::hash(&getrandom::u64().unwrap().to_le_bytes())
+        .to_hex()
+        .to_string();
+    let auth = root.join("auth");
+    fs::write(&auth, &token).unwrap();
+    fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+    let (_server, url) = listener(
+        root,
+        &[
+            "serve",
+            "--dashboard",
+            "--scrape-token-file",
+            "auth",
+            "--port",
+            "0",
+            "--claude",
+            "transcript",
+            "--claude-quota-dir",
+            "quota",
+            "--quota-ttl",
+            "60",
+        ],
+    );
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = |route: &str| {
+        client
+            .get(url.trim().replace("metrics", route))
+            .bearer_auth(&token)
+    };
+    for (quota_up, quality) in [(0, "partial"), (1, "readers_up")] {
+        if quota_up == 1 {
+            // The file is valid and its reset is in the future. Only the
+            // observation time is older than the configured sixty-second TTL.
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            let stale = serde_json::json!({"five_hour":{"observed_ns":(now-120)*1_000_000_000,
+                "used_percentage":65,"resets_at":now+3600}});
+            let quota = root.join("quota");
+            fs::create_dir(&quota).unwrap();
+            fs::set_permissions(&quota, fs::Permissions::from_mode(0o700)).unwrap();
+            let file = quota.join("claude-quota.json");
+            fs::write(&file, stale.to_string()).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let expected =
+            format!(r#"ai_collector_feature_up{{agent="claude",feature="quota"}} {quota_up}"#);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let scrape = get("metrics").send().await.unwrap().text().await.unwrap();
+                if scrape.contains(r#"ai_collector_up{agent="claude"} 1"#)
+                    && scrape.contains(&expected)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let raw = get("api/v1/activity")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let data: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(data["readers"]["claude"]["up"], true);
+        assert_eq!(data["quality"], quality);
+        if quota_up == 1 {
+            assert_eq!(data["meters"][0]["available"], false);
+            assert!(data["meters"][0]["ratio"].is_null());
+        }
+    }
 }

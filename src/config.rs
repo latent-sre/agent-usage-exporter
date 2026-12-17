@@ -68,6 +68,9 @@ pub struct Serve {
     /// Private offline USD rate table. No prices are fetched.
     #[arg(long)]
     pub prices: Option<PathBuf>,
+    /// Serve the embedded live dashboard at / with authenticated scrapes.
+    #[arg(long)]
+    pub dashboard: bool,
     /// Private bearer token file for Prometheus.
     #[arg(long)]
     pub scrape_token_file: Option<PathBuf>,
@@ -107,10 +110,19 @@ pub struct Serve {
     /// Private snapshot directory for one Antigravity CLI account.
     #[arg(long)]
     pub agy_quota_dir: Option<PathBuf>,
+    /// Private snapshot directory for one OpenCode Go subscription.
+    #[arg(long)]
+    pub opencode_quota_dir: Option<PathBuf>,
     /// Quota freshness in seconds. Readings also expire at their reset.
     #[arg(long, default_value_t = 300)]
     #[schemars(range(min = 1, max = 86400))]
     pub quota_ttl: u64,
+    /// Save normalized readings for one private local profile.
+    #[arg(long)]
+    pub forecast_dir: Option<PathBuf>,
+    /// Opaque alias for this account set. Use a new directory when changing the alias.
+    #[arg(long, requires = "forecast_dir")]
+    pub forecast_profile: Option<String>,
     /// Select one token writer. Other native instruments are rejected.
     #[arg(long, value_enum)]
     pub native_mapping: Option<crate::mapping::Mapping>,
@@ -139,9 +151,12 @@ impl Default for Serve {
             poll_ms: 1000,
             export_ms: 5000,
             queue_points: 1024,
+            forecast_dir: None,
+            forecast_profile: None,
             codex_quota: false,
             claude_quota_dir: None,
             agy_quota_dir: None,
+            opencode_quota_dir: None,
             quota_ttl: 300,
             otlp_http: None,
             otlp_grpc: None,
@@ -149,6 +164,7 @@ impl Default for Serve {
             receive_http: None,
             receive_grpc: None,
             receiver_token_file: None,
+            dashboard: false,
             scrape_token_file: None,
         }
     }
@@ -224,7 +240,9 @@ fn resolve(path: &Path, contents: &str) -> Check<Serve> {
         .chain(&mut s.watch.agy_root)
         .chain(&mut s.claude_quota_dir)
         .chain(&mut s.agy_quota_dir)
+        .chain(&mut s.opencode_quota_dir)
         .chain(&mut s.opencode_db)
+        .chain(&mut s.forecast_dir)
         .chain(&mut s.prices)
         .chain(&mut s.receiver_token_file)
         .chain(&mut s.scrape_token_file)
@@ -235,10 +253,52 @@ fn resolve(path: &Path, contents: &str) -> Check<Serve> {
     Ok(s)
 }
 
+// The writer may need to create these directories. Compare absolute path
+// components without requiring them to exist or following symlinks. The
+// private directory walker also rejects parent traversal.
+fn writer_path(path: &Path) -> Check<PathBuf> {
+    if path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err("Use directory paths without parent traversal.");
+    }
+    std::path::absolute(path).map_err(|_| "Check configured directory paths.")
+}
+
 impl Serve {
     pub fn validate(&self) -> Check<Access> {
         if self.codex_quota && self.inputs.codex.is_none() && self.watch.codex_root.is_none() {
             return Err("Select a Codex file or root before enabling local quota.");
+        }
+        if let Some(dir) = &self.forecast_dir {
+            let mut feeds = crate::quota::status::sources(self).peekable();
+            if !self.codex_quota && feeds.peek().is_none() {
+                return Err("Select a quota feed before enabling forecasts.");
+            }
+            let forecast = writer_path(dir)?;
+            let check_separate = |path: &Path| -> Check<()> {
+                let other = writer_path(path)?;
+                if forecast.starts_with(&other) || other.starts_with(&forecast) {
+                    return Err("Use separate forecast, state and provider quota directories.");
+                }
+                Ok(())
+            };
+            check_separate(&self.state_dir)?;
+            for feed in feeds {
+                check_separate(&feed.dir)?;
+            }
+        }
+        if let Some(profile) = &self.forecast_profile
+            && (self.forecast_dir.is_none()
+                || !(1..=32).contains(&profile.len())
+                || !profile
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)))
+        {
+            return Err(
+                "Use an opaque forecast profile of 1–32 letters, digits, hyphens or underscores with a dedicated directory.",
+            );
         }
         if self.version != 1
             || !(1..=86400).contains(&self.quota_ttl)
@@ -256,20 +316,20 @@ impl Serve {
         {
             return Err("Select receiver ports and a private receiver token together.");
         }
-        if let Some(dir) = &self.agy_quota_dir {
-            if dir == &self.state_dir || Some(dir) == self.claude_quota_dir.as_ref() {
+        let mut directories = vec![self.state_dir.clone()];
+        for source in crate::quota::status::sources(self) {
+            if directories.contains(&source.dir) {
                 return Err("Use separate state and provider quota directories.");
             }
-            if self.inputs.agy.is_none()
-                && self.inputs.agy_headless.is_none()
-                && self.watch.agy_root.is_none()
-                && !(native && self.native_mapping.unwrap_or_default().agent() == Agent::Agy)
-            {
-                return Err("Select an Antigravity source before enabling local quota.");
-            }
+            directories.push(source.dir);
         }
-        if self.claude_quota_dir.as_ref() == Some(&self.state_dir) {
-            return Err("Use separate state and Claude quota directories.");
+        if self.agy_quota_dir.is_some()
+            && self.inputs.agy.is_none()
+            && self.inputs.agy_headless.is_none()
+            && self.watch.agy_root.is_none()
+            && !(native && self.native_mapping.unwrap_or_default().agent() == Agent::Agy)
+        {
+            return Err("Select an Antigravity source before enabling local quota.");
         }
         if self.claude_quota_dir.is_some()
             && self.inputs.claude.is_empty()
@@ -319,10 +379,11 @@ impl Serve {
             || (count == 0
                 && !native
                 && self.opencode_db.is_none()
+                && self.opencode_quota_dir.is_none()
                 && self.watch.selected().next().is_none())
         {
             return Err(
-                "Select a watch root, up to 32 files, an OpenCode database or a native receiver.",
+                "Select a watch root, up to 32 files, an OpenCode database, Go quota or a native receiver.",
             );
         }
         let credential = |path: &Option<PathBuf>| {
@@ -336,6 +397,9 @@ impl Serve {
             receiver: credential(&self.receiver_token_file)?,
             scrape: credential(&self.scrape_token_file)?,
         };
+        if self.dashboard && access.scrape.is_none() {
+            return Err("Use a private scrape token for the dashboard.");
+        }
         if access.receiver.is_some() && access.receiver == access.scrape {
             return Err("Use separate scrape and receiver credentials.");
         }
@@ -362,14 +426,9 @@ impl Serve {
             }
         };
         println!("state={state}");
-        if let Some(dir) = &self.claude_quota_dir {
-            let valid = crate::quota::status::check::<crate::quota::claude::Snapshot>(dir);
-            println!("claude quota readable={valid}");
-            ok &= valid;
-        }
-        if let Some(dir) = &self.agy_quota_dir {
-            let valid = crate::quota::status::check::<crate::quota::agy::Snapshot>(dir);
-            println!("agy quota readable={valid}");
+        for source in crate::quota::status::sources(&self) {
+            let valid = source.readable();
+            println!("{} quota readable={valid}", source.agent.name());
             ok &= valid;
         }
         if let Some(db) = &self.opencode_db {

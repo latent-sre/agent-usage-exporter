@@ -20,6 +20,7 @@ Security fixes target the current private v0.1 candidate. Superseded development
 | OTLP → receiver | Untrusted fields, identity, malformed messages and oversized requests | Make listeners opt-in. Validate client identity and payload bounds. Drop arbitrary attributes and content before persistence or logging |
 | Operator statement → daily report API | Charges, subscriptions, credits, payments, net and comparison bounds | Every report bearer holder can read the configured totals for the fixed interval. Use a private statement file and omit it for audiences without financial access |
 | Local records → shared database | Cross-account correlation and activity history | Sync only explicitly selected, normalized facts. Verify TLS, use restricted credentials and isolate reporting permissions |
+| Scrape bearer → optional forecast API | Last observed ratios even after expiry, reset times, nanosecond observation times and backtest counts | Enable recording only if every scrape bearer holder may read this history. Keep one protected directory per account profile |
 | Metrics, HTTP, CLI and support bundles → users | Sensitive labels, stack traces and excessive detail | Limit fields and response size. Redact errors. Separate diagnostic detail from public liveness |
 | Config and release artifacts → installations | Secret leakage and supply-chain risk | Reference secrets through protected runtime configuration. Keep them out of command lines, examples, fixtures, Git, crash dumps and logs |
 

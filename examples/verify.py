@@ -308,7 +308,9 @@ otelcol.exporter.otlp "input_grpc" {{
     prices.touch(mode=0o600)
     prices.write_text((HERE / "prices.toml").read_text())
     agy_source = 'agy_headless = "agy"' if args.headless else 'agy = "agy"\nconversation = "demo"'
+    forecast_settings = 'forecast_dir = "trend"' if args.forecast else ""
     config.write_text(f"""version = 1
+{forecast_settings}
 state_dir = "state"
 prices = "prices.toml"
 codex_quota = true
@@ -327,14 +329,9 @@ claude = ["claude"]
 {codex_source}
 """)
     if args.opencode:
+        import opencode_fixture as oc_fixture
         db = sqlite3.connect(work / "PRIVATE.db")
-        db.executescript("""
-          PRAGMA journal_mode=WAL;
-          CREATE TABLE session_v2(id TEXT PRIMARY KEY, time_created INTEGER, fork_session_id TEXT);
-          CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,
-            time_created INTEGER,time_updated INTEGER,data TEXT);
-          INSERT INTO session_v2 VALUES ('child',2000,'PRIVATE'),('other',1000,NULL);
-        """)
+        db.executescript(oc_fixture.SCHEMA)
         config.write_text(f"""opencode_db = "PRIVATE.db"
 port = {scrape}
 prices = "prices.toml"
@@ -343,6 +340,7 @@ otlp_http = {http}
 otlp_grpc = {grpc}
 poll_ms = 100
 export_ms = 500
+opencode_quota_dir = "go"
 [sources]
 codex = "codex"
 """)
@@ -395,6 +393,9 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
 
         def raw():
             lines = read(metrics, token=scrape_token).splitlines()
+            if not dimensions:
+                return [line for line in lines if line.startswith(prom_name + " ")] == [
+                    f"{prom_name} {expected[()]}"]
             actual = {line for line in lines if line.startswith(prom_name + "{")}
             samples = set()
             for key, n in expected.items():
@@ -419,7 +420,7 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
         def collector(transport):
             lines = (work / (transport + ".jsonl")).read_text().splitlines()
             batch = json.loads(lines[-1])
-            return {labels({a["key"]: a["value"]["stringValue"] for a in p["attributes"]}):
+            return {labels({a["key"]: a["value"]["stringValue"] for a in p.get("attributes", [])}):
                     float(p.get("asInt", p.get("asDouble", 0)))
                     for r in batch["resourceMetrics"] for s in r["scopeMetrics"]
                     for m in s["metrics"] if m["name"] == family
@@ -433,17 +434,45 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
     if args.opencode:
         # The routes come from the recorded model, independent of the model ID.
         start_time = time.monotonic()
+        observed = int(time.time())
+        deadlines = {"rolling": observed + 3600, "weekly": observed + 15, "monthly": observed + 864000}
+        dims = ("agent", "bucket", "scope", "window")
+        rolling = ("opencode", "go_rolling", "local", "five_hour")
+        weekly = ("opencode", "go_weekly", "local", "weekly")
+        monthly = ("opencode", "go_monthly", "local", "monthly")
+
+        def capture_go(when, used):
+            def stamp(at):
+                return datetime.datetime.fromtimestamp(at, datetime.timezone.utc).isoformat()
+            payload = {"usage": {key: dict(status="rate-limited" if pct == 100 else "ok",
+                                           percent=pct, resetsAt=stamp(deadlines[key]))
+                                 for key, pct in zip(("rolling", "weekly", "monthly"), used, strict=True)},
+                       "account": "PRIVATE"}
+            subprocess.run([initial, "opencode-quota", "--directory", work / "go",
+                            "--observed-at", stamp(when)], input=json.dumps(payload).encode(), check=True)
+
+        capture_go(observed, (30, 100, 50))
+        check(8, "ai_quota_remaining_ratio", {rolling: 0.7, weekly: 0, monthly: 0.5}, dims, gauge=True)
+        check(None, "ai_quota_reset_timestamp_seconds",
+              {rolling: observed + 3600, weekly: observed + 15, monthly: observed + 864000}, dims, gauge=True)
+        check(None, "ai_quota_window_duration_seconds", {rolling: 18000, weekly: 604800}, dims, gauge=True)
+        check(None, "ai_quota_last_observation_timestamp_seconds",
+              dict.fromkeys([rolling, weekly, monthly], observed), dims, gauge=True)
+        # Wait for only the weekly meter to expire. Then observe a new period.
+        check(15, "ai_quota_available", {rolling: 1, weekly: 0, monthly: 1}, dims, gauge=True)
+        renewed = int(time.time())
+        deadlines["weekly"] = renewed + 604800
+        capture_go(renewed, (30, 0, 50))
+        check(8, "ai_quota_remaining_ratio", {rolling: 0.7, weekly: 1, monthly: 0.5}, dims, gauge=True)
+        check(None, "ai_quota_reset_timestamp_seconds",
+              {rolling: observed + 3600, weekly: renewed + 604800, monthly: observed + 864000}, dims, gauge=True)
         counts = dict(input=400, output=50, reasoning=30, cache_read=600, cache_write=0)
         now = time.time_ns() // 1_000_000
         for mid, sid, created, route in [("copy", "child", 1999, "openai"),
                                           ("direct", "child", 2100, "openai"),
                                           ("routed", "other", 2100, "openrouter")]:
-            data = dict(time=dict(created=created, completed=now),
-                        model=dict(id="gpt-5", providerID=route),
-                        content=[dict(text="PRIVATE")],
-                        tokens=dict(input=400, output=50, reasoning=30, cache=dict(read=600, write=0)))
-            db.execute("INSERT INTO session_message VALUES (?,?, 'assistant',1,?,?,?)",
-                       (mid, sid, created, now, json.dumps(data)))
+            data = oc_fixture.message(created, now, route)
+            oc_fixture.insert(db, mid, sid, data)
         db.commit()
         routes = {("opencode", "gpt-5", provider, kind): count
                   for provider in ["openai", "openrouter"] for kind, count in counts.items()}
@@ -487,7 +516,52 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
         print("History replay added zero live tokens. One new completion added 1080.", flush=True)
         for name in ("http", "grpc"):
             assert b"PRIVATE" not in (work / (name + ".jsonl")).read_bytes()
+        if args.recovery:
+            # Keep the WAL writer open while the exporter is stopped. Reuse
+            # the committed database, checkpoint directory and collectors.
+            def stop_exporter():
+                exporter = processes[-1]
+                exporter.terminate()
+                assert exporter.wait(timeout=8) == 0
+
+            def complete(mid):
+                at = time.time_ns() // 1_000_000
+                oc_fixture.insert(db, mid, "other", oc_fixture.message(at, at))
+                db.commit()
+
+            stop_exporter()
+            start("idle.log", str(args.binary.resolve()), "serve", "--config", "exporter.toml")
+            start_time = time.monotonic()
+            zero = {key: 0 for key in expected if key[0] == "opencode"}
+            check(1, "ai_tokens", zero)
+            check(31, "ai_recovered_tokens", {("opencode",): 0, ("codex",): 0}, ("agent",))
+            print("Restart with no new writes added zero live and zero recovered.", flush=True)
+            stop_exporter()
+            recovered = {("opencode",): 1080, ("codex",): 0}
+            complete("offline")
+            start("resumed.log", str(args.binary.resolve()), "serve", "--config", "exporter.toml")
+            start_time = time.monotonic()
+            check(31, "ai_recovered_tokens", recovered, ("agent",))
+            check(32, "ai_collector_recovery_records",
+                  {(agent, result): int(agent == "opencode" and result == "recovered")
+                   for agent in ("codex", "opencode")
+                   for result in ("recovered", "undated", "outside_window")}, ("agent", "result"))
+            check(1, "ai_tokens", zero)
+            check(33, "ai_provider_tokens", {key: 0 for key in routes if key[0] == "opencode"},
+                  ("agent", "model", "provider", "type"))
+            complete("fresh")
+            check(1, "ai_tokens", {k: counts[k[-1]] for k in zero})
+            check(33, "ai_provider_tokens",
+                  {key: counts[key[-1]] if key[2] == "openai" else 0
+                   for key in routes if key[0] == "opencode"}, ("agent", "model", "provider", "type"))
+            check(31, "ai_recovered_tokens", recovered, ("agent",))
+            print("OpenCode recovered 1080 with zero live, then added one fresh 1080.", flush=True)
         db.close()
+        logs = ["http.jsonl", "grpc.jsonl", "exporter.log"]
+        if args.recovery:
+            logs.extend(["idle.log", "resumed.log"])
+        for name in logs:
+            assert b"PRIVATE" not in (work / name).read_bytes(), name
         print("Verified OpenCode +1080 per route and independent Codex +80.", flush=True)
         return
 
@@ -626,6 +700,21 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
           dimensions, gauge=True)
     check(None, "ai_quota_window_duration_seconds",
           {k: 18000 if k[-1] == "five_hour" else 604800 for k in available}, dimensions, gauge=True)
+    if args.forecast:
+        check(34, "ai_forecast_recorder_up", {(): 1}, (), gauge=True)
+        # A full recorder must preserve working quota collection.
+        log = work / "trend/observations.jsonl"
+        with log.open("ab") as out:
+            out.truncate(4 * 1024 * 1024)
+        status["rate_limits"]["five_hour"]["used_percentage"] = 55
+        subprocess.run([initial, "claude-quota", "--directory", work / "quota"],
+                       input=json.dumps(status).encode(), check=True, cwd=work)
+        check(34, "ai_forecast_recorder_up", {(): 0}, (), gauge=True)
+        remaining[("claude", "five_hour", "local", "five_hour")] = 0.45
+        check(8, "ai_quota_remaining_ratio", remaining, dimensions, gauge=True)
+        assert log.stat().st_size == 4 * 1024 * 1024
+        print("Forecast recorder 1 → 0 at capacity. Fresh Claude quota 45%.", flush=True)
+
     def by_agent(panel):
         return {f["schema"]["fields"][-1]["labels"]["agent"]: f["data"]["values"][-1][-1]
                 for f in frames(queries[panel]) if f["data"]["values"] and f["data"]["values"][-1]}
@@ -794,6 +883,8 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, default=HERE.parent / "target/release/agent-usage-exporter")
     parser.add_argument("--grafana-home", type=Path, required=True)
     parser.add_argument("--alloy", action="store_true")
+    parser.add_argument("--forecast", action="store_true",
+                        help="verify forecast recorder health before and after reaching the file cap")
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--native", nargs="?", const="claude", choices=["claude", "codex"])
     parser.add_argument("--hold", action="store_true")
@@ -806,8 +897,10 @@ if __name__ == "__main__":
     parser.add_argument("--upgrade-from", type=Path,
                         help="start recovery test with a previous executable before switching to --binary")
     args = parser.parse_args()
-    if args.opencode and (args.recovery or args.native or args.headless or args.hold):
+    if args.opencode and (args.native or args.headless or args.hold):
         parser.error("--opencode requires the automated OpenCode and Codex file test")
+    if args.forecast and (args.opencode or args.recovery or args.hold or args.native or args.headless):
+        parser.error("--forecast requires the automated three-agent file test")
     if args.upgrade_from and not args.recovery:
         parser.error("--upgrade-from requires --recovery")
     if args.recovery and (args.native or args.headless or args.hold):
@@ -820,7 +913,7 @@ if __name__ == "__main__":
             run(Path(directory), processes, args)
         except Exception:
             for log in Path(directory).glob("*.log"):
-                print(log.name, log.read_text()[-600:] if not args.native else "private log omitted")
+                print(log.name, "log content omitted", log.stat().st_size, "bytes")
             raise
         finally:
             for process in reversed(processes):

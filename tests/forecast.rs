@@ -1,0 +1,553 @@
+use serde_json::{Value, json};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+fn forecast(root: &Path, rows: &[Value], at: u64) -> Value {
+    let path = root.join("observations.jsonl");
+    fs::write(
+        &path,
+        rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
+        .current_dir(root)
+        .args(["forecast", "--directory", ".", "--as-of", &at.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+fn sample(at: u64, reset: u64, left: f64) -> Value {
+    json!({"agent":"codex","bucket":"primary","window":"weekly","at":at,"reset":reset,"remaining":left})
+}
+#[test]
+fn shared_readings_use_percentage_points_per_hour_and_expire() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = vec![
+        sample(6400, 46000, 0.40),
+        sample(8200, 46000, 0.375),
+        sample(10000, 46000, 0.35),
+    ];
+    rows.push(rows[2].clone());
+    rows.push(sample(10500, 46000, 0.1));
+    let value = forecast(dir.path(), &rows, 10000);
+    let r = &value["meters"][0];
+    assert_eq!(r["observed_remaining_percent"], 35.0);
+    assert_eq!(r["projection"]["sustainable_points_per_hour"], 3.5);
+    assert_eq!(r["projection"]["exhaustion_at"], 35200);
+    assert_eq!(r["projection"]["unused_percent"], 0.0);
+    assert_eq!(r["independent_windows"], 1);
+    assert_eq!(
+        forecast(dir.path(), &rows, 10300)["meters"][0]["withheld"],
+        "stale"
+    );
+    for (left, reason) in [(0.45, "discontinuous"), (0.35, "sparse")] {
+        let mut weak = rows[..3].to_vec();
+        weak[2]["remaining"] = json!(left);
+        if reason == "sparse" {
+            weak.remove(1);
+        }
+        assert_eq!(
+            forecast(dir.path(), &weak, 10000)["meters"][0]["withheld"],
+            reason
+        );
+    }
+    let steady = [
+        sample(6400, 46000, 0.5),
+        sample(8200, 46000, 0.5),
+        sample(10000, 46000, 0.5),
+    ];
+    let value = forecast(dir.path(), &steady, 10000);
+    assert!(value["meters"][0]["projection"]["exhaustion_at"].is_null());
+    assert_eq!(value["meters"][0]["projection"]["unused_percent"], 50.0);
+}
+
+#[test]
+fn backtest_uses_one_prediction_per_completed_window_and_no_future_consumption() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = vec![];
+    for i in 0..5 {
+        let t = 10000 + i * 604800;
+        // 10 points per hour. At the third reading 10 points remain, with
+        // 2h to reset. In the fourth window consumption stops instead.
+        for (delta, left) in [(0, 0.2), (1800, 0.15), (3600, 0.10)] {
+            rows.push(sample(t + delta, t + 10800, left));
+        }
+        if i < 4 {
+            let end = if i == 3 {
+                sample(t + 10799, t + 10800, 0.1)
+            } else {
+                sample(t + 7260, t + 10800, 0.0)
+            };
+            rows.push(end);
+        }
+    }
+    let v = forecast(dir.path(), &rows, 10000 + 4 * 604800 + 3600);
+    let score = &v["meters"][0]["backtest"];
+    assert_eq!(score["recent"]["windows"], 4);
+    assert_eq!(score["recent"]["timed"], 3);
+    assert_eq!(score["recent"]["absolute_error_seconds"], 180);
+    assert_eq!(score["recent"]["false_warnings"], 1);
+    assert_eq!(score["same_weekday_utc"]["withheld"], 2);
+    assert_eq!(score["same_weekday_utc"]["timed"], 1);
+}
+
+#[tokio::test]
+async fn opted_in_live_capture_is_private_and_scoped() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let token = blake3::hash(&getrandom::u64().unwrap().to_le_bytes())
+        .to_hex()
+        .to_string();
+    fs::write(root.join("auth"), &token).unwrap();
+    fs::set_permissions(root.join("auth"), fs::Permissions::from_mode(0o600)).unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let stamp = now
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let reset = now.unix_timestamp() + 3600;
+    let marker = format!("PRIVATE-{}", getrandom::u64().unwrap());
+    let row = json!({"type":"event_msg","timestamp":stamp,"payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"window_minutes":300,"resets_at":reset,"used_percent":65},"account":marker}}});
+    fs::write(
+        root.join("source"),
+        format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"PRIVATE\"}}}}\n{row}\n"),
+    )
+    .unwrap();
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let trend = root.join("trend");
+    fs::create_dir(&trend).unwrap();
+    fs::set_permissions(&trend, fs::Permissions::from_mode(0o700)).unwrap();
+    let log = trend.join("observations.jsonl");
+    fs::write(&log, "{\"agent\":\"cod").unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
+            .current_dir(root)
+            .args([
+                "serve",
+                "--port",
+                "0",
+                "--codex",
+                "source",
+                "--codex-quota",
+                "--forecast-dir",
+                "trend",
+                "--scrape-token-file",
+                "auth",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut url = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut url)
+        .unwrap();
+    let url = url.trim().replace("/metrics", "/api/v1/forecast");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
+    for _ in 0..100 {
+        let text = client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!text.contains(&marker) && !text.contains(&token));
+        if text.contains("observed_remaining_percent") {
+            let result: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(result["invalid_rows"], 0);
+            assert_eq!(result["incomplete_tail"], false);
+            let metrics = client
+                .get(url.replace("/api/v1/forecast", "/metrics"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(!metrics.contains(&marker) && !metrics.contains(&token));
+            assert!(metrics.contains("ai_forecast_recorder_up 1"));
+            assert_eq!(result["meters"][0]["observed_remaining_percent"], 35.0);
+            assert_eq!(result["meters"][0]["observed_subsec_ns"], now.nanosecond());
+            assert_eq!(result["meters"][0]["withheld"], "sparse");
+            assert!(
+                !fs::read_to_string(root.join("trend/observations.jsonl"))
+                    .unwrap()
+                    .contains(&marker)
+            );
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no observation")
+}
+
+#[test]
+fn elapsed_agy_reset_is_scoped_to_one_meter() {
+    let dir = tempfile::tempdir().unwrap();
+    let ended = json!({"agent":"agy","bucket":"gemini-5h","window":"five_hour","at":9999,"reset":9900,"remaining":0.3});
+    let result = forecast(
+        dir.path(),
+        &[
+            sample(6400, 46000, 0.4),
+            sample(8200, 46000, 0.375),
+            sample(10000, 46000, 0.35),
+            ended,
+        ],
+        10000,
+    );
+    assert_eq!(result["meters"][0]["withheld"], "stale");
+    assert_eq!(result["meters"][0]["backtest"]["recent"]["windows"], 0);
+    assert_eq!(result["meters"][1]["projection"]["exhaustion_at"], 35200);
+}
+
+#[test]
+fn fractional_observations_survive_out_of_order_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut early = sample(6400, 46000, 0.40);
+    early["subsec_ns"] = json!(100_000_000);
+    let mut later = sample(6400, 46000, 0.39);
+    later["subsec_ns"] = json!(200_000_000);
+    let mut final_read = sample(10000, 46000, 0.35);
+    final_read["subsec_ns"] = json!(100_000_000);
+    let result = forecast(dir.path(), &[later, early, final_read], 10000);
+    assert_eq!(result["meters"][0]["projection"]["exhaustion_at"], 35200);
+}
+
+#[test]
+fn recovery_after_a_gap_or_changed_reset_uses_only_the_clean_suffix() {
+    let dir = tempfile::tempdir().unwrap();
+    for (at, reset, left) in [
+        (5400, 18000, 0.60),
+        (1800, 18000, 0.99),
+        (1800, 19000, 0.60),
+    ] {
+        let mut rows = vec![
+            sample(0, 18000, 0.9),
+            sample(600, 18000, 0.8),
+            sample(1200, 18000, 0.7),
+            sample(at, reset, left),
+            sample(at + 300, reset, left - 0.01),
+        ];
+        assert_eq!(
+            forecast(dir.path(), &rows, at + 300)["meters"][0]["withheld"],
+            "discontinuous"
+        );
+        rows.push(sample(at + 600, reset, left - 0.02));
+        assert_eq!(
+            forecast(dir.path(), &rows, at + 600)["meters"][0]["projection"]["points_per_hour"],
+            12.0
+        );
+    }
+}
+
+#[test]
+fn incomplete_append_does_not_disable_other_forecasts() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let expected = forecast(
+        dir.path(),
+        &[
+            sample(1000, 18000, 0.8),
+            sample(1300, 18000, 0.7),
+            sample(1600, 18000, 0.6),
+        ],
+        1600,
+    );
+    let path = dir.path().join("observations.jsonl");
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(b"{\"agent\":\"cod").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
+        .current_dir(dir.path())
+        .args(["forecast", "--directory", ".", "--as-of", "1600"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let parsed: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(parsed["meters"], expected["meters"]);
+    assert_eq!(parsed["incomplete_tail"], true);
+}
+
+#[test]
+fn scenario_rates_come_from_one_window_and_preserve_missing_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = vec![
+        sample(6400, 46000, 0.4),
+        sample(8200, 46000, 0.375),
+        sample(10000, 46000, 0.35),
+    ];
+    let value = forecast(dir.path(), &rows, 10000);
+    let p = &value["meters"][0]["projection"];
+    assert_eq!(p["support_windows"], 1);
+    assert_eq!(p["observations"], 3);
+    assert_eq!(p["same_weekday_utc"]["support_windows"], 0);
+    assert_eq!(
+        p["scenarios"],
+        json!([
+            {"multiplier":0.5,"points_per_hour":2.5,"exhaustion_at":null,"unused_percent":10.0},
+            {"multiplier":1.0,"points_per_hour":5.0,"exhaustion_at":35200,"unused_percent":0.0},
+            {"multiplier":1.5,"points_per_hour":7.5,"exhaustion_at":26800,"unused_percent":0.0}
+        ])
+    );
+    for (key, reason) in [("remaining", "missing_ratio"), ("reset", "missing_reset")] {
+        rows[2] = sample(10000, 46000, 0.35);
+        rows[2][key] = Value::Null;
+        let v = forecast(dir.path(), &rows, 10000);
+        assert_eq!(v["meters"][0]["withheld"], reason);
+        assert!(v["meters"][0]["projection"].is_null());
+    }
+}
+
+#[test]
+fn weekday_comparison_excludes_other_days_and_the_current_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = vec![];
+    // Days 0 and 7 consumed 5 and 7 points per hour. The intervening
+    // day consumed 30. The next same-day prediction uses only (5+7)/2.
+    for (day, delta) in [(0, 0.05), (1, 0.30), (7, 0.07), (14, 0.09)] {
+        let t = 10000 + day * 86400;
+        // On day 14, 20 points remain with two hours to go. Pooling
+        // all weekdays predicts 28 points of use and a false warning.
+        let initial = if day == 14 { 0.29 } else { 0.8 };
+        for (seconds, left) in [
+            (0, initial),
+            (1800, initial - delta / 2.0),
+            (3600, initial - delta),
+            (10799, initial - delta),
+        ] {
+            let mut observation = sample(t + seconds, t + 10800, left);
+            observation["window"] = json!("five_hour");
+            rows.push(observation);
+        }
+    }
+    let result = forecast(dir.path(), &rows, 10000 + 14 * 86400 + 3600);
+    let m = &result["meters"][0];
+    assert_eq!(m["independent_windows"], 4);
+    assert_eq!(m["backtest"]["same_weekday_utc"]["withheld"], 3);
+    let weekday = &m["projection"]["same_weekday_utc"];
+    assert_eq!(weekday["support_windows"], 2);
+    assert_eq!(weekday["points_per_hour"], 6.0);
+    assert_eq!(weekday["above_historical_range"], true);
+    let next = forecast(dir.path(), &rows, 10000 + 14 * 86400 + 10800);
+    let scores = &next["meters"][0]["backtest"]["same_weekday_utc"];
+    assert_eq!(scores["withheld"], 3);
+    assert_eq!(scores["windows"], 4);
+    assert_eq!(scores["support_windows"], 2);
+    assert_eq!(scores["false_warnings"], 0);
+}
+
+#[test]
+fn an_explicit_profile_cannot_be_switched_or_removed_in_place() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("source"), "").unwrap();
+    let open = |name: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"));
+        command.current_dir(dir.path()).args([
+            "serve",
+            "--port",
+            "0",
+            "--codex",
+            "source",
+            "--codex-quota",
+            "--forecast-dir",
+            "forecast",
+        ]);
+        if let Some(name) = name {
+            command.args(["--forecast-profile", name]);
+        }
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let profile = format!("PRIVATE-{}", getrandom::u64().unwrap());
+    for _ in 0..2 {
+        let mut writer = open(Some(&profile));
+        let mut url = String::new();
+        BufReader::new(writer.stdout.take().unwrap())
+            .read_line(&mut url)
+            .unwrap();
+        let _ = writer.kill();
+        writer.wait().unwrap();
+        assert!(url.starts_with("http://127.0.0.1:"));
+    }
+    for alias in [None, Some("PRIVATE-second")] {
+        let mut writer = open(alias);
+        let mut url = String::new();
+        BufReader::new(writer.stdout.take().unwrap())
+            .read_line(&mut url)
+            .unwrap();
+        if !url.is_empty() {
+            let _ = writer.kill();
+        }
+        let result = writer.wait_with_output().unwrap();
+        assert!(url.is_empty() && !result.status.success());
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("PRIVATE"));
+    }
+    for entry in fs::read_dir(dir.path().join("forecast")).unwrap() {
+        assert!(
+            !fs::read_to_string(entry.unwrap().path())
+                .unwrap()
+                .contains(&profile)
+        );
+    }
+}
+
+#[test]
+fn contradictory_instants_neither_score_nor_train_weekday_estimates() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = 10_000;
+    let reset = start + 10_800;
+    let next = start + 604_800;
+    let closed = [
+        sample(start, reset, 0.20),
+        sample(start + 1800, reset, 0.15),
+        sample(start + 3600, reset, 0.10),
+        sample(reset - 1, reset, 0.10),
+    ];
+    let current = [
+        sample(next, next + 10_800, 0.5),
+        sample(next + 1800, next + 10_800, 0.4),
+        sample(next + 3600, next + 10_800, 0.3),
+    ];
+    // Exact duplicate receipts are harmless. Neither order of contradictory
+    // terminal balances or third observations can establish a score.
+    for (index, other, accepted) in [(2, 0.10, 1), (3, 0.10, 1), (2, 0.08, 0), (3, 0.0, 0)] {
+        for offset in [0, 1] {
+            let mut rows = closed.to_vec();
+            let mut second = rows[index].clone();
+            second["remaining"] = json!(other);
+            rows.insert(index + offset, second);
+            rows.extend_from_slice(&current);
+            let value = forecast(dir.path(), &rows, next + 3600);
+            let meter = &value["meters"][0];
+            assert_eq!(meter["independent_windows"], 2);
+            assert_eq!(
+                meter["backtest"]["recent"]["windows"], accepted,
+                "index={index} offset={offset}"
+            );
+            assert_eq!(meter["backtest"]["same_weekday_utc"]["windows"], accepted);
+            assert_eq!(
+                meter["projection"]["same_weekday_utc"]["support_windows"],
+                accepted
+            );
+        }
+    }
+}
+
+#[test]
+fn exactly_sustainable_consumption_does_not_raise_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    for (initial, above) in [(0.45, false), (0.46, true)] {
+        let rows = [
+            sample(6400, 17200, initial),
+            sample(8200, 17200, 0.38),
+            sample(10000, 17200, 0.30),
+        ];
+        let value = forecast(dir.path(), &rows, 10000);
+        let estimate = &value["meters"][0]["projection"];
+        assert_eq!(estimate["sustainable_points_per_hour"], 15.0);
+        assert_eq!(estimate["points_per_hour"], if above { 16.0 } else { 15.0 });
+        assert_eq!(estimate["exhaustion_at"].is_u64(), above);
+        assert_eq!(estimate["above_sustainable_rate"], above);
+    }
+}
+
+fn invalid_profile(settings: &str, expected: &str) {
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
+    };
+    for action in ["doctor", "serve"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = root.join("profile.toml");
+        fs::write(root.join("source"), "").unwrap();
+        fs::write(&config, format!("port=0\n{settings}")).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut process = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
+            .current_dir(root)
+            .args([action, "--config", "profile.toml"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A regression can start a long-lived server. The first stdout line
+        // indicates a bind so it can be stopped before asserting failure.
+        let mut startup = String::new();
+        BufReader::new(process.stdout.take().unwrap())
+            .read_line(&mut startup)
+            .unwrap();
+        if action == "serve" && !startup.is_empty() {
+            let _ = process.kill();
+        }
+        let output = process.wait_with_output().unwrap();
+        assert!(
+            !output.status.success() && startup.is_empty(),
+            "{action} accepted {settings}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{action} missed validation"
+        );
+        assert_eq!(
+            fs::read_dir(root).unwrap().count(),
+            2,
+            "unexpected writer side effect"
+        );
+    }
+}
+
+#[test]
+fn forecast_needs_a_quota_feed_before_doctor_or_serve() {
+    invalid_profile(
+        "forecast_dir='trend'\n[sources]\nclaude=['source']",
+        "Select a quota feed",
+    );
+}
+
+#[test]
+fn forecast_rejects_overlapping_helper_directories_before_creation() {
+    invalid_profile(
+        "forecast_dir='state'\ncodex_quota=true\n[sources]\ncodex='source'",
+        "separate forecast",
+    );
+    for (provider, source) in [
+        ("claude", "claude=['source']"),
+        ("agy", "agy_headless='source'"),
+        ("opencode", ""),
+    ] {
+        for (trend, feed) in [
+            ("trend", "trend"),
+            ("./trend", "trend"),
+            ("trend", "trend/feed"),
+            ("trend/observations", "trend"),
+        ] {
+            invalid_profile(
+                &format!(
+                    "forecast_dir='{trend}'\n{provider}_quota_dir='{feed}'\n[sources]\n{source}"
+                ),
+                "separate forecast",
+            );
+        }
+    }
+}
