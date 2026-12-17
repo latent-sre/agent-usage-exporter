@@ -135,6 +135,15 @@ impl Server {
         }
     }
 }
+
+// Publish a single snapshot just like the status helpers. Truncating the
+// watched file can expose an extra empty document to a concurrent poll.
+fn replace_quota_snapshot(path: &Path, bytes: &[u8]) {
+    let mut staged = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+    staged.write_all(bytes).unwrap();
+    staged.persist(path).unwrap();
+}
+
 fn append(path: &Path, data: &str) {
     OpenOptions::new()
         .append(true)
