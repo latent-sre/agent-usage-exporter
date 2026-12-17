@@ -87,12 +87,10 @@ jobs:
           set -euo pipefail
           umask 077
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
-          [[ "$version" =~ ^0\.1\.0-rc\.[1-9][0-9]*$ ]]
           mkdir -m 700 "$RUNNER_TEMP/download"
           cd "$RUNNER_TEMP/download"
           gh release download "v$version" --repo "$GITHUB_REPOSITORY"
-          sha256sum --strict --check SHA256SUMS
-          test "$(cat VERSION)" = "$version"
+          python3 -B "$GITHUB_WORKSPACE/packaging/rehearse.py" --check-download
           test "$(cat REVISION)" = "$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/v$version" --jq .sha)"
           image=$(cat IMAGE)
           [[ "$image" =~ ^ghcr\.io/latent-sre/agent-usage-exporter@sha256:[a-f0-9]{64}$ ]]
