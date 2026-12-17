@@ -333,7 +333,7 @@ claude = ["claude"]
         db = sqlite3.connect(work / "PRIVATE.db")
         db.executescript(oc_fixture.SCHEMA)
         config.write_text(f"""opencode_db = "PRIVATE.db"
-dashboard = {str(not args.upgrade_from).lower()}
+dashboard = {str(args.check_activity).lower()}
 port = {scrape}
 prices = "prices.toml"
 scrape_token_file = "scrape-token"
@@ -489,7 +489,7 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
         check(13, "ai_unpriced_tokens", {("opencode", "gpt-5", None): 1080, ("codex", "gpt-5", None): 80})
         assert sum(expected.values()) == 2240 and sum(routes.values()) == 2240
         assert sum(n for k, n in routes.items() if k[2] == "openai") == 1160
-        if not args.upgrade_from:
+        if args.check_activity:
             raw = read(f"http://{LOCAL}:{scrape}/api/v1/activity", token=scrape_token)
             assert "PRIVATE" not in raw and scrape_token not in raw
             view = json.loads(raw)
@@ -904,11 +904,15 @@ if __name__ == "__main__":
                         help="also replay the OpenCode fixture into disposable PostgreSQL and hybrid stores")
     parser.add_argument("--opencode", action="store_true",
                         help="exercise two OpenCode providers with the same model alongside Codex")
+    parser.add_argument("--check-activity", action="store_true",
+                        help="also require the post-RC1 OpenCode provider and reader dashboard fields")
     parser.add_argument("--recovery", action="store_true",
                         help="restart the file exporter and verify recovery separately from live usage")
     parser.add_argument("--upgrade-from", type=Path,
                         help="start recovery test with a previous executable before switching to --binary")
     args = parser.parse_args()
+    if args.check_activity and (not args.opencode or args.upgrade_from):
+        parser.error("--check-activity requires --opencode with a single post-RC1 build")
     if args.opencode and (args.native or args.headless or args.hold):
         parser.error("--opencode requires the automated OpenCode and Codex file test")
     if args.forecast and (args.opencode or args.recovery or args.hold or args.native or args.headless):

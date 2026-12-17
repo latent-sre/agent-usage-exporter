@@ -56,6 +56,8 @@ Run `python3 examples/verify.py --grafana-home /usr/share/grafana --opencode --a
 
 The original panel must show 2,160 OpenCode tokens and 80 Codex tokens for the same model. The provider panel splits the 2,160 evenly between OpenAI and OpenRouter and adds 80 to OpenAI using explicit Codex session metadata. Expect 1,160 and 1,080. A pre-fork copy contributes zero. The script checks both panels against the raw scrape, Prometheus and decoded OTLP HTTP and gRPC results. Never add the two panels together. The harness also imports both inputs twice during live collection. Expect 2,240 historical tokens after replay. A fresh OpenRouter completion then raises both the live and historical totals to 3,320, including Codex.
 
+For the published RC1, use the standard OpenCode exercise with `--binary` pointing to the verified executable. Add `--recovery` to check restarts. For a single post-RC1 development build, add `--check-activity` to also require the authenticated dashboard’s provider breakdown, quota health and Codex session and version fields. This opt-in check requires `--opencode` and cannot be combined with `--upgrade-from`.
+
 ### Restart recovery
 
 For the OpenCode exercise, add `--recovery` to keep the WAL writer open across two restarts. The first has no intervening write and must show zero recovered and zero live. The second adds a completion while the exporter is stopped. Verify 1,080 recovered with zero live usage at all five destinations. A fresh step must then add only 1,080 live. See the [load exercise](../docs/qualification.md#opencode-operating-checks) for resource and outage checks.

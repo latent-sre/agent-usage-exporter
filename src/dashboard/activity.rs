@@ -7,7 +7,14 @@ use std::collections::BTreeMap;
 #[derive(Default, Serialize)]
 struct Reader {
     up: Option<bool>,
+    native_up: Option<bool>,
     quota_up: Option<bool>,
+    #[serde(skip)]
+    tokens_enabled: Option<bool>,
+    #[serde(skip)]
+    native_enabled: bool,
+    #[serde(skip)]
+    tokens_up: Option<bool>,
     parse_errors: Option<u64>,
     discrepancies: Option<u64>,
     sessions_started: Option<u64>,
@@ -16,6 +23,15 @@ struct Reader {
     last_success: Option<u64>,
     last_event: Option<u64>,
     recovered: Option<u64>,
+}
+
+impl Reader {
+    fn checked(&self) -> bool {
+        if self.native_enabled {
+            return self.native_up.is_some();
+        }
+        self.up.is_some() || (self.tokens_enabled == Some(false) && self.quota_up.is_some())
+    }
 }
 
 #[derive(Serialize, Ord, PartialOrd, Eq, PartialEq)]
@@ -124,11 +140,22 @@ pub(super) fn snapshot(registry: &Registry) -> Option<String> {
                 }
                 "ai_unclassified_tokens_total" => add(&mut unclassified, integer(n)?)?,
                 "ai_collector_up" => readers.entry(agent).or_default().up = Some(n == 1.),
-                // A configured quota feed has its own health check. A stale
-                // balance alone does not imply its reader failed.
-                "ai_collector_feature_up" if label("feature") == Some("quota") => {
-                    readers.entry(agent).or_default().quota_up = Some(n == 1.);
-                    gaps |= n == 0.;
+                "ai_collector_feature_enabled" => {
+                    let reader = readers.entry(agent).or_default();
+                    match label("feature") {
+                        Some("tokens") => reader.tokens_enabled = Some(n == 1.),
+                        Some("native_otlp") => reader.native_enabled = n == 1.,
+                        _ => {}
+                    }
+                }
+                "ai_collector_feature_up" => {
+                    let reader = readers.entry(agent).or_default();
+                    match label("feature") {
+                        Some("tokens") => reader.tokens_up = Some(n == 1.),
+                        Some("native_otlp") => reader.native_up = Some(n == 1.),
+                        Some("quota") => reader.quota_up = Some(n == 1.),
+                        _ => {}
+                    }
                 }
                 "ai_sessions_started_total" => {
                     readers.entry(agent).or_default().sessions_started = integer(n)
@@ -214,13 +241,21 @@ pub(super) fn snapshot(registry: &Registry) -> Option<String> {
             Reading { slot, meter }
         })
         .collect();
-    let quality = if gaps || readers.values().any(|r| r.up == Some(false)) {
+    // A native writer can coexist with a file reader and a quota feed.
+    // Require both native checks before claiming success. Either can fail.
+    for reader in readers.values_mut() {
+        if reader.native_enabled {
+            reader.native_up = match (reader.native_up, reader.tokens_up) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
+        }
+        gaps |= [reader.up, reader.native_up, reader.quota_up].contains(&Some(false));
+    }
+    let quality = if gaps {
         "partial"
-    } else if readers.is_empty()
-        || readers
-            .values()
-            .any(|r| r.up.is_none() && r.quota_up.is_none())
-    {
+    } else if readers.is_empty() || readers.values().any(|r| !r.checked()) {
         "unknown"
     } else {
         "readers_up"
@@ -248,6 +283,13 @@ mod tests {
             &["agent", "feature"],
         )
         .unwrap();
+        let enabled = GaugeVec::new(
+            Opts::new("ai_collector_feature_enabled", "test"),
+            &["agent", "feature"],
+        )
+        .unwrap();
+        enabled.with_label_values(&["opencode", "tokens"]).set(0.);
+        registry.register(Box::new(enabled.clone())).unwrap();
         let recording = prometheus::Gauge::new("ai_forecast_recorder_up", "test").unwrap();
         registry.register(Box::new(feed.clone())).unwrap();
         registry.register(Box::new(recording.clone())).unwrap();
@@ -265,6 +307,11 @@ mod tests {
             assert_eq!(result["readers"]["opencode"]["quota_up"], up == 1.);
             assert_eq!(result["forecast_recorder_up"], writing == 1.);
         }
+        recording.set(1.);
+        enabled.with_label_values(&["opencode", "tokens"]).set(1.);
+        let result: serde_json::Value =
+            serde_json::from_str(&snapshot(&registry).unwrap()).unwrap();
+        assert_eq!(result["quality"], "unknown");
     }
 
     #[test]

@@ -185,7 +185,8 @@
           }},
           "readers": {"type": "object", "description": "By agent", "additionalProperties": {
             "type": "object", "properties": {
-              "up": {"type": ["boolean","null"]},
+              "up": {"type": ["boolean","null"], "description": "File or SQLite reader check"},
+              "native_up": {"type": ["boolean","null"], "description": "Both native OTLP and token checks passed, false if either failed, null before validation or when disabled"},
               "quota_up": {"type": ["boolean","null"]},
               "parse_errors": {"type": ["integer","null"], "minimum": 0},
               "discrepancies": {"type": ["integer","null"], "minimum": 0},

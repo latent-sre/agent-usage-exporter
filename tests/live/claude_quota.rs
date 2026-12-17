@@ -147,6 +147,92 @@ async fn claude_quota_is_independent_of_tokens_codex_and_polling() {
 }
 
 #[tokio::test]
+async fn native_writer_failure_is_visible_with_a_healthy_quota_feed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    limits(
+        root,
+        json!({"five_hour":{"used_percentage":25,"resets_at":reset()}}),
+        true,
+    );
+    let receiver = receiver_token(root);
+    let scrape = blake3::hash(&getrandom::u64().unwrap().to_le_bytes())
+        .to_hex()
+        .to_string();
+    fs::write(root.join("scrape"), &scrape).unwrap();
+    fs::set_permissions(root.join("scrape"), fs::Permissions::from_mode(0o600)).unwrap();
+    let (server, port, _) = Server::native(
+        root,
+        &[
+            "--dashboard",
+            "--scrape-token-file",
+            "scrape",
+            "--claude-quota-dir",
+            "quota",
+        ],
+        false,
+    );
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = async |path: &str| {
+        let response = client
+            .get(server.1.replace("metrics", path))
+            .bearer_auth(&scrape)
+            .send()
+            .await
+            .unwrap();
+        let body = response.error_for_status().unwrap().text().await.unwrap();
+        assert!(!body.contains("PRIVATE"));
+        body
+    };
+    let quota = r#"ai_collector_feature_up{agent="claude",feature="quota"} 1"#;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !get("metrics").await.contains(quota) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let snapshot =
+        async || serde_json::from_str::<serde_json::Value>(&get("api/v1/activity").await).unwrap();
+    assert_eq!(snapshot().await["quality"], "unknown");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    for (value, up, quality) in [(-1, false, "partial"), (80, true, "readers_up")] {
+        let batch = native(now, now + 1, value, AggregationTemporality::Delta);
+        let reply = client
+            .post(format!("http://127.0.0.1:{port}/v1/metrics"))
+            .header("content-type", "application/x-protobuf")
+            .bearer_auth(&receiver)
+            .body(batch.encode_to_vec())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(Ack::decode(reply).unwrap().partial_success.is_none(), up);
+        let metrics = get("metrics").await;
+        assert!(metrics.contains(quota));
+        for feature in ["native_otlp", "tokens"] {
+            assert!(metrics.contains(&format!(
+                r#"ai_collector_feature_up{{agent="claude",feature="{feature}"}} {}"#,
+                u8::from(up)
+            )));
+        }
+        let view = snapshot().await;
+        assert_eq!(view["quality"], quality);
+        assert_eq!(view["readers"]["claude"]["native_up"], up);
+        assert_eq!(view["readers"]["claude"]["quota_up"], true);
+        assert!(view["readers"]["claude"]["up"].is_null());
+    }
+}
+
+#[tokio::test]
 async fn reset_expires_only_one_claude_window_even_after_restart() {
     let dir = tempdir().unwrap();
     let root = dir.path();

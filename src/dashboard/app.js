@@ -238,11 +238,15 @@ async function projections() {
 }
 function renderLive() {
   const health = Object.entries(data.readers)
-  const known = health.filter(([, reader]) => reader.up != null)
+  const checks = []
+  for (const [key, label] of [['up', 'File readers up'], ['native_up', 'Native OTLP up'], ['quota_up', 'Quota feeds up']]) {
+    const reported = health.map(([, reader]) => reader[key]).filter(value => value != null)
+    if (reported.length) checks.push([label, reported.filter(Boolean).length + ' / ' + reported.length])
+  }
   const meters = data.meters.filter(r => r.available != null)
   stats([['Classified tokens', number(data.classified_tokens)],
          ['Unclassified', number(data.unclassified_tokens)],
-         ['Readers up', known.length ? known.filter(([, reader]) => reader.up).length + ' / ' + known.length : 'Unknown'],
+         ...checks,
          ['Fresh meters', meters.length ? number(meters.filter(r => r.available).length) : 'Unknown']])
   if (active === 'activity') {
     table('Since exporter start', ['Agent','Model','Class','Tokens'],
@@ -265,8 +269,8 @@ function renderLive() {
     projections()
   } else if (active === 'system') {
     const state = value => value == null ? 'Unknown' : value ? 'Up' : 'Down'
-    table('Readers', ['Agent','Source','Quota feed','Last source check','Last activity','Recovered tokens'],health.map(([agent,r]) =>
-      [agent, state(r.up), state(r.quota_up), when(r.last_success), when(r.last_event), number(r.recovered)]),
+    table('Readers', ['Agent','File reader','Native OTLP','Quota feed','Last file check','Last activity','Recovered tokens'],health.map(([agent,r]) =>
+      [agent, state(r.up), state(r.native_up), state(r.quota_up), when(r.last_success), when(r.last_event), number(r.recovered)]),
       'Unknown means no check was reported. An expired balance can have a healthy quota feed.')
     table('Collection gaps', ['Agent','Parse errors','Accounting discrepancies'], health.map(([agent,r]) =>
       [agent, number(r.parse_errors), number(r.discrepancies)]), 'Counts since startup. Check the source before relying on partial totals.')

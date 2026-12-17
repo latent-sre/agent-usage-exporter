@@ -193,6 +193,30 @@ def verify_calendar(page, binary, root):
         page.get_by_text("Payments unavailable", exact=True).wait_for()
 
 
+def verify_reader_summary(page, binary, root):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    reset = (now + datetime.timedelta(hours=1)).isoformat()
+    usage = {key: dict(status="ok", percent=30, resetsAt=reset)
+             for key in ("rolling", "weekly", "monthly")}
+    subprocess.run([binary, "opencode-quota", "--directory", "go", "--observed-at", now.isoformat()],
+                   input=json.dumps({"usage": usage}), text=True, cwd=root, check=True)
+    args = ["serve", "--scrape-token-file", "auth", "--opencode-quota-dir"]
+
+    def summary():
+        return dict(zip(page.locator(".stat span").all_text_contents(),
+                        page.locator(".stat b").all_text_contents(), strict=True))
+
+    with opened(page, binary, root, [*args, "go"]):
+        page.locator("#scope").filter(has_text="readers up").wait_for(timeout=12000)
+        values = summary()
+        assert values.get("Quota feeds up") == "1 / 1", values
+    (root / "source").write_text("")
+    with opened(page, binary, root, [*args, "absent", "--claude", "source"]):
+        page.locator("#scope").filter(has_text="partial").wait_for(timeout=12000)
+        values = summary()
+        assert values["File readers up"] == "1 / 1" and values["Quota feeds up"] == "0 / 1"
+
+
 def verify_quota(page, binary, root):
     command = ["serve", "--codex", "codex.jsonl", "--codex-quota", "--scrape-token-file", "auth"]
     with opened(page, binary, root, command):
@@ -219,6 +243,9 @@ if __name__ == "__main__":
         for mode in [False, True]:
             verify(tab, executable, work, mode)
         verify_quota(tab, executable, work)
+        readers = Path(tmp) / "readers"
+        readers.mkdir(mode=0o700)
+        verify_reader_summary(tab, executable, readers)
         calendar = Path(tmp) / "calendar"
         calendar.mkdir(mode=0o700)
         verify_calendar(tab, executable, calendar)
