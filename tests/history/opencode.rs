@@ -7,6 +7,102 @@ use sqlx::Connection;
 const IMPORT: &[&str] = &["import", "--opencode-db", "PRIVATE.db"];
 
 #[tokio::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn direct_statement_checks_pending_ids_from_another_installation() {
+    let url = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let mut db = database(&root.join("PRIVATE.db")).await;
+    let mut store = [
+        "--postgres-file",
+        &url,
+        "--key-file",
+        "key",
+        "--account",
+        "demo",
+        "--installation",
+        "machineA",
+    ];
+    let report = [
+        "report",
+        "--since",
+        "1970-01-01",
+        "--until",
+        "1970-01-02",
+        "--prices",
+        "rates",
+        "--statement",
+        "bill",
+    ];
+    private(
+        root,
+        "rates",
+        r#"version=1
+currency="USD"
+[[rates]]
+agent="opencode"
+provider="openai"
+model="gpt-5"
+from=0
+until=86400
+nano_usd={input=1,cache_read=1,cache_write=1,output=1,reasoning=1}
+"#,
+    );
+    private(
+        root,
+        "bill",
+        r#"version=1
+account="demo"
+scope="shared"
+currency="USD"
+zone="UTC"
+since="1970-01-01"
+until="1970-01-02"
+entries=[{id="c",kind="charge",nano_usd=0},{id="s",kind="subscription",nano_usd=0},{id="k",kind="credit",nano_usd=0}]
+"#,
+    );
+    for i in 0..129 {
+        row_in(&mut db, &i.to_string(), "other", 1000, "openai", None).await;
+    }
+    assert_eq!(run(root, &store, IMPORT)["unfinished"], 129);
+    assert_eq!(
+        run(root, &store, &report)["financial"]["comparison_gaps"],
+        json!(["unsettled_usage"])
+    );
+    let selector = ["retire-source", "--opencode-db", "PRIVATE.db"];
+    let preview = run(root, &store, &selector);
+    let confirm = preview["confirmation"].as_str().unwrap();
+    let apply = [&selector[..], &["--apply", "--confirm", confirm]].concat();
+    assert_eq!(run(root, &store, &apply)["applied"], true);
+    store[7] = "machineB";
+    sqlx::query(
+        "UPDATE session_message SET data=json_set(data,'$.time.completed',3000) WHERE id<>'128'",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    run(root, &store, IMPORT);
+    assert_eq!(
+        run(root, &store, &report)["financial"]["unsettled_usage"],
+        true
+    );
+    sqlx::query(
+        "UPDATE session_message SET data=json_set(data,'$.time.completed',3000) WHERE id='128'",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    run(root, &store, IMPORT);
+    let completed = run(root, &store, &report);
+    assert_eq!(completed["financial"]["unsettled_usage"], false);
+    assert_eq!(
+        completed["financial"]["estimate_minus_net_nano_usd"],
+        129 * 1080
+    );
+}
+
+#[tokio::test]
 async fn compare_scoped_statement_against_only_the_matching_routes() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

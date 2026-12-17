@@ -1,7 +1,7 @@
 //! Operator-supplied statement for exactly one reporting scope and calendar
 //! interval. Payments settle bills and are never counted as a second charge.
 use crate::Result;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path};
 
@@ -11,7 +11,7 @@ struct Statement {
     version: u32,
     currency: String,
     account: String,
-    scope: String,
+    scope: Scope,
     zone: String,
     since: String,
     until: String,
@@ -34,28 +34,30 @@ enum Kind {
 }
 
 #[derive(Default, Clone, Copy)]
-pub(super) struct Totals {
+pub(super) struct StatementTotals {
+    digest: super::Key,
+    version: u32,
     charges: Option<i64>,
     subscriptions: Option<i64>,
     credits: Option<i64>,
     payments: Option<i64>,
 }
-impl Totals {
+impl StatementTotals {
     pub fn load(
         path: &Path,
         account: Option<&str>,
-        shared: bool,
+        scope: Scope,
         zone: &str,
         since: Option<jiff::civil::Date>,
         until: Option<jiff::civil::Date>,
     ) -> Result<Option<Self>> {
-        let data: Statement = toml::from_str(&crate::access::private_text(path, 65536)?)
-            .map_err(|_| "invalid statement")?;
+        let text = crate::access::private_text(path, 65536)?;
+        let data: Statement = toml::from_str(&text).map_err(|_| "invalid statement")?;
         if data.version != 1 || data.currency != "USD" || data.entries.is_empty() {
             return Err("invalid statement".into());
         }
         if Some(data.account.as_str()) != account
-            || data.scope != if shared { "shared" } else { "local" }
+            || data.scope != scope
             || data.zone != zone
             || Some(data.since) != since.map(|d| d.to_string())
             || Some(data.until) != until.map(|d| d.to_string())
@@ -63,7 +65,13 @@ impl Totals {
             return Ok(None);
         }
         let mut ids = BTreeSet::new();
-        let mut sums = Self::default();
+        // Keep only a digest and aggregated fields in the API process.
+        // Only a second, scope-keyed digest may be included in reports.
+        let mut sums = Self {
+            digest: *blake3::hash(text.as_bytes()).as_bytes(),
+            version: data.version,
+            ..Self::default()
+        };
         for entry in data.entries {
             if entry.id.trim().is_empty() || entry.id.len() > 128 || !ids.insert(entry.id) {
                 return Err("invalid statement identity".into());
@@ -86,23 +94,33 @@ impl Totals {
     }
     fn net(&self) -> Result<Option<i64>> {
         Ok(match (self.charges, self.subscriptions, self.credits) {
-            (Some(c), Some(s), Some(k)) => Some(c.checked_add(s).ok_or("statement overflow")? - k),
+            (Some(charges), Some(subscriptions), Some(credits)) => Some(
+                charges
+                    .checked_add(subscriptions)
+                    .ok_or("statement overflow")?
+                    - credits,
+            ),
             _ => None,
         })
     }
     pub fn compare(
         &self,
-        estimate: u64,
-        boundary: &Boundary,
-        mut gaps: Vec<&'static str>,
+        secret: &super::Key,
+        estimate: &mut Option<u64>,
+        evidence: Evidence,
     ) -> Result<Value> {
         let net = self.net()?;
+        let mut gaps = evidence.gaps();
+        let boundary = &evidence.boundary;
+        // With no priced classes, a verified zero-usage interval is still
+        // worth zero. Missing coverage or a possible overlap cannot prove it.
+        if gaps.is_empty() && boundary.count == 0 && evidence.zero_tokens {
+            estimate.get_or_insert(0);
+        }
         if net.is_none() {
-            gaps.push("incomplete_statement");
+            gaps.push(Gap::IncompleteStatement);
         }
-        if boundary.unpriced {
-            gaps.push("unpriced_interval");
-        }
+        let mut ratio = None;
         let mut difference = None;
         let mut range = None;
         if let Some(n) = net
@@ -114,8 +132,15 @@ impl Totals {
                     .ok_or("difference overflow")?)
             };
             if boundary.count == 0 {
+                let estimate = estimate.ok_or("unknown price")?;
                 difference = Some(subtract(estimate)?);
+                if n > 0 {
+                    ratio = Some(estimate as f64 / n as f64);
+                }
             } else {
+                // A crossing that finishes after the upper bound might be
+                // the only possible spend. Its definite contribution is zero.
+                let estimate = estimate.unwrap_or(0);
                 range = Some((
                     subtract(
                         estimate
@@ -130,12 +155,91 @@ impl Totals {
                 ));
             }
         }
+        let fingerprint = super::hex(super::key(secret, &[b"statement-file", &self.digest]));
         Ok(json!({"currency":"USD","source":"operator_statement",
+            "statement_version":self.version,"statement_fingerprint":fingerprint,
+            "statement_provenance":"observed","value_provenance":"estimated",
+            "comparison_provenance":"calculated","cash_savings_established":false,
+            "estimate_to_net_ratio":ratio,
+            "period_ended":evidence.period_ended,
+            "scans_after_period":evidence.scans_after_period,
+            "retired_sources":evidence.retired_sources,
+            "disputed_or_undated_suppressions":evidence.disputed,
+            "all_scans_complete":evidence.all_scans_complete,
+            "unsettled_usage":evidence.unsettled,
+            "unresolved_baselines":evidence.unresolved_prefixes,
+            "scanner_evidence_available":evidence.scanner_evidence,
             "charges_nano_usd":self.charges,"subscriptions_nano_usd":self.subscriptions,
             "credits_nano_usd":self.credits,"payments_nano_usd":self.payments,
             "net_nano_usd":net,"estimate_minus_net_nano_usd":difference,
             "uncertain_intervals":boundary.count,"comparison_gaps":gaps,
             "difference_min_nano_usd":range.map(|v|v.0),"difference_max_nano_usd":range.map(|v|v.1)}))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Scope {
+    Local,
+    Shared,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Gap {
+    PeriodOpen,
+    ScanBeforePeriodEnd,
+    IncompleteScan,
+    UnsettledUsage,
+    MissingScannerEvidence,
+    UnresolvedBaseline,
+    MissingQuantities,
+    UnpricedTokens,
+    DisputedEvidence,
+    UndatedUsage,
+    UnboundedExclusions,
+    DeletedUsage,
+    IncompleteStatement,
+    UnpricedInterval,
+}
+
+pub(super) struct Evidence {
+    pub period_ended: bool,
+    pub scans_after_period: bool,
+    pub retired_sources: u64,
+    pub all_scans_complete: bool,
+    pub unsettled: bool,
+    pub scanner_evidence: bool,
+    pub unresolved_prefixes: u64,
+    pub missing_quantities: bool,
+    pub unpriced_tokens: bool,
+    pub disputed: u64,
+    pub undated_usage: bool,
+    pub unbounded_exclusions: bool,
+    pub deleted_usage: bool,
+    pub zero_tokens: bool,
+    pub boundary: Boundary,
+}
+impl Evidence {
+    fn gaps(&self) -> Vec<Gap> {
+        [
+            (!self.period_ended, Gap::PeriodOpen),
+            (!self.scans_after_period, Gap::ScanBeforePeriodEnd),
+            (!self.all_scans_complete, Gap::IncompleteScan),
+            (self.unsettled, Gap::UnsettledUsage),
+            (!self.scanner_evidence, Gap::MissingScannerEvidence),
+            (self.unresolved_prefixes != 0, Gap::UnresolvedBaseline),
+            (self.missing_quantities, Gap::MissingQuantities),
+            (self.unpriced_tokens, Gap::UnpricedTokens),
+            (self.disputed != 0, Gap::DisputedEvidence),
+            (self.undated_usage, Gap::UndatedUsage),
+            (self.unbounded_exclusions, Gap::UnboundedExclusions),
+            (self.deleted_usage, Gap::DeletedUsage),
+            (self.boundary.unpriced, Gap::UnpricedInterval),
+        ]
+        .into_iter()
+        .filter_map(|(missing, reason)| missing.then_some(reason))
+        .collect()
     }
 }
 
@@ -245,20 +349,37 @@ pub(super) async fn prefix_covered(
 pub(super) async fn has_unsettled(
     db: &mut sqlx::AnyConnection,
     scope: &str,
+    storage: Scope,
     pending: Option<&super::Unsettled>,
     until: i64,
 ) -> Result<bool> {
     let Some(pending) = pending.filter(|p| !p.incomplete) else {
         return Ok(true);
     };
-    for id in &pending.ids {
-        if pending.starts.get(id).is_some_and(|start| *start >= until) {
-            continue;
-        }
-        if sqlx::query_scalar::<_,i64>("SELECT revision FROM aue_events WHERE scope=$1 AND event_id=$2 AND conflicted=0 AND deleted=0")
-            .bind(scope).bind(id).fetch_optional(&mut *db).await?.is_none() {
-            return Ok(true);
-        }
+    let ids: Vec<_> = pending
+        .ids
+        .iter()
+        .filter(|id| pending.starts.get(*id).is_none_or(|start| *start < until))
+        .collect();
+    if ids.is_empty() {
+        return Ok(false);
     }
-    Ok(false)
+    // One bounded query per source, even when all 512 pending IDs have
+    // settled on another replica. Never interpolate an event ID into SQL.
+    let sql = match storage {
+        Scope::Local => {
+            "SELECT COUNT(*) FROM aue_events WHERE scope=$1 AND conflicted=0 AND deleted=0
+            AND event_id IN (SELECT value FROM json_each($2))"
+        }
+        Scope::Shared => {
+            "SELECT COUNT(*) FROM aue_events WHERE scope=$1 AND conflicted=0 AND deleted=0
+            AND event_id IN (SELECT json_array_elements_text(CAST(CAST($2 AS TEXT) AS JSON)))"
+        }
+    };
+    let settled: i64 = sqlx::query_scalar(sql)
+        .bind(scope)
+        .bind(serde_json::to_string(&ids)?)
+        .fetch_one(db)
+        .await?;
+    Ok(settled != i64::try_from(ids.len())?)
 }

@@ -46,16 +46,14 @@ struct Group {
     incomplete_events: u64,
     quantities: BTreeMap<&'static str, u64>,
 }
-impl Group {
-    fn add(&mut self, fact: &Fact, rate: Option<&crate::prices::Rate>) -> Result<()> {
-        self.events += 1;
-        let t = &fact.tokens;
-        let counted = fact.accounted()?;
+impl Fact {
+    fn has_required_quantities(&self) -> bool {
+        let t = &self.tokens;
         // An absent quantity contributes no known unpriced tokens, but it
         // also cannot support a full-period comparison against a statement.
         let split_input = t.input.is_some() && t.cache_read.is_some();
         let split_output = t.output.is_some() && t.reasoning.is_some();
-        let complete = match fact.agent {
+        match self.agent {
             Agent::Claude => split_input && t.cache_write.is_some() && t.output.is_some(),
             Agent::Opencode => split_input && t.cache_write.is_some() && split_output,
             Agent::Agy => split_input && (split_output || t.output_inclusive.is_some()),
@@ -63,8 +61,15 @@ impl Group {
                 (split_input || t.input_inclusive.is_some())
                     && (split_output || t.output_inclusive.is_some())
             }
-        };
-        self.incomplete_events += u64::from(!complete);
+        }
+    }
+}
+impl Group {
+    fn add(&mut self, fact: &Fact, rate: Option<&crate::prices::Rate>) -> Result<()> {
+        self.events += 1;
+        let t = &fact.tokens;
+        let counted = fact.accounted()?;
+        self.incomplete_events += u64::from(!fact.has_required_quantities());
         for (name, n) in t
             .classified()
             .into_iter()
@@ -94,11 +99,19 @@ impl Group {
     }
 }
 impl Report {
+    fn storage_scope(&self) -> statement::Scope {
+        if self.fleet || self.storage.postgres_file.is_some() && !self.storage.hybrid {
+            statement::Scope::Shared
+        } else {
+            statement::Scope::Local
+        }
+    }
+
     pub async fn run(self, explain: bool) -> Result<()> {
         println!("{}", self.render(explain).await?);
         Ok(())
     }
-    fn load_statement(&self) -> Result<Option<statement::Totals>> {
+    fn load_statement(&self) -> Result<Option<statement::StatementTotals>> {
         let Some(path) = self.statement.as_deref() else {
             return Ok(None);
         };
@@ -110,11 +123,10 @@ impl Report {
         {
             return Err("statements require a fixed JSON account and date interval".into());
         }
-        let shared = self.fleet || self.storage.postgres_file.is_some() && !self.storage.hybrid;
-        statement::Totals::load(
+        statement::StatementTotals::load(
             path,
             self.storage.account.as_deref(),
-            shared,
+            self.storage_scope(),
             &self.zone,
             self.since,
             self.until,
@@ -130,7 +142,7 @@ impl Report {
     async fn render_with(
         &self,
         explain: bool,
-        statement: Option<statement::Totals>,
+        statement: Option<statement::StatementTotals>,
     ) -> Result<String> {
         if self.assignments.is_some() && !matches!(self.format, Format::Json) {
             return Err("use JSON for assignments".into());
@@ -156,11 +168,11 @@ impl Report {
             return Err("bad interval".into());
         }
         let bounded = start.is_some() || end.is_some();
-        let shared = self.fleet || self.storage.postgres_file.is_some() && !self.storage.hybrid;
+        let storage_scope = self.storage_scope();
         let mut store = self.storage.connect(self.fleet, false).await?;
         use sqlx::Connection;
         let mut tx = store.db.begin().await?;
-        if self.fleet || self.storage.postgres_file.is_some() && !self.storage.hybrid {
+        if storage_scope == statement::Scope::Shared {
             sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 .execute(&mut *tx)
                 .await?;
@@ -189,13 +201,13 @@ impl Report {
             for (id, rev, payload, conflict, tombstone) in rows {
                 after = id;
                 let fact: Fact = serde_json::from_str(&payload)?;
+                let rate = prices
+                    .as_ref()
+                    .and_then(|b| b.rate(fact.agent, fact.model, fact.provider, fact.at));
                 if let Some(end) = fact.at {
                     if statement.is_some() && statement::crosses(&fact, since, until) {
                         boundary.count += 1;
                         // Price only when one rate covers every possible instant.
-                        let rate = prices
-                            .as_ref()
-                            .and_then(|b| b.rate(fact.agent, fact.model, fact.provider, fact.at));
                         let mut uncertain = Group::default();
                         uncertain.add(&fact, rate)?;
                         if tombstone != 0
@@ -251,9 +263,6 @@ impl Report {
                 if groups.len() > 50_000 {
                     return Err("narrow the interval".into());
                 }
-                let rate = prices
-                    .as_ref()
-                    .and_then(|b| b.rate(fact.agent, fact.model, fact.provider, fact.at));
                 groups
                     .entry((day, fact.agent.name(), fact.model.name()))
                     .or_default()
@@ -262,7 +271,7 @@ impl Report {
                 breakdown.add(&after, &fact, &assignments, self.storage.account.is_some())?;
             }
         }
-        let coverage:(i64,i64,i64,i64,i64,i64)=sqlx::query_as(
+        let (scanned,invalid,ambiguous,repeats,baselines,last_import):(i64,i64,i64,i64,i64,i64)=sqlx::query_as(
             "SELECT CAST(COALESCE(SUM(scanned),0) AS BIGINT),CAST(COALESCE(SUM(invalid),0) AS BIGINT),
             CAST(COALESCE(SUM(ambiguous),0) AS BIGINT),CAST(COALESCE(SUM(repeats),0) AS BIGINT),
             CAST(COALESCE(SUM(baselines),0) AS BIGINT),COALESCE(MAX(updated),0) FROM aue_sources WHERE scope=$1")
@@ -288,10 +297,12 @@ impl Report {
         } else {
             0
         };
-        let mut unresolved_prefixes = coverage.4 as u64;
+        let mut unresolved_prefixes = baselines as u64;
         let mut unsettled = false;
         let mut all_scans_complete = true;
         let mut found_source = false;
+        let mut retired_sources = 0;
+        let report_time = Timestamp::now().as_second();
         let mut fresh = true;
         let reasons = if explain || statement.is_some() {
             let mut counts = Exclusions::default();
@@ -307,18 +318,31 @@ impl Report {
                     let saved: Checkpoint = serde_json::from_str(&checkpoint)?;
                     counts.add(&saved.counts);
                     if statement.is_some() {
-                        found_source = true;
-                        fresh &= saved
-                            .scan_started
-                            .is_some_and(|t| t >= until && t <= Timestamp::now().as_second());
-                        all_scans_complete &= saved.scan == ScanState::Complete
-                            && saved
-                                .scan_bounds
-                                .is_none_or(|(a, b)| a <= since && until <= b);
+                        // A retired input can stop freshness checks only for
+                        // periods starting after its last verified scan. Keep
+                        // evaluating all unresolved prefixes and exclusions.
+                        if saved.retired_at.is_some_and(|at| {
+                            Some(at) == saved.scan_started
+                                && at <= since
+                                && at <= report_time
+                                && saved.scan == ScanState::Complete
+                        }) {
+                            retired_sources += 1;
+                        } else {
+                            found_source = true;
+                            fresh &= saved
+                                .scan_started
+                                .is_some_and(|t| t >= until && t <= report_time);
+                            all_scans_complete &= saved.scan == ScanState::Complete
+                                && saved
+                                    .scan_bounds
+                                    .is_none_or(|(a, b)| a <= since && until <= b);
+                        }
                         if !unsettled && saved.counts.unfinished > 0 {
                             unsettled = statement::has_unsettled(
                                 &mut tx,
                                 scope,
+                                storage_scope,
                                 saved.unsettled.as_ref(),
                                 until,
                             )
@@ -337,7 +361,7 @@ impl Report {
                 }
             }
             explain.then(||
-                serde_json::json!({"rows":counts,"legacy_rows_without_detail":(coverage.0 as u64).saturating_sub(counts.rows())}),
+                serde_json::json!({"rows":counts,"legacy_rows_without_detail":(scanned as u64).saturating_sub(counts.rows())}),
             )
         } else {
             None
@@ -345,6 +369,28 @@ impl Report {
         tx.commit().await?;
         match self.format {
             Format::Json => {
+                let comparison = statement
+                    .map(|bill| {
+                        let evidence = statement::Evidence {
+                            period_ended: until <= report_time,
+                            scans_after_period: found_source && fresh,
+                            retired_sources,
+                            all_scans_complete,
+                            unsettled,
+                            scanner_evidence: local_evidence && found_source,
+                            unresolved_prefixes,
+                            missing_quantities: total.incomplete_events != 0,
+                            unpriced_tokens: total.unpriced_tokens != 0,
+                            disputed,
+                            undated_usage: unknown_time != 0,
+                            unbounded_exclusions: invalid != 0 || ambiguous != 0,
+                            deleted_usage: deleted != 0,
+                            zero_tokens: total.tokens == 0,
+                            boundary,
+                        };
+                        bill.compare(&store.secret, &mut total.estimated_nano_usd, evidence)
+                    })
+                    .transpose()?;
                 let rows:Vec<_>=groups.into_iter().map(|((date,agent,model),v)|serde_json::json!({"date":date,"agent":agent,"model":model,"usage":v})).collect();
                 let mut report = serde_json::json!({
                     "unit":"token",
@@ -353,7 +399,7 @@ impl Report {
                     "since":start.map(|v|v.to_string()),
                     "until":end.map(|v|v.to_string()),
                     "attribution":if self.storage.account.is_some(){"configured"}else{"unknown"},
-                    "scope":if shared{"shared"}else{"local"},
+                    "scope":storage_scope,
                     "total":total,
                     "groups":rows,
                     "by_provider":breakdown.provider,
@@ -367,47 +413,16 @@ impl Report {
                     "deleted":deleted,
                     "pending":pending,
                     "source_lifetime":{
-                        "scanned":coverage.0,"invalid":coverage.1,"ambiguous":coverage.2,
-                        "repeats":coverage.3,"baselines":coverage.4,
-                        "last_import":(coverage.5!=0).then_some(coverage.5)
+                        "scanned":scanned,"invalid":invalid,"ambiguous":ambiguous,
+                        "repeats":repeats,"baselines":baselines,
+                        "last_import":(last_import!=0).then_some(last_import)
                     },
                     "lifetime_reconciliation":reasons,
                     "provenance":"derived_from_observations",
-                    "coverage":if conflicts>0||coverage.1>0||coverage.2>0||bounded&&unknown_time>0{"partial"}else{"selected_inputs"},
+                    "coverage":if conflicts>0||invalid>0||ambiguous>0||bounded&&unknown_time>0{"partial"}else{"selected_inputs"},
                 });
-                if let Some(statement) = statement {
-                    let ended = until <= Timestamp::now().as_second();
-                    let fresh = found_source && fresh;
-                    let local_evidence = local_evidence && found_source;
-                    let gaps = [
-                        (!ended, "period_open"),
-                        (!fresh, "scan_before_period_end"),
-                        (!all_scans_complete, "incomplete_scan"),
-                        (unsettled, "unsettled_usage"),
-                        (!local_evidence, "missing_scanner_evidence"),
-                        (unresolved_prefixes != 0, "unresolved_baseline"),
-                        (total.incomplete_events != 0, "missing_quantities"),
-                        (total.unpriced_tokens != 0, "unpriced_tokens"),
-                        (disputed != 0, "disputed_evidence"),
-                        (unknown_time != 0, "undated_usage"),
-                        (coverage.1 != 0 || coverage.2 != 0, "unbounded_exclusions"),
-                        (deleted != 0, "deleted_usage"),
-                    ]
-                    .into_iter()
-                    .filter_map(|(missing, reason)| missing.then_some(reason))
-                    .collect();
-                    report["financial"] = statement.compare(
-                        total.estimated_nano_usd.unwrap_or(0),
-                        &boundary,
-                        gaps,
-                    )?;
-                    report["financial"]["period_ended"] = ended.into();
-                    report["financial"]["scans_after_period"] = fresh.into();
-                    report["financial"]["disputed_or_undated_suppressions"] = disputed.into();
-                    report["financial"]["all_scans_complete"] = all_scans_complete.into();
-                    report["financial"]["unsettled_usage"] = unsettled.into();
-                    report["financial"]["unresolved_baselines"] = unresolved_prefixes.into();
-                    report["financial"]["scanner_evidence_available"] = local_evidence.into();
+                if let Some(comparison) = comparison {
+                    report["financial"] = comparison;
                 }
                 if explain {
                     report["sample"] = serde_json::Value::Array(sample);

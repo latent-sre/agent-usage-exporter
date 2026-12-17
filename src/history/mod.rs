@@ -8,7 +8,9 @@ pub use demo::demo;
 mod recovery;
 pub use recovery::{Backup, Migrate, Retention};
 mod report;
+mod retire;
 mod statement;
+pub use retire::RetireSource;
 mod store;
 use crate::{
     Result,
@@ -174,6 +176,8 @@ struct Checkpoint {
     #[serde(default)]
     scan_started: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    retired_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     scan_bounds: Option<(i64, i64)>,
     #[serde(default)]
     scan: ScanState,
@@ -211,6 +215,55 @@ struct Summary {
     outside_window: u64,
 }
 
+fn attribution_bounds(since: Option<&str>, until: Option<&str>) -> Result<(i64, i64, bool)> {
+    let bound = |s: &str| -> Result<i64> {
+        if s.len() == 10 {
+            return Ok(s
+                .parse::<jiff::civil::Date>()?
+                .at(0, 0, 0, 0)
+                .in_tz("UTC")?
+                .timestamp()
+                .as_second());
+        }
+        let instant = s.parse::<jiff::Timestamp>()?;
+        if instant.subsec_nanosecond() != 0 {
+            return Err("attribution bounds require whole seconds".into());
+        }
+        Ok(instant.as_second())
+    };
+    let start = since.map(bound).transpose()?.unwrap_or(i64::MIN);
+    let end = until.map(bound).transpose()?.unwrap_or(i64::MAX);
+    if start >= end {
+        return Err("invalid attribution period".into());
+    }
+    let bounded = since.is_some() || until.is_some();
+
+    Ok((start, end, bounded))
+}
+
+fn within_bounds(secret: &Key, id: Key, start: i64, end: i64, bounded: bool) -> String {
+    if bounded {
+        hex(key(
+            secret,
+            &[
+                b"attribution",
+                &id,
+                &start.to_le_bytes(),
+                &end.to_le_bytes(),
+            ],
+        ))
+    } else {
+        hex(id)
+    }
+}
+
+fn input_key(secret: &Key, host: &str, profile: &str, source: &Key) -> Key {
+    key(
+        secret,
+        &[b"file", host.as_bytes(), profile.as_bytes(), source],
+    )
+}
+
 impl Import {
     fn paths(&self) -> Result<Paths> {
         let mut paths = self.inputs.clone().paths();
@@ -237,37 +290,8 @@ impl Import {
         Ok(())
     }
     async fn execute(&self, scan: bool) -> Result<Summary> {
-        let bound = |s: &str| -> Result<i64> {
-            if s.len() == 10 {
-                return Ok(s
-                    .parse::<jiff::civil::Date>()?
-                    .at(0, 0, 0, 0)
-                    .in_tz("UTC")?
-                    .timestamp()
-                    .as_second());
-            }
-            let instant = s.parse::<jiff::Timestamp>()?;
-            if instant.subsec_nanosecond() != 0 {
-                return Err("attribution bounds require whole seconds".into());
-            }
-            Ok(instant.as_second())
-        };
-        let start = self
-            .since
-            .as_deref()
-            .map(bound)
-            .transpose()?
-            .unwrap_or(i64::MIN);
-        let end = self
-            .until
-            .as_deref()
-            .map(bound)
-            .transpose()?
-            .unwrap_or(i64::MAX);
-        if start >= end {
-            return Err("invalid attribution period".into());
-        }
-        let bounded = self.since.is_some() || self.until.is_some();
+        let (start, end, bounded) =
+            attribution_bounds(self.since.as_deref(), self.until.as_deref())?;
         let paths = self.paths()?;
         let mut store = if scan {
             None
@@ -295,29 +319,12 @@ impl Import {
             };
             let mut source = Source::new(agent, path, &scope, &secret);
             let host = store.as_ref().map_or("", |s| s.installation.as_str());
-            let within = |id: Key| {
-                if bounded {
-                    hex(key(
-                        &secret,
-                        &[
-                            b"attribution",
-                            &id,
-                            &start.to_le_bytes(),
-                            &end.to_le_bytes(),
-                        ],
-                    ))
-                } else {
-                    hex(id)
-                }
-            };
-            let id = within(key(
+            let within = |id| within_bounds(&secret, id, start, end, bounded);
+            let id = within(input_key(
                 &secret,
-                &[
-                    b"file",
-                    host.as_bytes(),
-                    self.storage.profile.as_bytes(),
-                    &source.id(),
-                ],
+                host,
+                &self.storage.profile,
+                &source.id(),
             ));
             let mut scan_state = ScanState::Unknown;
             let mut counts = Exclusions::default();
@@ -523,6 +530,8 @@ impl Import {
                     scan_state = next;
                     let checkpoint = Checkpoint {
                         scan_started,
+                        // A resumed source is active again, even on an idle pass.
+                        retired_at: None,
                         scan_bounds: bounded.then_some((start, end)),
                         scan: scan_state,
                         prefixes: prefixes.clone(),

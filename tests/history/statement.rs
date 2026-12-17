@@ -77,6 +77,7 @@ async fn a_closed_month_needs_an_idle_scan_after_period_end_on_every_source() {
         &BILL.replace("credit\",nano_usd=0", "credit\",nano_usd=21000000000"),
     );
     assert_eq!(report(root)["net_nano_usd"], -1_000_000_000_i64);
+    assert!(report(root)["estimate_to_net_ratio"].is_null());
     assert_eq!(
         report(root)["estimate_minus_net_nano_usd"],
         1_066_650_000_i64
@@ -158,4 +159,110 @@ async fn api_statement_is_fixed_at_startup_and_cannot_hide_usage() {
             assert_eq!(r["financial"]["net_nano_usd"], 20_000_000_000_i64);
         }
     }
+}
+
+#[test]
+fn covered_zero_agrees_with_the_difference_and_identifies_its_evidence() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup(root);
+    let full = run(root, &[SCOPE, PERIOD].concat(), &["report"]);
+    assert_eq!(full["total"]["estimated_nano_usd"], 0);
+    let financial = &full["financial"];
+    assert_eq!(financial["statement_version"], 1);
+    assert_eq!(financial["statement_provenance"], "observed");
+    assert_eq!(financial["value_provenance"], "estimated");
+    assert_eq!(financial["comparison_provenance"], "calculated");
+    assert_eq!(financial["cash_savings_established"], false);
+    assert_eq!(financial["estimate_to_net_ratio"], 0.0);
+    let id = &financial["statement_fingerprint"];
+    assert_eq!(id.as_str().unwrap().len(), 64);
+    assert_eq!(*id, report(root)["statement_fingerprint"]);
+    private(root, "bill", &BILL.replace("\"fee\"", "\"PRIVATE\""));
+    assert_ne!(*id, report(root)["statement_fingerprint"]);
+    let other = tempdir().unwrap();
+    setup(other.path());
+    assert_ne!(*id, report(other.path())["statement_fingerprint"]);
+    // Compare an estimated $3,000 with a $200 plan. Never imply cash savings.
+    let row = json!({"type":"assistant","timestamp":START,"requestId":"r","message":{"id":"m","model":"demo","usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":240000000}}});
+    fs::write(root.join("source"), format!("{row}\n")).unwrap();
+    run(root, SCOPE, &["import", "--claude", "source"]);
+    private(root, "bill", &BILL.replace("20000000000", "200000000000"));
+    assert_eq!(report(root)["estimate_to_net_ratio"], 15.0);
+    private(root, "bill", &BILL.replace("20000000000", "0"));
+    assert!(report(root)["estimate_to_net_ratio"].is_null());
+}
+
+#[tokio::test]
+async fn retiring_a_missing_source_is_explicit_scoped_and_reversible() {
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup(root);
+    let name = "PRIVATE-retired.jsonl";
+    fs::write(root.join(name), row("before", "2026-02-01T00:00:00Z", 15)).unwrap();
+    run(root, SCOPE, &["import", "--claude", name]);
+    fs::remove_file(root.join(name)).unwrap();
+    // Last pass on February 28 UTC, then the old machine disappeared.
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(root.join("history/ledger.sqlite")),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE aue_sources SET checkpoint=json_set(checkpoint,'$.scan_started',1772236800) WHERE scanned=1").execute(&mut db).await.unwrap();
+    db.close().await.unwrap();
+    let before = run(root, SCOPE, &["verify"]);
+    let full = run(root, &[SCOPE, PERIOD].concat(), &["report"]);
+    assert!(full["total"]["estimated_nano_usd"].is_null());
+    assert!(full["financial"]["estimate_minus_net_nano_usd"].is_null());
+    let selector = ["retire-source", "--claude", name];
+    let preview = run(root, SCOPE, &selector);
+    assert_eq!(preview["effective_at"], 1772236800);
+    assert_eq!(preview["applied"], false);
+    assert_eq!(report(root)["scans_after_period"], false);
+    let apply = [
+        &selector[..],
+        &[
+            "--apply",
+            "--confirm",
+            preview["confirmation"].as_str().unwrap(),
+        ],
+    ]
+    .concat();
+    assert!(
+        !command(root, &["--account", "other"], &apply)
+            .status
+            .success()
+    );
+    assert_eq!(run(root, SCOPE, &apply)["applied"], true);
+    assert!(!command(root, SCOPE, &apply).status.success());
+    assert_eq!(report(root)["retired_sources"], 1);
+    // A period crossing the retirement still requires a fresh scan.
+    private(root, "bill", &BILL.replace("2026-03-01", "2026-02-01"));
+    let earlier = run(
+        root,
+        SCOPE,
+        &[
+            "report",
+            "--since",
+            "2026-02-01",
+            "--until",
+            "2026-04-01",
+            "--statement",
+            "bill",
+        ],
+    );
+    assert_eq!(earlier["financial"]["scans_after_period"], false);
+    private(root, "bill", BILL);
+    assert_eq!(
+        report(root)["estimate_minus_net_nano_usd"],
+        -20_000_000_000_i64
+    );
+    assert_eq!(run(root, SCOPE, &["verify"]), before);
+    // Re-importing a source makes it active, including unfinished content.
+    fs::write(root.join(name), "{").unwrap();
+    run(root, SCOPE, &["import", "--claude", name]);
+    assert_eq!(report(root)["retired_sources"], 0);
+    assert!(!command(root, SCOPE, &selector).status.success());
+    assert!(report(root)["estimate_minus_net_nano_usd"].is_null());
 }
