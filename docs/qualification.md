@@ -20,6 +20,7 @@ On 2026-12-17 UTC, a disposable Linux amd64 checkout combined `04e87e4`, `7c8ba3
 
 The offline Cargo update of the three Tonic packages from main reproduced the candidate lockfile after changing the application version. The resolver selected `windows-sys` 0.52.0 for errno, rustix and tempfile. Neither Linux musl dependency tree contains that package. The offline disk-pressure exercise recovered one +80 with no private marker in the scrape, process output or state. All tests used synthetic data. No trusted signing, deployment or publication was attempted.
 
+A later CI run on the release branch exposed a timing race in the [idle WAL test](../tests/live/opencode.rs). Forcing a writer to close with an active reader reproduced the failure. [SQLite can retain WAL files](https://sqlite.org/wal.html) when the last connection is interrupted. The test now isolates a complete write between polls, then forces a second write with an overlapping reader and closes the writer last. All 24 parallel stress repetitions passed. This follow-up changes test timing and coverage only.
 ### Earlier runs, superseded
 
 The next two runs after the initial table below used the same Linux amd64 and emulated arm64 workflow. Each passed 138 regular tests, 22 PostgreSQL tests and 138 musl tests, including replay, both package comparisons, disposable signature verification and rejection of a modified manifest. Both also passed the RC1 upgrade, disk-pressure, Grafana, OTLP and Chromium checks.
