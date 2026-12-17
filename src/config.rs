@@ -68,6 +68,9 @@ pub struct Serve {
     /// Private offline USD rate table. No prices are fetched.
     #[arg(long)]
     pub prices: Option<PathBuf>,
+    /// Serve the embedded live dashboard at / with authenticated scrapes.
+    #[arg(long)]
+    pub dashboard: bool,
     /// Private bearer token file for Prometheus.
     #[arg(long)]
     pub scrape_token_file: Option<PathBuf>,
@@ -153,6 +156,7 @@ impl Default for Serve {
             receive_http: None,
             receive_grpc: None,
             receiver_token_file: None,
+            dashboard: false,
             scrape_token_file: None,
         }
     }
@@ -342,6 +346,9 @@ impl Serve {
             receiver: credential(&self.receiver_token_file)?,
             scrape: credential(&self.scrape_token_file)?,
         };
+        if self.dashboard && access.scrape.is_none() {
+            return Err("Use a private scrape token for the dashboard.");
+        }
         if access.receiver.is_some() && access.receiver == access.scrape {
             return Err("Use separate scrape and receiver credentials.");
         }

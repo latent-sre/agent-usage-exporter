@@ -20,6 +20,9 @@ pub struct Report {
     /// Optional private offline price file.
     #[arg(long)]
     prices: Option<PathBuf>,
+    /// Include bounded workload groups with report-local project and session numbers.
+    #[arg(long)]
+    workloads: bool,
     /// Calendar date in the selected zone, inclusive.
     #[arg(long)]
     since: Option<Date>,
@@ -78,8 +81,42 @@ impl Group {
         Ok(())
     }
 }
+const DETAIL_LIMIT: usize = 256;
+
+#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
+struct DetailKey {
+    date: String,
+    agent: &'static str,
+    model: &'static str,
+    project: Option<usize>,
+    session: Option<usize>,
+    workload: Option<crate::provider::Workload>,
+}
+
+#[derive(Default, Serialize)]
+struct Detail {
+    usage: Group,
+    corrected: u64,
+}
+
+#[derive(Serialize)]
+struct DetailRow {
+    #[serde(flatten)]
+    key: DetailKey,
+    #[serde(flatten)]
+    detail: Detail,
+}
+
+fn ordinal<T: Ord>(entries: &mut BTreeMap<T, usize>, value: T) -> usize {
+    let next = entries.len() + 1;
+    *entries.entry(value).or_insert(next)
+}
+
 impl Report {
     pub async fn run(self, explain: bool) -> Result<()> {
+        if self.workloads && matches!(self.format, Format::Csv) {
+            return Err("workloads require JSON".into());
+        }
         println!("{}", self.render(explain).await?);
         Ok(())
     }
@@ -121,6 +158,11 @@ impl Report {
         }
         let scope = &store.scope;
         let mut groups = BTreeMap::<(String, &str, &str), Group>::new();
+        let mut projects = BTreeMap::new();
+        let mut sessions = BTreeMap::new();
+        let mut detail = BTreeMap::<DetailKey, Detail>::new();
+        let mut corrected_events = 0_u64;
+        let mut truncated = false;
         let mut total = Group::default();
         let mut after = String::new();
         let mut unknown_time = 0;
@@ -171,9 +213,34 @@ impl Report {
                     .as_ref()
                     .and_then(|b| b.rate(fact.agent, fact.model, fact.at));
                 groups
-                    .entry((day, fact.agent.name(), fact.model.name()))
+                    .entry((day.clone(), fact.agent.name(), fact.model.name()))
                     .or_default()
                     .add(&fact, rate)?;
+                corrected_events += u64::from(rev > 1);
+                if self.workloads && !truncated {
+                    // Ordinals are private to this response. Never return a partial group.
+                    let key = DetailKey {
+                        date: day,
+                        agent: fact.agent.name(),
+                        model: fact.model.name(),
+                        project: fact
+                            .project
+                            .as_ref()
+                            .map(|id| ordinal(&mut projects, id.clone())),
+                        session: fact
+                            .span
+                            .as_ref()
+                            .map(|span| ordinal(&mut sessions, span.session)),
+                        workload: fact.workload,
+                    };
+                    let group = detail.entry(key).or_default();
+                    group.usage.add(&fact, rate)?;
+                    group.corrected += u64::from(rev > 1);
+                    if detail.len() > DETAIL_LIMIT {
+                        truncated = true;
+                        detail.clear();
+                    }
+                }
                 total.add(&fact, rate)?;
                 breakdown.add(&after, &fact)?;
             }
@@ -183,7 +250,8 @@ impl Report {
             CAST(COALESCE(SUM(ambiguous),0) AS BIGINT),CAST(COALESCE(SUM(repeats),0) AS BIGINT),
             CAST(COALESCE(SUM(baselines),0) AS BIGINT),COALESCE(MAX(updated),0) FROM aue_sources WHERE scope=$1")
             .bind(scope).fetch_one(&mut *tx).await?;
-        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM aue_outbox WHERE scope=$1")
+        let queue = "SELECT COUNT(*), MIN(created) FROM aue_outbox WHERE scope=$1";
+        let (pending, oldest): (i64, Option<i64>) = sqlx::query_as(queue)
             .bind(scope)
             .fetch_one(&mut *tx)
             .await?;
@@ -234,6 +302,8 @@ impl Report {
                     "unknown_time":unknown_time,
                     "excluded_undated":bounded,
                     "conflicts":conflicts,
+                    "corrected_events":corrected_events,
+                    "oldest_pending_seconds":oldest.and_then(|t|crate::now().checked_sub(u64::try_from(t).ok()?)),
                     "deleted":deleted,
                     "pending":pending,
                     "source_lifetime":{
@@ -247,6 +317,14 @@ impl Report {
                 });
                 if explain {
                     report["sample"] = serde_json::Value::Array(sample);
+                }
+                if self.workloads {
+                    report["detail_truncated"] = truncated.into();
+                    let items: Vec<_> = detail
+                        .into_iter()
+                        .map(|(key, detail)| DetailRow { key, detail })
+                        .collect();
+                    report["detail"] = serde_json::to_value(items)?;
                 }
                 Ok(serde_json::to_string(&report)?)
             }
@@ -264,6 +342,9 @@ impl Report {
 
 #[derive(clap::Args)]
 pub struct Api {
+    /// Serve the embedded historical dashboard at / on this listener.
+    #[arg(long)]
+    dashboard: bool,
     /// Owner-only bearer token dedicated to this report scope.
     #[arg(long)]
     token_file: PathBuf,
@@ -355,6 +436,11 @@ impl Api {
             }
         };
         let app = Router::new().route("/api/v1/usage/daily", get(handler));
+        let app = if self.dashboard {
+            crate::dashboard::history(app)
+        } else {
+            app
+        };
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", self.port)).await?;
         println!("http://{}/api/v1/usage/daily", listener.local_addr()?);
         axum::serve(listener, app)

@@ -35,6 +35,8 @@ The [first export walkthrough](docs/telemetry.md) starts with a single counter a
 
 Use the native executable on the machine running the CLIs, or run the same executable in a Docker image. One exporter can collect all three agents, expose Prometheus metrics and receive or send OTLP. The [packaging plan](docs/decisions.md) describes file access, network boundaries and how to test both distributions. Grafana, Prometheus, Alloy and an optional shared PostgreSQL server run separately.
 
+Try the [optional embedded dashboard](docs/dashboard.md) for private history, live counters and subscription meters in a development build.
+
 ## Choose a storage mode
 
 | Mode | Where the records live | What happens while disconnected |

@@ -16,10 +16,36 @@
           "503": {"description": "Report unavailable, oversized or timed out"}
         }
       }
+    },
+    "/api/v1/activity": {
+      "servers": [{"url": "http://127.0.0.1:9108"}],
+      "get": {
+        "operationId": "liveActivity",
+        "security": [{"scrapeToken": []}],
+        "description": "Only on the live dashboard listener. Selected process counters, reader health and quota from the local metrics registry. No query parameters.",
+        "responses": {
+          "200": {"description": "Current observations", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Activity"}}}},
+          "400": {"description": "Query parameter supplied"},
+          "401": {"description": "Missing or incorrect scrape token"},
+          "503": {"description": "Snapshot exceeds 512 KiB or cannot be represented safely"}
+        }
+      }
+    },
+    "/": {
+      "servers": [{"url": "http://127.0.0.1:9109"}, {"url": "http://127.0.0.1:9108"}],
+      "get": {"security": [], "responses": {"200": {"description": "Optional static dashboard shell without data", "content": {"text/html": {"schema": {"type": "string"}}}}}}
+    },
+    "/app.js": {
+      "servers": [{"url": "http://127.0.0.1:9109"}, {"url": "http://127.0.0.1:9108"}],
+      "get": {"security": [], "responses": {"200": {"description": "Optional dashboard script", "content": {"text/javascript": {"schema": {"type": "string"}}}}}}
+    },
+    "/app.css": {
+      "servers": [{"url": "http://127.0.0.1:9109"}, {"url": "http://127.0.0.1:9108"}],
+      "get": {"security": [], "responses": {"200": {"description": "Optional dashboard stylesheet", "content": {"text/css": {"schema": {"type": "string"}}}}}}
     }
   },
   "components": {
-    "securitySchemes": {"reportToken": {"type": "http", "scheme": "bearer"}},
+    "securitySchemes": {"reportToken": {"type": "http", "scheme": "bearer"}, "scrapeToken": {"type": "http", "scheme": "bearer"}},
     "schemas": {
       "Usage": {
         "type": "object",
@@ -32,10 +58,62 @@
           "unpriced_tokens": {"type": "integer", "minimum": 0}
         }
       },
+      "Activity": {
+        "type": "object",
+        "required": ["scope","observed_at","quality","classified_tokens","unclassified_tokens","tokens","readers","meters"],
+        "properties": {
+          "scope": {"const": "process"},
+          "observed_at": {"type": "integer", "description": "Unix seconds at registry collection"},
+          "quality": {"enum": ["readers_up","partial","unknown"]},
+          "classified_tokens": {"type": ["integer","null"], "minimum": 0},
+          "unclassified_tokens": {"type": ["integer","null"], "minimum": 0},
+          "tokens": {"type": "array", "items": {
+            "type": "object", "required": ["agent","model","kind","value"],
+            "properties": {
+              "agent": {"type": "string"}, "model": {"type": "string"},
+              "kind": {"type": "string"}, "value": {"type": "integer", "minimum": 0}
+            }
+          }},
+          "readers": {"type": "object", "description": "By agent", "additionalProperties": {
+            "type": "object", "properties": {
+              "up": {"type": ["boolean","null"]},
+              "last_success": {"type": ["integer","null"]},
+              "last_event": {"type": ["integer","null"]},
+              "recovered": {"type": ["integer","null"]}
+            }
+          }},
+          "meters": {"type": "array", "items": {
+            "type": "object", "required": ["agent","scope","bucket","window","ambiguous"],
+            "properties": {
+              "agent": {"type": "string"}, "scope": {"type": "string"},
+              "bucket": {"type": "string"}, "window": {"type": "string"},
+              "observed_at": {"type": ["integer","null"]}, "reset": {"type": ["integer","null"]},
+              "available": {"type": ["boolean","null"]}, "ambiguous": {"type": "boolean"},
+              "ratio": {"type": ["number","null"], "minimum": 0, "maximum": 1},
+              "units": {"type": ["number","null"], "minimum": 0}
+            }
+          }}
+        }
+      },
       "Report": {
         "type": "object",
-        "required": ["since","until","zone","scope","unit","total","groups","conflicts","unknown_time","pending"],
+        "required": ["since","until","zone","scope","unit","total","groups","conflicts","unknown_time","pending","corrected_events","oldest_pending_seconds"],
+        "dependentRequired": {"detail":["detail_truncated"],"detail_truncated":["detail"]},
         "properties": {
+          "corrected_events": {"type": "integer", "minimum": 0},
+          "oldest_pending_seconds": {"type": ["integer","null"], "minimum": 0, "description": "Age of the oldest outbox entry in this scope. Null when there is no pending entry or its time is unavailable."},
+          "detail_truncated": {"type": "boolean", "description": "Only with --workloads. True with an empty detail array if the detail limit was exceeded."},
+          "detail": {"type": "array", "maxItems": 256, "description": "Only with --workloads. Project and session numbers are local to this report.", "items": {
+            "type": "object", "required": ["date","agent","model","project","session","workload","corrected","usage"],
+            "properties": {
+              "date": {"type": "string", "format": "date"}, "agent": {"type": "string"}, "model": {"type": "string"},
+              "project": {"type": ["integer","null"], "minimum": 1},
+              "session": {"type": ["integer","null"], "minimum": 1},
+              "workload": {"enum": ["fork","sidechain","interactive","headless",null]},
+              "corrected": {"type": "integer", "minimum": 0},
+              "usage": {"$ref": "#/components/schemas/Usage"}
+            }
+          }},
           "since": {"type": "string", "format": "date"},
           "until": {"type": "string", "format": "date"},
           "zone": {"type": "string"},

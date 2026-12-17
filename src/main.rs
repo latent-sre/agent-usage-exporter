@@ -6,6 +6,7 @@
 
 mod access;
 mod config;
+mod dashboard;
 mod history;
 mod mapping;
 mod metrics;
@@ -376,6 +377,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     }
     let ready = Arc::new(AtomicBool::default());
     let check_ready = ready.clone();
+    let dashboard_registry = registry.clone();
     let app = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .route(
@@ -409,6 +411,10 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| "Cannot handle shutdown.")?;
     servers.spawn(async move {
+        let app = match (args.dashboard, access.scrape) {
+            (true, Some(auth)) => dashboard::live(app, dashboard_registry, auth),
+            _ => app,
+        };
         let _ = axum::serve(listener, app).await;
     });
     println!("http://{addr}/metrics");

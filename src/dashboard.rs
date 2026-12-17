@@ -1,0 +1,73 @@
+//! The public shell contains no observations. Both JSON routes require the
+//! credential already configured for that listener.
+use axum::{
+    Router,
+    http::{HeaderMap, StatusCode, Uri},
+    routing::get,
+};
+use prometheus::Registry;
+
+mod activity;
+
+const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+pub fn live(app: Router, registry: Registry, auth: crate::access::Bearer) -> Router {
+    let app = app.route(
+        "/api/v1/activity",
+        get(move |headers: HeaderMap, uri: Uri| async move {
+            if !auth.accepts(headers.get("authorization").map(|h| h.as_bytes())) {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+            if uri.query().is_some() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let body = activity::snapshot(&registry).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            Ok((
+                [
+                    ("content-type", "application/json"),
+                    ("cache-control", "no-store"),
+                ],
+                body,
+            ))
+        }),
+    );
+    shell(app, "live")
+}
+
+pub fn history(app: Router) -> Router {
+    shell(app, "history")
+}
+
+fn shell(mut app: Router, mode: &'static str) -> Router {
+    let html = include_str!("dashboard/index.html").replace("{{mode}}", mode);
+    for (path, kind, body) in [
+        ("/", "text/html; charset=utf-8", html),
+        (
+            "/app.css",
+            "text/css; charset=utf-8",
+            include_str!("dashboard/app.css").to_owned(),
+        ),
+        (
+            "/app.js",
+            "text/javascript; charset=utf-8",
+            include_str!("dashboard/app.js").to_owned(),
+        ),
+    ] {
+        app = app.route(
+            path,
+            get(move || async move {
+                (
+                    [
+                        ("content-type", kind),
+                        ("cache-control", "no-store"),
+                        ("content-security-policy", POLICY),
+                        ("x-content-type-options", "nosniff"),
+                        ("referrer-policy", "no-referrer"),
+                    ],
+                    body,
+                )
+            }),
+        );
+    }
+    app
+}

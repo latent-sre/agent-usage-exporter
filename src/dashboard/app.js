@@ -1,0 +1,383 @@
+'use strict'
+const $ = id => document.getElementById(id)
+const root = document.documentElement
+const live = root.dataset.mode === 'live'
+const mode = live ? {
+  endpoint: '/api/v1/activity', title: 'Live activity', credential: 'Scrape token', download: 'Download fresh scrape',
+  views: {activity: 'Activity', subscriptions: 'Subscriptions', system: 'System'}
+} : {
+  endpoint: '/api/v1/usage/daily', title: 'Usage history', credential: 'Report token', download: 'Full report · JSON',
+  views: {overview: 'Overview', usage: 'Usage', workloads: 'Workloads', models: 'Models', costs: 'Costs', system: 'System'}
+}
+const number = n => n == null ? 'Unknown' : n.toLocaleString('en-US')
+const usd = n => !Number.isSafeInteger(n) ? 'Unknown' : '$' + (n / 1e9).toFixed(9).replace(/0{1,7}$/, '')
+const when = t => t == null ? 'Unknown' : new Date(t * 1000).toLocaleString()
+const sum = (rows, field) => rows.reduce((n, r) => n + r[field], 0)
+let forecastsMissing = false
+let active = Object.keys(mode.views)[0], token = '', request, data, reportText, projectionRequest, scrapeRequest
+const el = (tag, value, cls) => {
+  const node = document.createElement(tag)
+  if (value != null) node.textContent = value
+  if (cls) node.className = cls
+  return node
+}
+function stats(entries) {
+  const grid = el('div', null, 'grid')
+  for (const [name, value] of entries) {
+    const item = el('div', null, 'stat')
+    item.append(el('span', name, 'hint'), el('b', value))
+    grid.append(item)
+  }
+  $('content').append(grid)
+}
+function section(title, hint) {
+  const card = el('article')
+  card.append(el('h2', title))
+  if (hint) card.append(el('p', hint))
+  $('content').append(card)
+  return card
+}
+function table(title, columns, rows, hint) {
+  const card = section(title, hint)
+  if (!rows.length) return card.append(el('p', 'No observations in this selection.'))
+  const scroll = el('div', null, 'scroll')
+  scroll.tabIndex = 0
+  const t = el('table')
+  t.setAttribute('aria-label', title)
+  t.createTHead().insertRow()
+  for (const c of columns) t.tHead.rows[0].append(el('th', c))
+  const body = t.createTBody()
+  for (const row of rows) {
+    const tr = body.insertRow()
+    for (const value of row) tr.insertCell().textContent = value
+  }
+  scroll.append(t)
+  card.append(scroll)
+}
+function selected(row, fields) {
+  return row.date >= $('from').value && row.date <= $('through').value &&
+    fields.every(key => !$(key).value || String(row[key] ?? 'unknown') === $(key).value)
+}
+function render() {
+  projectionRequest?.abort()
+  $('content').replaceChildren()
+  for (const b of $('views').children) b.setAttribute('aria-pressed', b.dataset.view === active)
+  $('filters').hidden = live || active === 'system'
+  if (live) return renderLive()
+  const detail = active === 'workloads' && Array.isArray(data.detail) && !data.detail_truncated
+  $('workloadFilter').hidden = $('projectFilter').hidden = !detail
+  const fields = detail ? ['agent', 'model', 'workload', 'project'] : ['agent', 'model']
+  const rows = (detail ? data.detail : data.groups).filter(r => selected(r, fields))
+  const fullScope = $('from').value === data.since && $('through').value === nextDay(data.until, -1) &&
+    fields.every(key => !$(key).value)
+  const usage = rows.map(r => r.usage)
+  const tokens = sum(usage, 'tokens'), events = sum(usage, 'events')
+  // A fully covered empty interval can have a known zero with no groups.
+  // A filter cannot inherit that evidence from the full statement.
+  const priced = usage.filter(u => u.estimated_nano_usd != null)
+  const estimate = fullScope ? data.total.estimated_nano_usd :
+    priced.length ? sum(priced, 'estimated_nano_usd') : null
+  const unpriced = sum(usage, 'unpriced_tokens')
+  if (active === 'system') {
+    stats([['Coverage', data.coverage], ['Pending deliveries', number(data.pending)],
+           ['Oldest pending', data.oldest_pending_seconds == null ? 'Unavailable' : number(data.oldest_pending_seconds) + ' s'],
+           ['Corrected events', number(data.corrected_events)], ['Conflicts', number(data.conflicts)],
+           ['Undated', number(data.unknown_time)], ['Deleted', number(data.deleted)]])
+    table('Import history', ['Measure', 'Value'], Object.entries(data.source_lifetime).map(([k, v]) =>
+      [k.replaceAll('_', ' '), k === 'last_import' ? when(v) : number(v)]),
+      'Lifetime diagnostics for this store. Shared reports can omit local scanner results.')
+    return
+  }
+  stats([['Tokens', number(tokens)], ['Events', number(events)], ['Unpriced tokens', number(unpriced)],
+         ['API estimate', usd(estimate)]])
+  if (active === 'workloads' && !detail) return section('Details unavailable',
+    data.detail_truncated ? 'Detail limit exceeded. Select a shorter reporting interval at startup.' :
+      'Enable --workloads on the historical API to include private groups.')
+  if (!rows.length && active !== 'costs') return data.groups.length
+    ? section('No matching usage', 'Change the filters or import usage for this period.')
+    : section('No recorded usage', 'This interval has no credited events. Check coverage under System.')
+  if (active === 'overview') {
+    const daily = new Map()
+    for (const r of rows) daily.set(r.date, (daily.get(r.date) || 0) + r.usage.tokens)
+    const chart = el('div', null, 'chart')
+    const max = Math.max(1, ...daily.values())
+    const start = $('from').value, end = $('through').value
+    const card = section('Daily tokens', 'Select a bar to see that day. Empty days have no recorded activity.')
+    for (let d = start; d <= end; d = nextDay(d, 1)) {
+      const value = daily.get(d) || 0, date = d
+      const button = el('button')
+      button.title = date + ' · ' + number(value) + ' tokens'
+      button.setAttribute('aria-label', button.title)
+      button.onclick = () => { $('from').value = $('through').value = date; active = 'usage'; render() }
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+      const rect = document.createElementNS(svg.namespaceURI, 'rect')
+      const height = value * 100 / max
+      rect.setAttribute('y', (100 - height) + '%')
+      rect.setAttribute('height', height + '%')
+      rect.setAttribute('width', '100%')
+      svg.append(rect)
+      button.append(svg)
+      chart.append(button)
+      if (d === end) break
+    }
+    const labels = el('div', null, 'bar hint')
+    labels.append(el('span', start), el('span', end))
+    card.append(chart, labels)
+  }
+  if (active === 'costs') {
+    table('API-equivalent estimates', ['Day','Agent','Model','Unpriced','Estimate'],
+      rows.map(r => [r.date, r.agent, r.model, number(r.usage.unpriced_tokens), usd(r.usage.estimated_nano_usd)]),
+      'Estimated from priced classes only. Price version ' + (data.pricing_version ?? 'unavailable') + '.')
+    if (data.financial) {
+      const ratio = data.financial.estimate_to_net_ratio
+      table('Recorded cash flows', ['Measure','USD'], Object.entries(data.financial)
+        .filter(([k]) => k.endsWith('_nano_usd')).map(([k,v]) => [k.replace('_nano_usd','').replaceAll('_',' '),usd(v)]),
+        'Full authorized interval. Usage filters do not allocate payments. ' +
+        (ratio == null ? '' : 'Estimate / net ' + number(ratio) + ' ×. ') +
+        'A cost difference cannot establish realized cash savings.')
+    } else section('Payments unavailable','A token estimate cannot establish an invoice or a subscription payment.')
+    return
+  }
+  if (active === 'workloads') {
+    table('Projects and sessions', ['Date','Agent','Model','Project','Session','Workload','Corrected','Tokens'],
+      rows.map(r => [r.date, r.agent, r.model, r.project ?? 'Unknown', r.session ?? 'Unknown',
+                         r.workload ?? 'Unknown', number(r.corrected), number(r.usage.tokens)]),
+      'Numbers are local to this response. Only credited events appear here.')
+    return
+  }
+  if (active === 'usage') {
+    table('Usage by day', ['Day','Agent','Model','Events','Tokens'], rows.map(r =>
+      [r.date, r.agent, r.model, number(r.usage.events), number(r.usage.tokens)]),
+      'Includes accepted corrections. Project and session identifiers are unavailable in this aggregate report.')
+    return
+  }
+  if (active !== 'models') return
+  const models = new Map()
+  for (const r of rows) {
+    const key = r.agent + ' / ' + r.model
+    const entry = models.get(key) || {events: 0, tokens: 0}
+    entry.events += r.usage.events
+    entry.tokens += r.usage.tokens
+    models.set(key, entry)
+  }
+  table('Models', ['Agent / model','Events','Tokens','Tokens / event'], [...models].map(([key,v]) =>
+    [key, number(v.events), number(v.tokens), number(Math.round(v.tokens / v.events))]),
+    'An event may cover several requests. Versions and workload mix are unavailable for comparison.')
+}
+function read(path, control) {
+  return fetch(path, {headers: {Authorization:'Bearer ' + token},
+    cache:'no-store', redirect:'error', signal:control.signal})
+}
+async function projections() {
+  const card = section('Forecasts', 'Recent rate held constant until reset. Rates use percentage points per hour.')
+  const message = el('p', 'Checking for private forecast history…')
+  card.append(message)
+  const unavailable = 'Forecasts are unavailable in this build or profile.'
+  if (forecastsMissing) { message.textContent = unavailable; return }
+  const control = new AbortController()
+  projectionRequest = control
+  try {
+    const response = await read('/api/v1/forecast', control)
+    if (control.signal.aborted) return
+    if (response.status === 404) {
+      forecastsMissing = true
+      message.textContent = unavailable
+      return
+    }
+    if (response.status === 401) { denied(); return }
+    if (!response.ok) throw Error()
+    const {meters, scope, invalid_rows, incomplete_tail} = await response.json()
+    if (control.signal.aborted || !card.isConnected) return
+    message.remove()
+    if (invalid_rows || incomplete_tail) card.append(el('p', 'History has gaps. Inspect the recorder.'))
+    if (!meters.length) return card.append(el('p', 'Waiting for a first observation.'))
+    for (const meter of meters) {
+      const name = (scope ?? 'Unknown scope') + ' / ' + meter.agent + ' / ' + meter.bucket + ' / ' + meter.window
+      const projection = meter.projection
+      const support = number(meter.independent_windows) + ' observed window(s)'
+      const label = name + ' · ' + support
+      if (!projection) {
+        card.append(el('p', label + ' · Withheld · ' + meter.withheld.replaceAll('_',' ')))
+        continue
+      }
+      const pace = projection.above_sustainable_rate ? 'Above sustainable pace' : 'Within sustainable pace'
+      const current = number(meter.observed_remaining_percent) + '% at ' + when(meter.observed_at)
+      const scenarios = (projection.scenarios ?? []).map(scenario => [
+        scenario.multiplier === 1 ? 'Recent' : number(scenario.multiplier) + ' × recent',
+        number(scenario.points_per_hour),
+        scenario.exhaustion_at == null ? 'No exhaustion before reset' : when(scenario.exhaustion_at),
+        number(scenario.unused_percent) + '%'])
+      const weekday = projection.same_weekday_utc
+      const history = weekday?.points_per_hour == null ? 'Weekday comparison unavailable' :
+        'Same UTC weekday ' + number(weekday.points_per_hour) + ' points / hour over ' +
+          number(weekday.support_windows) + ' previous window(s)' +
+          (weekday.above_historical_range ? ' · Above historical range' : '')
+      table(label, ['Scenario','Points / hour','Exhaustion','Unused'], scenarios,
+        current + ' · ' + pace + ' · Sustainable ' + number(projection.sustainable_points_per_hour) +
+        ' points / hour · Based on ' + number(projection.observations) + ' readings in ' +
+        number(projection.support_windows) + ' window(s) · ' + history)
+    }
+  } catch {
+    if (!control.signal.aborted) message.textContent = 'Forecast request failed. Retrying at the next refresh.'
+  }
+}
+function renderLive() {
+  const health = Object.entries(data.readers)
+  const known = health.filter(([, reader]) => reader.up != null)
+  const meters = data.meters.filter(r => r.available != null)
+  stats([['Classified tokens', number(data.classified_tokens)],
+         ['Unclassified', number(data.unclassified_tokens)],
+         ['Readers up', known.length ? known.filter(([, reader]) => reader.up).length + ' / ' + known.length : 'Unknown'],
+         ['Fresh meters', meters.length ? number(meters.filter(r => r.available).length) : 'Unknown']])
+  if (active === 'activity') {
+    table('Since exporter start', ['Agent','Model','Class','Tokens'],
+      data.tokens.map(r => [r.agent, r.model, r.kind, number(r.value)]),
+      'Recovery is separate. Active session duration and context occupancy are unavailable.')
+  } else if (active === 'subscriptions') {
+    table('Subscription meters',['Scope','Agent','Bucket','Window','Remaining','Observed','Reset'],data.meters.map(r => {
+      const balance = r.ambiguous ? 'Ambiguous' : !r.available ? 'Stale or unavailable' :
+        r.ratio != null ? number(r.ratio * 100) + '%' :
+        r.units != null ? number(r.units) + ' units' : 'Unknown'
+      return [r.scope, r.agent, r.bucket, r.window, balance, when(r.observed_at), when(r.reset)]
+    }), 'Each scope and window is independent. Times use the browser time zone.')
+    projections()
+  } else if (active === 'system') {
+    table('Readers', ['Agent','Status','Last check','Last activity','Recovered tokens'],health.map(([agent,r]) =>
+      [agent, r.up == null ? 'Unknown' : r.up ? 'Up' : 'Down', when(r.last_success), when(r.last_event), number(r.recovered)]))
+  }
+}
+function nextDay(day, n) {
+  const d = new Date(day + 'T00:00:00Z')
+  d.setUTCDate(d.getUTCDate() + n)
+  return d.toISOString().slice(0,10)
+}
+function resetFilters() {
+  if (live) return
+  for (const id of ['from', 'through']) {
+    const node = $(id)
+    node.min = data.since
+    node.max = nextDay(data.until, -1)
+    node.value = id === 'from' ? node.min : node.max
+  }
+  refreshChoices(false)
+}
+function refreshChoices(preserve) {
+  for (const id of ['agent', 'model', 'workload', 'project']) {
+    const prior = $(id).value
+    const source = id === 'agent' || id === 'model' ? data.groups : data.detail ?? []
+    const choices = new Set(source.map(g => String(g[id] ?? 'unknown')))
+    $(id).replaceChildren(new Option('All', ''))
+    for (const value of choices) $(id).add(new Option(value === 'unknown' ? 'Unknown' : value, value))
+    // Ordinals have meaning inside a single response only.
+    if (preserve && id !== 'project' && choices.has(prior)) $(id).value = prior
+  }
+}
+function lock() {
+  projectionRequest?.abort()
+  request?.abort()
+  scrapeRequest?.abort()
+  token = ''
+  data = reportText = null
+  $('content').replaceChildren()
+  $('scope').textContent = $('secret').value = $('status').textContent = ''
+  for (const id of ['agent', 'model', 'workload', 'project']) $(id).replaceChildren()
+  for (const id of ['from', 'through']) $(id).value = $(id).min = $(id).max = ''
+  $('workspace').hidden = $('lock').hidden = true
+  $('login').hidden = false
+  $('secret').focus()
+}
+function denied() {
+  lock()
+  $('status').textContent = 'Access denied. Check your token.'
+}
+async function refresh() {
+  if (!token || request) return
+  const control = new AbortController()
+  request = control
+  const timer = setTimeout(() => control.abort(), 8000)
+  try {
+    const result = await read(mode.endpoint, control)
+    if (control.signal.aborted) throw Error()
+    if (result.status === 401) { denied(); return }
+    if (!result.ok) throw Error()
+    const raw = await result.text()
+    if (control.signal.aborted) throw Error()
+    const fresh = JSON.parse(raw)
+    if (!live && !Number.isSafeInteger(fresh.total.tokens)) {
+      lock()
+      $('status').textContent = 'Token count exceeds browser precision. Use the CLI report.'
+      return
+    }
+    const changed = !data || fresh.since !== data.since || fresh.until !== data.until
+    data = fresh
+    if (!live) reportText = raw
+    if (changed) resetFilters()
+    else if (!live) refreshChoices(true)
+    $('scope').textContent = live
+      ? data.scope + ' counters · ' + data.quality.replaceAll('_', ' ') + ' · Observed ' + when(data.observed_at)
+      : data.scope + ' · ' + data.zone + ' · ' + data.coverage + ' · Read ' + new Date().toLocaleTimeString()
+    $('status').textContent = ''
+    $('login').hidden = true
+    $('workspace').hidden = $('lock').hidden = false
+    render()
+  } catch {
+    if (token) {
+      $('status').textContent = data ? 'Refresh failed. Last data may be stale. Select Refresh to retry.' :
+        'Service temporarily unavailable. Try again.'
+      $('lock').hidden = false
+    }
+  } finally { clearTimeout(timer); request = null }
+}
+$('mode').textContent = $('title').textContent = mode.title
+$('credential').textContent = mode.credential
+$('download').textContent = mode.download
+for (const [id, name] of Object.entries(mode.views)) {
+  const b = el('button',name)
+  b.dataset.view = id
+  b.onclick = () => { active = id; render() }
+  $('views').append(b)
+}
+$('login').onsubmit = e => {
+  e.preventDefault()
+  if (request) return
+  token = $('secret').value
+  $('secret').value = ''
+  refresh()
+}
+$('lock').onclick = lock
+$('refresh').onclick = refresh
+$('reset').onclick = () => { resetFilters(); render() }
+$('filters').onchange = () => {
+  if (!$('from').checkValidity() || !$('through').checkValidity() || !$('from').value ||
+      !$('through').value || $('from').value > $('through').value) resetFilters()
+  render()
+}
+$('download').onclick = async () => {
+  let download = reportText
+  if (live) {
+    if (scrapeRequest) return
+    const control = new AbortController()
+    scrapeRequest = control
+    const timer = setTimeout(() => control.abort(), 8000)
+    try {
+      const result = await read('/metrics', control)
+      if (control.signal.aborted) return
+      if (result.status === 401) { denied(); return }
+      if (!result.ok) throw Error()
+      download = await result.text()
+      if (control.signal.aborted) return
+    } catch {
+      if (token) $('status').textContent = 'Download failed. Try again.'
+      return
+    } finally { clearTimeout(timer); scrapeRequest = null }
+  }
+  const link = el('a')
+  link.href = URL.createObjectURL(new Blob([download],{type:live?'text/plain':'application/json'}))
+  link.download = live ? 'metrics.txt' : 'usage.json'
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+}
+root.dataset.theme = matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light'
+$('theme').onclick = () => {root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark'}
+window.addEventListener('pagehide',lock)
+if (live) setInterval(() => { if (!document.hidden) refresh() }, 5000)
