@@ -42,6 +42,10 @@ struct Fact {
     interval_start: Option<i64>,
     tokens: Tokens,
     parser: u16,
+    // Keyed reference to the selected revision-one evidence at correction.
+    // Older ledgers without this link cannot authorize late route changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route_basis: Option<String>,
     project: Option<String>,
     task: Option<String>,
     deleted: bool,
@@ -83,6 +87,7 @@ impl Fact {
         self.task = None;
         self.model = Model::Unknown;
         self.provider = None;
+        self.route_basis = None;
     }
 }
 
@@ -477,6 +482,7 @@ impl Import {
                             interval_start: u.interval_start,
                             tokens: u.tokens,
                             parser: 1,
+                            route_basis: None,
                             project: project.clone(),
                             task: task.clone(),
                             deleted: false,

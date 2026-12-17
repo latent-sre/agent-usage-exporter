@@ -472,43 +472,31 @@ async fn reserve(db: &mut AnyConnection, scope: &str, id: &str, span: &Span) -> 
     Ok(true)
 }
 
-// A correction changes the measured quantities. An older copy can only
-// supplement the current route if it matches an authenticated entry at its
-// own revision. Never compare its quantities with the corrected values.
+// An authenticated older revision is not necessarily the accepted one.
+// A correction pins exactly the selected original. Never use a later,
+// rejected quantity to supply a service for that correction.
 async fn matches_original(
     db: &mut AnyConnection,
     scope: &str,
     secret: &Key,
     id: &str,
-    revision: i64,
     current: &Fact,
     incoming: &Fact,
 ) -> Result<bool> {
-    use tokio_stream::StreamExt;
-    let mut rows = sqlx::query_as::<_, (String, String)>(
-        "SELECT digest,payload FROM aue_revisions WHERE scope=$1 AND event_id=$2 AND revision=$3",
-    )
-    .bind(scope)
-    .bind(id)
-    .bind(revision)
-    .fetch(db);
-    while let Some(row) = rows.next().await {
-        let (digest, payload) = row?;
-        if fingerprint(secret, id, revision, &payload) != digest {
-            return Err("invalid earlier fingerprint".into());
-        }
-        let original: Fact = serde_json::from_str(&payload)?;
-        // A conflicting quantity stored as older evidence cannot validate
-        // its own route on the next replay.
-        if (original.provider == current.provider
-            || original.provider.is_none()
-            || current.provider == Some(crate::provider::Service::Unknown))
-            && intervals::merge_replay(&original, incoming, revision).is_some()
-        {
-            return Ok(true);
-        }
+    let Some(digest) = current.route_basis.as_deref() else {
+        return Ok(false);
+    };
+    let payload:Option<String>=sqlx::query_scalar(
+        "SELECT payload FROM aue_revisions WHERE scope=$1 AND event_id=$2 AND revision=1 AND digest=$3",
+    ).bind(scope).bind(id).bind(digest).fetch_optional(db).await?;
+    let Some(payload) = payload else {
+        return Ok(false);
+    };
+    if fingerprint(secret, id, 1, &payload) != digest {
+        return Err("invalid original fingerprint".into());
     }
-    Ok(false)
+    let original: Fact = serde_json::from_str(&payload)?;
+    Ok(intervals::merge_replay(&original, incoming, 1).is_some())
 }
 
 impl Writer<'_> {
@@ -602,20 +590,13 @@ impl Writer<'_> {
                     let mut canonical = fact.clone();
                     canonical.project.clone_from(&prior.project);
                     canonical.task.clone_from(&prior.task);
-                    if revision < rev
+                    if revision == 1
+                        && rev > 1
                         && deleted == 0
                         && conflicted == 0
                         && canonical.provider.is_some()
-                        && matches_original(
-                            db,
-                            self.scope,
-                            self.secret,
-                            id,
-                            revision,
-                            &prior,
-                            &canonical,
-                        )
-                        .await?
+                        && matches_original(db, self.scope, self.secret, id, &prior, &canonical)
+                            .await?
                     {
                         // Project only the new service evidence. The existing
                         // correction keeps its revision, times and reservations.
@@ -626,6 +607,16 @@ impl Writer<'_> {
                         revision = rev;
                     }
                     if revision > 1 && !canonical.deleted && deleted == 0 {
+                        // Preserve the receiver's own selected original across
+                        // independent corrections and retries. A disputed
+                        // initial quantity is not a trustworthy route basis.
+                        if matches!(canonical.agent, Agent::Codex | Agent::Opencode) {
+                            canonical.route_basis = if rev == 1 {
+                                (conflicted == 0).then_some(prior_digest)
+                            } else {
+                                prior.route_basis.clone()
+                            };
+                        }
                         // A quantity correction cannot settle a route dispute.
                         canonical.provider =
                             crate::provider::Service::merge(prior.provider, canonical.provider);
