@@ -242,6 +242,23 @@ nano_usd={input_inclusive=1,output_inclusive=2}
         assert "Comparison withheld" in content and "effective prices" in content
         assert "API estimate minus net" not in content
 
+    # A change in effective rates inside March can invalidate a comparison
+    # even when neither endpoint crosses the statement boundary.
+    rows[2:] = [sample("2026-03-02T00:00:00Z", 0), sample("2026-03-20T00:00:00Z", 10)]
+    internal = root / "internal"
+    internal.mkdir(mode=0o700)
+    (internal / "codex").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    private("internal/bill", (root / "bill").read_text())
+    # Coverage starts on March 10, between the two readings.
+    private("internal/rates", (root / "rates").read_text().replace("from=0", "from=1773100800"))
+    subprocess.run(ingest, cwd=internal, check=True, stdout=subprocess.DEVNULL)
+    with opened(page, binary, internal, command):
+        page.get_by_role("button", name="Costs").click()
+        content = page.locator("#content").text_content()
+        assert "Comparison withheld" in content
+        assert "consistent price throughout the usage interval" in content
+        assert "crossing" not in content.lower()
+
 
 def verify_forecasts(page, binary, root):
     trend = root / "trend"

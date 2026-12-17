@@ -486,6 +486,56 @@ fn simultaneous_conflicts_do_not_select_a_balance_or_reset_by_file_order() {
 }
 
 #[test]
+fn disputed_terminal_reset_preserves_the_next_independent_window() {
+    let dir = tempfile::tempdir().unwrap();
+    for (a, b) in [(20_800, 20_900), (20_900, 20_800)] {
+        let mut rows = vec![
+            sample(10_000, 20_800, 0.20),
+            sample(11_800, 20_800, 0.15),
+            sample(13_600, 20_800, 0.10),
+            sample(20_799, a, 0.05),
+            sample(20_799, b, 0.05),
+            sample(20_799, a, 0.05),
+        ];
+        let disputed = forecast(dir.path(), &rows, 20_850);
+        let meter = &disputed["meters"][0];
+        assert_eq!(meter["withheld"], "conflicting_observations");
+        assert!(meter["reset"].is_null());
+        assert_eq!(meter["backtest"]["excluded"]["conflicting_observations"], 0);
+        // Do not split at the earlier of the two advertised deadlines.
+        let mut early = rows.clone();
+        early.push(sample(20_850, 31_650, 0.8));
+        assert_eq!(
+            forecast(dir.path(), &early, 20_850)["meters"][0]["independent_windows"],
+            1
+        );
+        let next = 614_800;
+        for t in [next, next + 604_800] {
+            rows.extend([
+                sample(t, t + 10_800, 0.20),
+                sample(t + 1800, t + 10_800, 0.15),
+                sample(t + 3600, t + 10_800, 0.10),
+            ]);
+            if t == next {
+                rows.push(sample(t + 7260, t + 10_800, 0.0));
+            }
+        }
+        let result = forecast(dir.path(), &rows, next + 604_800 + 3600);
+        let meter = &result["meters"][0];
+        assert_eq!(meter["independent_windows"], 3);
+        assert_eq!(meter["backtest"]["excluded"]["conflicting_observations"], 1);
+        let recent = &meter["backtest"]["recent"];
+        assert_eq!(recent["windows"], 1);
+        assert_eq!(recent["timed"], 1);
+        assert_eq!(recent["absolute_error_seconds"], 60);
+        assert_eq!(
+            meter["projection"]["same_weekday_utc"]["support_windows"],
+            1
+        );
+    }
+}
+
+#[test]
 fn exhausted_then_refilled_before_reset_cannot_validate_a_warning() {
     let dir = tempfile::tempdir().unwrap();
     let mut rows = vec![

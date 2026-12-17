@@ -189,7 +189,7 @@ function statement(bill, fullScope) {
       unbounded_exclusions: 'Excluded activity may fall inside this interval.',
       deleted_usage: 'The selected scope includes deleted usage.',
       incomplete_statement: 'Provide charges, subscriptions and credits, including known zeroes.',
-      unpriced_interval: 'A crossing interval lacks a consistent price.'
+      unpriced_interval: 'Check for a consistent price throughout the usage interval.'
     }
     const card = section('Comparison withheld', 'The recorded amounts and any partial estimate remain separate.')
     const list = el('ul')

@@ -49,8 +49,15 @@ struct Sample {
     // Derived only while reading. Never accept a conflict flag from disk.
     #[serde(skip)]
     conflict: bool,
+    // An upper bound for separating windows, never a reported reset.
+    #[serde(skip)]
+    disputed_until: Option<u64>,
 }
 impl Sample {
+    fn boundary(&self) -> Option<u64> {
+        self.reset.or(self.disputed_until)
+    }
+
     fn instant(&self) -> u128 {
         u128::from(self.at) * NANOS_PER_SECOND + u128::from(self.subsec_ns)
     }
@@ -201,6 +208,7 @@ impl Recorder {
                 subsec_ns: r.observed.nanosecond(),
                 reset: r.reset,
                 conflict: false,
+                disputed_until: None,
                 remaining: match r.balance {
                     Balance::Ratio(n) => Some(n),
                     _ => None,
@@ -382,11 +390,11 @@ fn weekday(at: u64) -> usize {
 impl Backtest {
     fn complete(&mut self, window: &[Sample]) {
         let Some(end) = window.last() else { return };
-        let Some(reset) = end.reset else { return };
         if window.iter().any(|r| r.conflict) {
             self.excluded.conflicting_observations += 1;
             return;
         }
+        let Some(reset) = end.reset else { return };
         if end.at >= reset || window.iter().any(|r| r.reset != Some(reset)) {
             self.excluded.inconsistent_reset += 1;
             return;
@@ -487,7 +495,10 @@ fn meter(mut rows: Vec<Sample>, as_of: u64, ttl: u64) -> Result<Value> {
         if next != kept {
             kept.conflict = true;
             kept.remaining = None;
-            if next.reset != kept.reset {
+            if next.reset != kept.reset || kept.disputed_until.is_some() {
+                // Only separate a subsequent period once every advertised
+                // deadline has passed. An absent deadline provides no bound.
+                kept.disputed_until = kept.boundary().zip(next.reset).map(|(a, b)| a.max(b));
                 kept.reset = None;
             }
         }
@@ -499,7 +510,7 @@ fn meter(mut rows: Vec<Sample>, as_of: u64, ttl: u64) -> Result<Value> {
     let mut start = 0;
     for i in 1..rows.len() {
         if rows[i - 1]
-            .reset
+            .boundary()
             .is_some_and(|reset| rows[i].at >= reset && rows[i].reset != Some(reset))
         {
             backtest.complete(&rows[start..i]);
@@ -508,7 +519,7 @@ fn meter(mut rows: Vec<Sample>, as_of: u64, ttl: u64) -> Result<Value> {
         }
     }
     let current = &rows[start..];
-    if last.reset.is_some_and(|r| r <= as_of) {
+    if last.boundary().is_some_and(|r| r <= as_of) {
         backtest.complete(current);
     }
     let estimate = projection(
