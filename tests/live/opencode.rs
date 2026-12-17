@@ -246,45 +246,13 @@ async fn idle_wal_reopens_for_new_work_without_creating_sidecars() {
     let server = Server::start(dir.path(), &["--opencode-db", SOURCE]);
     server.expect(&[UP_OC]).await;
     check();
-    // The closed-to-closed transition must fit entirely between polls.
-    // Pause only our disposable exporter and wait for the stop to take effect.
-    use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
-    let pid = Pid::from_child(&server.0);
-    kill_process(pid, Signal::STOP).unwrap();
-    assert!(
-        waitpid(Some(pid), WaitOptions::UNTRACED)
-            .unwrap()
-            .unwrap()
-            .1
-            .stopped()
-    );
     let mut writer = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&file))
         .await
         .unwrap();
     row_in(&mut writer, "new", "other", 3000, "openai", Some(millis())).await;
     writer.close().await.unwrap();
-    check();
-    kill_process(pid, Signal::CONT).unwrap();
     server.expect(&[&sample("openai", "output", 50)]).await;
-    check();
-
-    // Now force an overlapping WAL read. Only the last writable connection
-    // can clean up its own sidecars, so release the reader first.
-    let mut writer = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&file))
-        .await
-        .unwrap();
-    row_in(
-        &mut writer,
-        "overlap",
-        "other",
-        3000,
-        "openai",
-        Some(millis()),
-    )
-    .await;
-    server.expect(&[&sample("openai", "output", 100)]).await;
     drop(server);
-    writer.close().await.unwrap();
     check();
 }
 

@@ -23,6 +23,7 @@ VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
 TAG = f"v{VERSION}"
 WORKFLOW = ".github/workflows/verify.yml"
 NAMESPACE = "agent-usage-exporter-release"
+IDENTITY = "release"
 
 
 def require(condition, reason):
@@ -153,11 +154,15 @@ def assemble(builds, out, revision, run):
     return digest
 
 
+def verify_command(signers, signature):
+    return ["ssh-keygen", "-Y", "verify", "-f", signers, "-I", IDENTITY,
+            "-n", NAMESPACE, "-s", signature]
+
+
 def sign(assets, key, signers):
     subprocess.run(["ssh-keygen", "-Y", "sign", "-f", key, "-n", NAMESPACE,
                     assets / "SHA256SUMS"], check=True)
-    subprocess.run(["ssh-keygen", "-Y", "verify", "-f", signers, "-I", "release",
-                    "-n", NAMESPACE, "-s", assets / "SHA256SUMS.sig"],
+    subprocess.run(verify_command(signers, assets / "SHA256SUMS.sig"),
                    input=(assets / "SHA256SUMS").read_bytes(), check=True)
 
 

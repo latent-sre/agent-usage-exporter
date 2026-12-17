@@ -5,9 +5,23 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 import prerelease as rc
+
+
+def fingerprint(public):
+    lines = rc.output("ssh-keygen", "-lf", public, "-E", "sha256").decode().splitlines()
+    rc.require(len(lines) == 1, "expected one public key")
+    return lines[0].split()[1]
+
+
+def trust(public, expected, signers):
+    keys = public.read_text().splitlines()
+    rc.require(len(keys) == 1 and keys[0].startswith("ssh-ed25519 "), "expected one Ed25519 key")
+    rc.require(fingerprint(public) == expected, "public key fingerprint mismatch")
+    signers.write_text(f"{rc.IDENTITY} {keys[0]}\n")
 
 
 def rehearse(builds, work):
@@ -18,23 +32,44 @@ def rehearse(builds, work):
     assembly = work / "assembly"
     assembly.mkdir()
     digest = rc.assemble(builds, assembly, revision, None)
-    key = work / "disposable"
-    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "rehearsal",
-                    "-f", key], check=True)
-    signers = work / "allowed"
-    signers.write_text("release " + key.with_suffix(".pub").read_text())
-    rc.sign(assembly / "assets", key, signers)
-    key.unlink()
+    with tempfile.TemporaryDirectory() as directory:
+        consumer = Path(directory)
+        for name in ("trusted", "substitute"):
+            key = work / name
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "rehearsal",
+                            "-f", key], check=True)
+            public = key.with_suffix(".pub")
+            signers = work / "allowed"
+            signers.write_text(f"{rc.IDENTITY} " + public.read_text())
+            signed = assembly / name
+            signed.mkdir()
+            shutil.copyfile(assembly / "assets/SHA256SUMS", signed / "SHA256SUMS")
+            rc.sign(signed, key, signers)
+            key.unlink()
+            shutil.copyfile(signed / "SHA256SUMS.sig", consumer / f"{name}.sig")
+            if name == "trusted":
+                expected = fingerprint(public)
+                shutil.copyfile(public, consumer / "release.pub")
+        shutil.copytree(assembly / "assets", consumer / "assets")
+        # Simulate the independently delivered pin on stdin. No private
+        # key, signer-generated allowlist or signer workspace is an input.
+        subprocess.run([sys.executable, "-B", Path(__file__).resolve(), "--consume", revision, digest],
+                       cwd=consumer, input=expected, text=True, check=True)
 
-    # A separate consumer has only public trust data and the copied files.
-    assets = work / "consumer"
-    shutil.copytree(assembly / "assets", assets)
+
+def consume(work, revision, digest, expected):
+    signers = work / "allowed"
+    trust(work / "release.pub", expected, signers)
+    assets = work / "assets"
     manifest = (assets / "SHA256SUMS").read_bytes()
-    verify = ["ssh-keygen", "-Y", "verify", "-f", signers, "-I", "release", "-n", rc.NAMESPACE,
-              "-s", assets / "SHA256SUMS.sig"]
+    verify = rc.verify_command(signers, work / "trusted.sig")
     subprocess.run(verify, input=manifest, check=True)
-    rejected = subprocess.run(verify, input=manifest + b"changed", capture_output=True)
-    rc.require(rejected.returncode != 0, "modified manifest accepted")
+    for command, data, reason in [
+            (verify, manifest + b"changed", "modified manifest"),
+            (rc.verify_command(signers, work / "substitute.sig"), manifest, "substitute signer")]:
+        result = subprocess.run(command, input=data, capture_output=True)
+        rc.require(result.returncode != 0, reason + " accepted")
+        print("Rejected", reason)
     subprocess.run(["sha256sum", "--strict", "--check", "SHA256SUMS"], cwd=assets, check=True)
     for name, expected in {"VERSION": rc.VERSION, "REVISION": revision,
                            "IMAGE": f"{rc.REGISTRY}@{digest}"}.items():
@@ -55,5 +90,10 @@ def rehearse(builds, work):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as directory:
-        rehearse(rc.ROOT / "target/delivery", Path(directory))
+    if len(sys.argv) == 4 and sys.argv[1] == "--consume":
+        consume(Path.cwd(), sys.argv[2], sys.argv[3], sys.stdin.read().strip())
+    elif len(sys.argv) == 1:
+        with tempfile.TemporaryDirectory() as directory:
+            rehearse(rc.ROOT / "target/delivery", Path(directory))
+    else:
+        raise SystemExit("Run without arguments for the offline rehearsal.")

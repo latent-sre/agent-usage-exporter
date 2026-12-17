@@ -1,6 +1,6 @@
 {
   "openapi": "3.1.0",
-  "info": {"title": "Private agent usage reports", "version": "0.2.0-rc.1"},
+  "info": {"title": "Private agent usage reports", "version": "0.2.0-dev"},
   "servers": [{"url": "http://127.0.0.1:9109"}],
   "security": [{"reportToken": []}],
   "paths": {

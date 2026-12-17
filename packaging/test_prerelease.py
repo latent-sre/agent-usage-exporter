@@ -9,6 +9,8 @@ import unittest
 from unittest.mock import patch
 
 import prerelease as rc
+import rehearse
+import prepare_candidate
 
 
 def tag_build(tag):
@@ -337,6 +339,18 @@ class Candidate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "checksum"):
                 rc.verify_files(d, "amd64", "revision", run)
 
+    def test_candidate_requires_complete_content_before_any_version_edit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for path in prepare_candidate.INPUTS:
+                dest = root / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text((rc.ROOT / path).read_text().replace("0.2.0-rc.1", "0.2.0-dev"))
+            before = (root / "Cargo.toml").read_bytes()
+            with self.assertRaisesRegex(ValueError, "missing candidate"):
+                prepare_candidate.prepare(root, apply=True)
+            self.assertEqual(before, (root / "Cargo.toml").read_bytes())
+
     def test_signature_requires_exact_manifest_and_trusted_key(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
@@ -349,10 +363,18 @@ class Candidate(unittest.TestCase):
             (d / "demo").write_bytes(b"fixture")
             data.write_text(f"{rc.sha(b'fixture')}  demo\n")
             rc.sign(d, d / "test", signers)
+            fingerprint = rehearse.fingerprint(d / "test.pub")
+            rehearse.trust(d / "test.pub", fingerprint, d / "accepted")
+            with self.assertRaisesRegex(ValueError, "fingerprint"):
+                rehearse.trust(d / "other.pub", fingerprint, d / "rejected")
+            self.assertFalse((d / "rejected").exists())
+            with (d / "test.pub").open("a") as f:
+                f.write((d / "other.pub").read_text())
+            with self.assertRaises(ValueError):
+                rehearse.trust(d / "test.pub", fingerprint, d / "multi")
             for key, content in [("other", data.read_bytes()), ("test", b"modified")]:
                 signers.write_text("release " + (d / (key + ".pub")).read_text())
-                result = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", signers, "-I", "release",
-                                         "-n", rc.NAMESPACE, "-s", d / "SHA256SUMS.sig"],
+                result = subprocess.run(rc.verify_command(signers, d / "SHA256SUMS.sig"),
                                         input=content, capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
 
