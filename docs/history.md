@@ -94,6 +94,8 @@ billing = "subscription"
 
 Run `report --assignments current.toml` and preview a reassignment with `report --assignments candidate.toml` in the same scope. Compare `assigned_events`, `by_account`, `by_billing` and the global total. Keep the desired file to reproduce the view. The file limit is 64 KiB. Use an opaque 1–32 character alias with ASCII letters, digits, underscores and hyphens. Omit billing when unknown or select `subscription`, `api`, `credits` or `local` only with independent evidence for the event. Only active matching references in this report contribute. This changes the grouping for that event across revisions. It never changes its storage scope, sync destination or live measurements. The API and CSV reject private overrides. The 50-sample explanation limit still applies.
 
+In JSON, `by_provider.missing` counts tokens without route evidence. Live collection omits these from its provider breakdown. An explicit unrecognized route or contradictory pair is `unknown`. Missing metadata can be filled by a repeated header or a copy. Quantity corrections cannot settle a conflicting service. Since arbitrary route names are discarded, a later allowlist addition requires fresh replay in a separate store to recover the service.
+
 Upgrade peers before writing provider evidence. Earlier Codex checkpoints can lack session metadata. Reassess original sessions in a separate empty ledger. Replaying copies that differ only by service leaves valid usage intact and groups contradictory evidence under unknown. Keep the old ledger and key for rollback.
 
 ## Shared durability

@@ -153,6 +153,15 @@ pub enum Service {
     Unknown,
 }
 impl Service {
+    // Missing metadata can be filled in. Explicit incompatible evidence is sticky.
+    pub fn merge(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (None, p) | (p, None) => p,
+            (a, b) if a == b => a,
+            _ => Some(Self::Unknown),
+        }
+    }
+
     pub fn parse(value: Option<&str>) -> Self {
         match value {
             Some("openai") => Self::Openai,
@@ -565,9 +574,7 @@ impl Context {
                         start: (!fork_evidence).then(|| key(secret, &[b"session-start", &session])),
                     });
                 }
-                if self.provider != provider {
-                    self.provider = Some(Service::Unknown);
-                }
+                self.provider = Service::merge(self.provider, provider);
                 self.fork |= unresolved
                     || self.child_after != child_after
                     || self.subagent_start != p.subagent_history_start_ordinal;

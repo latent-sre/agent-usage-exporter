@@ -525,6 +525,11 @@ impl Writer<'_> {
                     let mut canonical = fact.clone();
                     canonical.project.clone_from(&prior.project);
                     canonical.task.clone_from(&prior.task);
+                    if revision > 1 && !canonical.deleted && deleted == 0 {
+                        // A quantity correction cannot settle a route dispute.
+                        canonical.provider =
+                            crate::provider::Service::merge(prior.provider, canonical.provider);
+                    }
                     if revision > rev && deleted == 0 && canonical.span.is_some() {
                         // Bind the peer's existing reservations to a correction.
                         // Never infer a reservation from a rejected observation.

@@ -177,11 +177,7 @@ pub(super) fn merge_replay(known: &Fact, incoming: &Fact) -> Option<Fact> {
     let mut merged = incoming.clone();
     // Route evidence is independent of quantity. An older copy may lack
     // the field. Contradictory routes stay unknown across future retries.
-    let route = match (known.provider, incoming.provider) {
-        (None, p) | (p, None) => p,
-        (a, b) if a == b => a,
-        _ => Some(crate::provider::Service::Unknown),
-    };
+    let route = crate::provider::Service::merge(known.provider, incoming.provider);
     merged.provider = known.provider;
     merged.span.clone_from(&known.span);
     if &merged != known {

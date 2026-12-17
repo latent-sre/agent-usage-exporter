@@ -224,3 +224,21 @@ async fn routes_and_reassignment_keep_one_global_total() {
     assert_eq!(unknown["conflicts"], 0);
     assert_eq!(run(root, &[], &["verify"])["tokens"], 2240);
 }
+
+#[test]
+fn missing_route_has_its_own_group_and_invalid_assignments_are_private() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("source"), row("test", START, 80)).unwrap();
+    run(root, &[], &["import", "--claude", "source"]);
+    private(root, "mapping.toml", "[events.bad]\naccount=PRIVATE\n");
+    assert!(
+        !command(root, &[], &["report", "--assignments", "mapping.toml"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        run(root, &[], &["report"])["by_provider"],
+        json!({"missing":1080})
+    );
+}
