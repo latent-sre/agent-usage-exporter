@@ -40,14 +40,14 @@ impl RetireSource {
             attribution_bounds(self.since.as_deref(), self.until.as_deref())?;
         // The original path may be gone. Derive only its keyed identity.
         let mut store = self.storage.connect(false, false).await?;
-        let source = Source::new(*agent, path.clone(), alias, &store.secret);
+        let (_, source) = reader::source_keys(*agent, path, alias, &store.secret);
         let id = within_bounds(
             &store.secret,
             input_key(
                 &store.secret,
                 &store.installation,
                 &self.storage.profile,
-                &source.id(),
+                &source,
             ),
             start,
             end,

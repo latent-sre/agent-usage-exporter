@@ -46,6 +46,9 @@ assert sum(json.loads(out)["accepted"] for out in results) == 1
 assert sum(json.loads(out)["repeats"] for out in results) == 11
 PY
 AUE_TEST_POSTGRES_FILE="$work/url" cargo test --locked --test history -- --ignored
+# Inspect normalized facts, revisions, receipts and checkpoints without
+# echoing any record or writing a database dump to the job log.
+pg_dump --data-only --table='aue_*' | python3 -c 'import sys; assert b"PRIVATE" not in sys.stdin.buffer.read()'
 "$exporter" import "${options[@]}" --claude "$work/input"
 psql -X -v ON_ERROR_STOP=1 -c 'UPDATE aue_protocol SET version=0'
 if "$exporter" sync "${options[@]}"; then

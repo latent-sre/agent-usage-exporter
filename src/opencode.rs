@@ -444,7 +444,16 @@ fn decode(row: &SqliteRow, secret: &Key, batch: &mut Batch) -> Result<Option<Eve
         }
         _ => {}
     }
-    type Fields = (i64, Option<String>, Option<String>, u32, u32, u32, u32, u32);
+    type Fields = (
+        i64,
+        Option<serde_json::Value>,
+        Option<String>,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+    );
     let Some((id, (done, provider, model, input, output, reasoning, read, write))) =
         id.zip(data.and_then(|s| serde_json::from_str::<Fields>(s).ok()))
     else {
@@ -465,7 +474,7 @@ fn decode(row: &SqliteRow, secret: &Key, batch: &mut Batch) -> Result<Option<Eve
         evidence,
         done,
         usage: Usage {
-            provider: Some(Service::parse(provider.as_deref())),
+            provider: provider.map(|v| Service::parse(v.as_str())),
             id: key(secret, &[b"opencode-message", id.as_bytes()]),
             model: Model::parse(model.as_deref()),
             time: Some(done / 1000),

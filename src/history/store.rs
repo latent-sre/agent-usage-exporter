@@ -50,15 +50,30 @@ pub struct Upgrade {
     apply: bool,
 }
 
-const SCHEMA: i64 = 2;
-async fn versions(db: &mut AnyConnection) -> Result<(i64, i64)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Versions {
+    schema: i64,
+    protocol: i64,
+}
+const LEGACY: Versions = Versions {
+    schema: 1,
+    protocol: 1,
+};
+const CURRENT: Versions = Versions {
+    schema: 2,
+    protocol: changes::DELIVERY_PROTOCOL,
+};
+async fn versions(db: &mut AnyConnection) -> Result<Versions> {
     let rows: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT s.version,p.version FROM aue_schema s CROSS JOIN aue_protocol p LIMIT 2",
     )
     .fetch_all(db)
     .await?;
     match rows.as_slice() {
-        [pair] => Ok(*pair),
+        [(schema, protocol)] => Ok(Versions {
+            schema: *schema,
+            protocol: *protocol,
+        }),
         _ => Err("invalid store markers".into()),
     }
 }
@@ -78,29 +93,43 @@ impl Upgrade {
         };
         let mut tx = db.begin().await?;
         let current = versions(&mut tx).await?;
-        let target = (SCHEMA, changes::CONTRACT);
-        if current != target && current != (1, 1) {
+        if current != CURRENT && current != LEGACY {
             return Err("incompatible store".into());
         }
-        let changed = self.apply && current != target;
+        let changed = self.apply && current != CURRENT;
         if changed {
             // Existing payloads, digests and receipts remain byte-identical.
-            for sql in [
-                "UPDATE aue_schema SET version=2 WHERE version=1",
-                "UPDATE aue_protocol SET version=2 WHERE version=1",
+            for (sql, old, new) in [
+                (
+                    "UPDATE aue_schema SET version=$1 WHERE version=$2",
+                    LEGACY.schema,
+                    CURRENT.schema,
+                ),
+                (
+                    "UPDATE aue_protocol SET version=$1 WHERE version=$2",
+                    LEGACY.protocol,
+                    CURRENT.protocol,
+                ),
             ] {
-                if sqlx::query(sql).execute(&mut *tx).await?.rows_affected() != 1 {
+                if sqlx::query(sql)
+                    .bind(new)
+                    .bind(old)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected()
+                    != 1
+                {
                     return Err("store changed during upgrade".into());
                 }
             }
-            if versions(&mut tx).await? != target {
+            if versions(&mut tx).await? != CURRENT {
                 return Err("unexpected versions".into());
             }
         }
         tx.commit().await?;
         println!(
             "{}",
-            serde_json::json!({"current":current.0, "target":SCHEMA, "changed":changed})
+            serde_json::json!({"current":current.schema, "target":CURRENT.schema, "changed":changed})
         );
         Ok(())
     }
@@ -259,7 +288,7 @@ impl Storage {
             .fetch_one(&mut *tx)
             .await?
                 > 0
-                && versions(&mut tx).await? != (SCHEMA, changes::CONTRACT)
+                && versions(&mut tx).await? != CURRENT
             {
                 return Err("incompatible store".into());
             }
@@ -269,7 +298,7 @@ impl Storage {
                     .await?;
             }
         }
-        if versions(&mut tx).await? != (SCHEMA, changes::CONTRACT) {
+        if versions(&mut tx).await? != CURRENT {
             return Err("incompatible store".into());
         }
         if write {
@@ -457,6 +486,10 @@ impl Writer<'_> {
         }
         let mut payload = serde_json::to_string(fact)?;
         let mut digest = fingerprint(self.secret, id, revision, &payload);
+        enum Enrichment {
+            Route,
+            Interval(Box<Span>),
+        }
         let mut enrichment = None;
         let now = crate::now() as i64;
         let db = &mut *self.tx;
@@ -555,7 +588,10 @@ impl Writer<'_> {
                         && let Some(merged) = intervals::merge_replay(&prior, &canonical, revision)
                     {
                         canonical = merged;
-                        enrichment = Some(canonical.span.clone());
+                        enrichment = Some(match canonical.span.clone() {
+                            Some(span) => Enrichment::Interval(Box::new(span)),
+                            None => Enrichment::Route,
+                        });
                     } else if revision == rev
                         && rev > 1
                         && let (Some(old), Some(new)) = (&prior.span, &mut canonical.span)
@@ -605,10 +641,10 @@ impl Writer<'_> {
             // The insert above retained the new evidence without replacing
             // the existing revision. Check both neighbors before selecting it.
             let conflict = match span {
-                Some(span) => {
+                Enrichment::Interval(span) => {
                     intervals::conflicts(db, self.scope, id, span, Check::Admission).await?
                 }
-                None => false,
+                Enrichment::Route => false,
             };
             sqlx::query("UPDATE aue_events SET digest=$1,payload=$2,conflicted=$3 WHERE scope=$4 AND event_id=$5")
                 .bind(&digest).bind(&payload).bind(i64::from(conflict))

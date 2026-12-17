@@ -165,9 +165,6 @@ async fn main() -> ExitCode {
 }
 async fn run(command: Command) -> std::result::Result<(), &'static str> {
     let mut args = match command {
-        Command::RetireSource(args) => {
-            return args.run().await.map_err(|_| "Check the original scope, exact source selection, complete scan and retirement preview.");
-        }
         Command::Correct(args) => {
             return args.run().await.map_err(|_| {
                 "Check event reference, current revision and correction."
@@ -195,6 +192,9 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             return args.run().await.map_err(|_| {
                 "Migration incomplete. Keep the original writer and compare the selected scopes before retrying."
             });
+        }
+        Command::RetireSource(args) => {
+            return args.run().await.map_err(|_| "Check the original scope, exact source selection, complete scan and retirement preview.");
         }
         Command::Retention(args) => {
             return args.run().await.map_err(|_| {

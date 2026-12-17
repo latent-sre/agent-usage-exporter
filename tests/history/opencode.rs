@@ -325,7 +325,28 @@ async fn replay_db(root: &Path, store: &[&str]) {
 async fn history_replay() {
     let tmp = tempdir().unwrap();
     replay_db(tmp.path(), &[]).await;
-    for entry in fs::read_dir(tmp.path().join("history")).unwrap() {
+    let root = tmp.path();
+    let before = run(root, &[], &["verify"]);
+    assert_eq!(run(root, &[], &["backup", "--to", "saved"]), before);
+    assert_eq!(
+        run(
+            root,
+            &["--history-dir", "saved"],
+            &["restore", "--to", "restored"]
+        ),
+        before
+    );
+    assert_eq!(
+        run(root, &["--history-dir", "restored"], &["verify"]),
+        before
+    );
+    for dir in ["history", "saved", "restored"] {
+        check_private(&root.join(dir));
+    }
+}
+
+fn check_private(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
         assert!(
             !fs::read(entry.unwrap().path())
                 .unwrap()
@@ -358,13 +379,57 @@ async fn shared_replay() {
         }
         replay_db(root, &store).await;
         if hybrid {
+            check_private(&root.join("history"));
             assert_eq!(run(root, &store, &["sync"])["acknowledged"], 4);
             assert_eq!(run(root, &store, &["sync"])["acknowledged"], 0);
             store.pop();
         }
         store[7] = "b";
         assert_eq!(run(root, &store, IMPORT)["accepted"], 0);
-        assert_eq!(run(root, &store, &["verify"])["tokens"], 3250);
+        let before = run(root, &store, &["verify"]);
+        assert_eq!(before["tokens"], 3250);
+        store.extend(["--history-dir", "migrated"]);
+        for direction in ["sqlite", "postgres"] {
+            let result = run(root, &store, &["migrate", "--to", direction, "--apply"]);
+            assert_eq!(result["matched"], true);
+            assert_eq!(result["destination"]["tokens"], 3250);
+        }
+        check_private(&root.join("migrated"));
+        assert_eq!(run(root, &store, &["verify"]), before);
+    }
+}
+
+#[tokio::test]
+async fn empty_ids_cannot_credit_and_account_windows_stay_separate() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut db = database(&root.join("PRIVATE.db")).await;
+    for (id, end) in [
+        ("", 3000),
+        (" \t", 3000),
+        ("before", 2999),
+        ("start", 3000),
+        ("last", 3999),
+        ("end", 4000),
+    ] {
+        row_in(&mut db, id, "other", 2100, "openai", Some(end)).await;
+    }
+    for (account, from, to, accepted) in [("a", "03", "04", 2), ("b", "04", "05", 1)] {
+        let store = ["--account", account];
+        let args = [
+            "import",
+            "--opencode-db",
+            "PRIVATE.db",
+            "--since",
+            &format!("1970-01-01T00:00:{from}Z"),
+            "--until",
+            &format!("1970-01-01T00:00:{to}Z"),
+        ];
+        let result = run(root, &store, &args);
+        assert_eq!(result["accepted"], accepted);
+        assert_eq!(result["invalid"], 2);
+        assert_eq!(run(root, &store, &args)["accepted"], 0);
+        assert_eq!(run(root, &store, &["verify"])["tokens"], 1080 * accepted);
     }
 }
 
@@ -457,6 +522,8 @@ async fn routes_and_reassignment_keep_one_global_total() {
         assert_eq!(grouped["by_account"]["unknown"], 2160);
         assert_eq!(grouped["by_billing"]["subscription"], 80);
         assert_eq!(grouped["by_provider"], report["by_provider"]);
+        assert_eq!(grouped["by_model"], report["by_model"]);
+        assert_eq!(grouped["groups"], report["groups"]);
         assert_eq!(grouped["total"]["tokens"], 2240);
         assert_eq!(run(root, &[], &["verify"]), before);
     }
@@ -544,4 +611,74 @@ async fn corrected_replicas_disagree_only_about_service() {
         run(root, &fleet, &["report"])["by_provider"],
         json!({"unknown":1090})
     );
+}
+
+#[tokio::test]
+async fn absent_opencode_service_is_missing_and_conflicting_assignments_cannot_claim_it() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let mut db = database(&root.join("PRIVATE.db")).await;
+    row_in(&mut db, "anon", "other", 2000, "openai", Some(3000)).await;
+    sqlx::query("UPDATE session_message SET data=json_remove(data,'$.model.providerID')")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    for scope in [&[][..], &["--account", "account_a"][..]] {
+        run(root, scope, IMPORT);
+        let original = run(root, scope, &["explain"]);
+        assert_eq!(original["by_provider"], json!({"missing":1080}));
+        let id = original["sample"][0]["event"].as_str().unwrap();
+        private(
+            root,
+            "old",
+            &format!("[events.{id}]\naccount='account_a'\nbilling='api'\n"),
+        );
+        private(
+            root,
+            "new",
+            &format!(
+                "[events.{id}]\naccount='account_b'\nbilling='credits'\nevidence='observed'\nfrom=3\nuntil=4\n[events.{}]\naccount='typo'\n",
+                "a".repeat(64)
+            ),
+        );
+        let result = run(
+            root,
+            scope,
+            &[
+                "report",
+                "--assignments",
+                "old",
+                "--preview-assignments",
+                "new",
+            ],
+        );
+        let preview = &result["assignment_preview"];
+        assert_eq!(preview["unmatched"], 1);
+        if scope.is_empty() {
+            assert_eq!(
+                preview["account_delta"],
+                json!({"account_a":-1080,"account_b":1080})
+            );
+            assert_eq!(
+                preview["billing_delta"],
+                json!({"api":-1080,"credits":1080})
+            );
+            assert_eq!(preview["assigned"], 1);
+        } else {
+            assert_eq!(preview["conflicts"], 1);
+            assert_eq!(preview["assigned"], 0);
+            assert_eq!(preview["account_delta"]["unknown"], 1080);
+        }
+        assert_eq!(result["by_model"], original["by_model"]);
+        assert_eq!(result["by_provider"], original["by_provider"]);
+        assert_eq!(result["groups"], original["groups"]);
+        private(
+            root,
+            "expired",
+            &format!("[events.{id}]\naccount='old'\nfrom=1\nuntil=3\n"),
+        );
+        let expired = run(root, scope, &["report", "--assignments", "expired"]);
+        assert_eq!(expired["assigned_events"], 0);
+        assert_eq!(expired["assignment_issues"]["outside_interval"], 1);
+    }
 }

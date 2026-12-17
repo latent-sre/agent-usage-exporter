@@ -335,6 +335,17 @@ claude = ["claude"]
             time_created INTEGER,time_updated INTEGER,data TEXT);
           INSERT INTO session_v2 VALUES ('child',2000,'PRIVATE'),('other',1000,NULL);
         """)
+        config.write_text(f"""opencode_db = "PRIVATE.db"
+port = {scrape}
+prices = "prices.toml"
+scrape_token_file = "scrape-token"
+otlp_http = {http}
+otlp_grpc = {grpc}
+poll_ms = 100
+export_ms = 500
+[sources]
+codex = "codex"
+""")
         with prices.open("a") as out:
             out.write("""
 [[rates]]
@@ -344,17 +355,6 @@ model = "gpt-5"
 from = 0
 until = 4102444800
 nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, reasoning = 10000 }
-""")
-        config.write_text(f"""prices = "prices.toml"
-opencode_db = "PRIVATE.db"
-port = {scrape}
-scrape_token_file = "scrape-token"
-otlp_http = {http}
-otlp_grpc = {grpc}
-poll_ms = 100
-export_ms = 500
-[sources]
-codex = "codex"
 """)
     initial = (args.upgrade_from or args.binary).resolve()
     start("exporter.log", str(initial), "serve", "--config", "exporter.toml")
@@ -463,6 +463,9 @@ codex = "codex"
         # every sink. A new step would expose any history added to live usage.
         def history(*command):
             return json.loads(subprocess.check_output([initial, *command], cwd=work))
+        if args.shared_history:
+            from shared_history import replay
+            replay(work, history)
         for accepted in (3, 0):
             summary = history("import", "--opencode-db", "PRIVATE.db", "--codex", "codex")
             assert summary["accepted"] == accepted
@@ -794,6 +797,8 @@ if __name__ == "__main__":
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--native", nargs="?", const="claude", choices=["claude", "codex"])
     parser.add_argument("--hold", action="store_true")
+    parser.add_argument("--shared-history", action="store_true",
+                        help="also replay the OpenCode fixture into disposable PostgreSQL and hybrid stores")
     parser.add_argument("--opencode", action="store_true",
                         help="exercise two OpenCode providers with the same model alongside Codex")
     parser.add_argument("--recovery", action="store_true",
@@ -807,6 +812,8 @@ if __name__ == "__main__":
         parser.error("--upgrade-from requires --recovery")
     if args.recovery and (args.native or args.headless or args.hold):
         parser.error("--recovery requires the automated file test")
+    if args.shared_history and not args.opencode:
+        parser.error("--shared-history requires --opencode")
     with tempfile.TemporaryDirectory() as directory:
         processes = []
         try:

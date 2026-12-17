@@ -14,9 +14,9 @@ pub struct Report {
     /// Private per-event account and billing assignments for JSON reports.
     #[arg(long)]
     assignments: Option<PathBuf>,
-    /// Owner-only USD statement for the same configured account and calendar interval.
-    #[arg(long)]
-    statement: Option<PathBuf>,
+    /// Show signed token deltas for a candidate assignment file without applying it.
+    #[arg(long, requires = "assignments")]
+    preview_assignments: Option<PathBuf>,
     /// Optional private offline price file.
     #[arg(long)]
     prices: Option<PathBuf>,
@@ -34,6 +34,9 @@ pub struct Report {
     daily: bool,
     #[arg(long, value_enum, default_value = "json")]
     format: Format,
+    /// Owner-only USD statement for the same configured account and calendar interval.
+    #[arg(long)]
+    statement: Option<PathBuf>,
     #[arg(long, requires = "postgres_file")]
     fleet: bool,
 }
@@ -147,8 +150,11 @@ impl Report {
         if self.assignments.is_some() && !matches!(self.format, Format::Json) {
             return Err("use JSON for assignments".into());
         }
-        let assignments = attribution::Assignments::load(self.assignments.as_deref())?;
-        let mut breakdown = attribution::Breakdown::default();
+        let mut breakdown = attribution::Breakdown::new(
+            self.storage.account.as_deref(),
+            self.assignments.as_deref(),
+            self.preview_assignments.as_deref(),
+        )?;
         let prices = crate::prices::Book::load(self.prices.as_deref())?;
         let zone = TimeZone::get(&self.zone)?;
         let today = Timestamp::now().to_zoned_datetime(zone.clone()).date();
@@ -268,7 +274,7 @@ impl Report {
                     .or_default()
                     .add(&fact, rate)?;
                 total.add(&fact, rate)?;
-                breakdown.add(&after, &fact, &assignments, self.storage.account.is_some())?;
+                breakdown.add(&after, &fact)?;
             }
         }
         let (scanned,invalid,ambiguous,repeats,baselines,last_import):(i64,i64,i64,i64,i64,i64)=sqlx::query_as(
@@ -404,9 +410,12 @@ impl Report {
                     "groups":rows,
                     "by_provider":breakdown.provider,
                     "by_model":breakdown.model,
-                    "by_billing":breakdown.billing,
-                    "by_account":breakdown.account,
-                    "assigned_events":breakdown.assigned,
+                    "by_billing":breakdown.current().billing,
+                    "by_account":breakdown.current().account,
+                    "assigned_events":breakdown.current().assigned,
+                    "assignment_evidence_tokens":breakdown.current().evidence,
+                    "assignment_issues":breakdown.current().diagnostics(),
+                    "assignment_preview":breakdown.preview(),
                     "unknown_time":unknown_time,
                     "excluded_undated":bounded,
                     "conflicts":conflicts,

@@ -215,53 +215,35 @@ struct Summary {
     outside_window: u64,
 }
 
-fn attribution_bounds(since: Option<&str>, until: Option<&str>) -> Result<(i64, i64, bool)> {
-    let bound = |s: &str| -> Result<i64> {
-        if s.len() == 10 {
-            return Ok(s
-                .parse::<jiff::civil::Date>()?
-                .at(0, 0, 0, 0)
-                .in_tz("UTC")?
-                .timestamp()
-                .as_second());
-        }
-        let instant = s.parse::<jiff::Timestamp>()?;
-        if instant.subsec_nanosecond() != 0 {
-            return Err("attribution bounds require whole seconds".into());
-        }
-        Ok(instant.as_second())
-    };
-    let start = since.map(bound).transpose()?.unwrap_or(i64::MIN);
-    let end = until.map(bound).transpose()?.unwrap_or(i64::MAX);
-    if start >= end {
-        return Err("invalid attribution period".into());
-    }
-    let bounded = since.is_some() || until.is_some();
-
-    Ok((start, end, bounded))
+enum InputReader {
+    Messages(crate::opencode::History, Key),
+    Lines(Box<Source>),
 }
-
-fn within_bounds(secret: &Key, id: Key, start: i64, end: i64, bounded: bool) -> String {
-    if bounded {
-        hex(key(
-            secret,
-            &[
-                b"attribution",
-                &id,
-                &start.to_le_bytes(),
-                &end.to_le_bytes(),
-            ],
-        ))
-    } else {
-        hex(id)
+impl InputReader {
+    fn id(&self) -> Key {
+        match self {
+            Self::Messages(_, id) => *id,
+            Self::Lines(source) => source.id(),
+        }
     }
-}
-
-fn input_key(secret: &Key, host: &str, profile: &str, source: &Key) -> Key {
-    key(
-        secret,
-        &[b"file", host.as_bytes(), profile.as_bytes(), source],
-    )
+    fn resume(&mut self, cursor: reader::Cursor) {
+        if let Self::Lines(source) = self {
+            source.resume(cursor);
+        }
+    }
+    async fn page(&mut self, secret: &Key) -> Result<(reader::Cursor, reader::Batch, bool)> {
+        match self {
+            Self::Messages(database, _) => {
+                let (batch, done) = database.page(secret).await?;
+                // Keep the legacy flattened checkpoint shape. A snapshot
+                // has no durable offset and always reopens from row one.
+                Ok((reader::Cursor::default(), batch, done))
+            }
+            Self::Lines(source) => Ok(tokio::task::block_in_place(|| {
+                source.read(secret, reader::ReadMode::History)
+            })?),
+        }
+    }
 }
 
 impl Import {
@@ -309,15 +291,15 @@ impl Import {
         };
         let project = alias(b"project", &self.project);
         let task = alias(b"task", &self.task);
+        // Capture before opening a snapshot, never at the end of a long pass.
+        let scan_started = Some(i64::try_from(crate::now())?);
         for (agent, path, scope) in paths {
-            // Capture before opening a snapshot, never at the end of a long pass.
-            let scan_started = Some(i64::try_from(crate::now())?);
-            let mut database = if agent == Agent::Opencode {
-                Some(crate::opencode::History::open(&path).await?)
+            let mut source = if agent == Agent::Opencode {
+                let (_, id) = reader::source_keys(agent, &path, &scope, &secret);
+                InputReader::Messages(crate::opencode::History::open(&path).await?, id)
             } else {
-                None
+                InputReader::Lines(Box::new(Source::new(agent, path, &scope, &secret)))
             };
-            let mut source = Source::new(agent, path, &scope, &secret);
             let host = store.as_ref().map_or("", |s| s.installation.as_str());
             let within = |id| within_bounds(&secret, id, start, end, bounded);
             let id = within(input_key(
@@ -361,6 +343,7 @@ impl Import {
                     None => None,
                 };
                 if let Some(w) = &mut writer
+                    && let InputReader::Lines(source) = &mut source
                     && let Some(session) = source.context().session
                 {
                     let saved: Option<String> = sqlx::query_scalar(
@@ -376,12 +359,8 @@ impl Import {
                             .resume_history(serde_json::from_str(&saved)?);
                     }
                 }
-                let (cursor, mut batch, done) = if let Some(db) = &mut database {
-                    let (batch, done) = db.page(&secret).await?;
-                    (reader::Cursor::default(), batch, done)
-                } else {
-                    tokio::task::block_in_place(|| source.read(&secret, reader::ReadMode::History))?
-                };
+                let (cursor, mut batch, done) = source.page(&secret).await?;
+                let invalid = batch.invalid + batch.huge;
                 // A missing source row is not evidence of settlement. Only
                 // an identified completion or a matching ledger credit can
                 // resolve an earlier observation. Never retain raw IDs.
@@ -407,7 +386,6 @@ impl Import {
                         pending.starts.remove(&hex(usage.id));
                     }
                 }
-                let invalid = batch.invalid + batch.huge;
                 let mut ambiguous: u64 = batch.exclusions.values().sum();
                 let baselines = batch.baselines;
                 summary.rows += batch.rows;
@@ -418,7 +396,10 @@ impl Import {
                 let ignored = batch.rows.saturating_sub(
                     batch.usage.len() as u64 + ambiguous + invalid + baselines + batch.duplicates,
                 );
-                let non_usage = ignored - batch.inherited - batch.unfinished;
+                let non_usage = ignored
+                    .checked_sub(batch.inherited)
+                    .and_then(|n| n.checked_sub(batch.unfinished))
+                    .ok_or("inconsistent exclusion counts")?;
                 summary.ignored += non_usage;
                 summary.inherited += batch.inherited;
                 summary.unfinished += batch.unfinished;
@@ -564,4 +545,53 @@ impl Import {
         }
         Ok(summary)
     }
+}
+
+fn attribution_bounds(since: Option<&str>, until: Option<&str>) -> Result<(i64, i64, bool)> {
+    let bound = |s: &str| -> Result<i64> {
+        if s.len() == 10 {
+            return Ok(s
+                .parse::<jiff::civil::Date>()?
+                .at(0, 0, 0, 0)
+                .in_tz("UTC")?
+                .timestamp()
+                .as_second());
+        }
+        let instant = s.parse::<jiff::Timestamp>()?;
+        if instant.subsec_nanosecond() != 0 {
+            return Err("attribution bounds require whole seconds".into());
+        }
+        Ok(instant.as_second())
+    };
+    let start = since.map(bound).transpose()?.unwrap_or(i64::MIN);
+    let end = until.map(bound).transpose()?.unwrap_or(i64::MAX);
+    if start >= end {
+        return Err("invalid attribution period".into());
+    }
+    let bounded = since.is_some() || until.is_some();
+
+    Ok((start, end, bounded))
+}
+
+fn within_bounds(secret: &Key, id: Key, start: i64, end: i64, bounded: bool) -> String {
+    if bounded {
+        hex(key(
+            secret,
+            &[
+                b"attribution",
+                &id,
+                &start.to_le_bytes(),
+                &end.to_le_bytes(),
+            ],
+        ))
+    } else {
+        hex(id)
+    }
+}
+
+fn input_key(secret: &Key, host: &str, profile: &str, source: &Key) -> Key {
+    key(
+        secret,
+        &[b"file", host.as_bytes(), profile.as_bytes(), source],
+    )
 }

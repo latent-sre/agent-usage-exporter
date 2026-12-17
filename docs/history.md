@@ -57,7 +57,7 @@ agent-usage-exporter explain --daily
 agent-usage-exporter verify
 ```
 
-Each invocation reads one [committed snapshot](https://www.sqlite.org/isolation.html) in 128-row pages. This deliberately revisits earlier assistant rows because a message can finish in place without advancing its update time. A long import can delay WAL cleanup. Use a consistent SQLite backup for large busy databases. Changes after the snapshot wait for the next import. Rerun after a failed page. Previously committed pages are safe to repeat.
+Each invocation reads one [committed snapshot](https://www.sqlite.org/isolation.html) using the [live page size](preview.md#opencode-live-input). This deliberately revisits earlier assistant rows because a message can finish in place without advancing its update time. A long import can delay WAL cleanup. Use a consistent SQLite backup for large busy databases. Changes after the snapshot wait for the next import. Rerun after a failed page. Previously committed pages are safe to repeat.
 
 Scan counts candidates without writing. Import uses the same completion and [fork rules](metrics.md#implemented-coverage-with-synthetic-fixtures) as live collection. The keyed message ID survives a database copy within one scope. The date and account bounds use completion time, rounded down to seconds. Upstream statistics can group by creation time instead. Look for `inherited`, `unfinished`, `invalid` and `outside_window` in the summary. An unchanged replay returns zero accepted events and repeats each eligible row. Lifetime diagnostics count examinations, including repeated exclusions. Use per-run accepted counts or report totals to measure usage. An equal-revision quantity disagreement excludes the event pending [review](#scope-and-corrections). Missing source rows never authorize deletion.
 
@@ -84,19 +84,22 @@ For this example the original time bucket now holds 1,090. A stale revision cann
 
 ## Report-time assignments
 
-JSON reports include separate token totals by model, provider, billing method and account. Each view partitions the same usage. Missing evidence appears under `unknown`. A selected account scope appears as `configured`. To associate an event with a private alias, take its 64-character reference from `explain` and create an owner-only TOML file. Replace the example reference.
+JSON reports group the same tokens by model, [service](metrics.md#token-consumption), billing method and account. Absent route evidence appears under `by_provider.missing`. For accounts and billing, missing evidence stays unknown. A scoped account is labeled configured. Use a 64-character reference from a private `explain` sample to assign one event in an owner-only TOML file.
 
-```toml
+~~~toml
 [events.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef]
 account = "work"
 billing = "subscription"
-```
+evidence = "observed"
+from = 1772323200
+until = 1775001600
+~~~
 
-Run `report --assignments current.toml` and preview a reassignment with `report --assignments candidate.toml` in the same scope. Compare `assigned_events`, `by_account`, `by_billing` and the global total. Keep the desired file to reproduce the view. The file limit is 64 KiB. Use an opaque 1–32 character alias with ASCII letters, digits, underscores and hyphens. Omit billing when unknown or select `subscription`, `api`, `credits` or `local` only with independent evidence for the event. Only active matching references in this report contribute. This changes the grouping for that event across revisions. It never changes its storage scope, sync destination or live measurements. The API and CSV reject private overrides. The 50-sample explanation limit still applies.
+Use an opaque 1–32 character account alias with ASCII letters, digits, underscores or hyphens. Select `subscription`, `api`, `credits` or `local` only with independent billing evidence. Files are limited to 64 KiB. [Evidence classes](accounting.md#account-attribution) are operator declarations. Configured is the default. Verified and configured apply to the referenced event across revisions unless restricted to a time range. Observed requires both Unix second bounds. The event timestamp must fall at or after the start and strictly before the end. Inferred evidence and disagreement with the configured account remain unresolved. No mapping changes the storage scope or identity of a request.
 
-In JSON, `by_provider.missing` counts tokens without route evidence. Live collection omits these from its provider breakdown. An explicit unrecognized route or contradictory pair is `unknown`. Missing metadata can be filled by a repeated header or a copy. Quantity corrections cannot settle a conflicting service. Since arbitrary route names are discarded, a later allowlist addition requires fresh replay in a separate store to recover the service.
+Run `report --assignments current.toml --preview-assignments candidate.toml`. The main groups use the current file. The preview gives signed token changes by account and billing method. Check unmatched references, conflicts and outside-interval entries in both the preview and `assignment_issues`. Unmatched includes references outside the selected report. Keep the desired file for future runs. CSV and the API reject both flags. The 50-sample explanation limit still applies.
 
-Upgrade peers before writing provider evidence. Earlier Codex checkpoints can lack session metadata. Reassess original sessions in a separate empty ledger. Replaying copies that differ only by service leaves valid usage intact and groups contradictory evidence under unknown. Keep the old ledger and key for rollback.
+[Upgrade history](#upgrading-history) before writing provider evidence. Since arbitrary route names are discarded, a later allowlist addition requires replaying originals in a separate store to recover the service.
 
 ## Shared durability
 
@@ -106,7 +109,7 @@ Direct mode takes `--postgres-file` with an owner-only PostgreSQL URL file, `--k
 
 Hybrid adds `--hybrid` and a dedicated local history directory per installation. Share the correlation key and account alias only across replicas of the same account. Keep each installation alias unique and stable. Explicitly select this mode on every command. Import and local reports work offline. Use `sync` with the same options to send normalized revisions in bounded batches of 128 by default. Inspect the local pending count. The default 100,000 pending revisions per scope can be changed with `--max-pending`. Hitting the ceiling rolls back the batch and cursor. Drain the queue or increase the limit before retrying. The limit counts revisions, so also monitor free disk space.
 
-The v1 receipt binds account, delivery identity, sequence and a keyed digest covering the event, revision and normalized payload. The delivery identity initially derives from the installation. A migration into SQLite generates a new private delivery identity for future receipts, leaving the installation and source identity unchanged. A retry after a lost acknowledgment cannot add a second credit. The local queue clears only after remote commit. A deletion must protect the intervals it carries. If an interval would overwrite another event's credit, the batch rolls back and stays pending. Check the two ledgers and reconcile overlapping observations before retrying. Do not delete queued rows to unblock delivery. `report --fleet` queries the shared projection. Local and shared totals overlap. History synchronization is explicit and does not include quota, source files or raw provider identities. Pending data is durable across process restarts. A remote restore can lose previously acknowledged data.
+The delivery receipt binds account, delivery identity, sequence and a keyed digest covering the event, revision and normalized payload. The delivery identity initially derives from the installation. A migration into SQLite generates a new private delivery identity for future receipts, leaving the installation and source identity unchanged. A retry after a lost acknowledgment cannot add a second credit. The local queue clears only after remote commit. A deletion must protect the intervals it carries. If an interval would overwrite another event's credit, the batch rolls back and stays pending. Check the two ledgers and reconcile overlapping observations before retrying. Do not delete queued rows to unblock delivery. `report --fleet` queries the shared projection. Local and shared totals overlap. History synchronization is explicit and does not include quota, source files or raw provider identities. Pending data is durable across process restarts. A remote restore can lose previously acknowledged data.
 
 ## Compatibility
 
