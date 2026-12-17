@@ -3,9 +3,9 @@
 ## Unreleased — v0.2
 
 - Add opt-in [OpenCode live collection](docs/preview.md#opencode-live-input) for one local SQLite database. Track completed assistant usage, exclude inherited fork messages and separate restart recovery from live activity.
-- Preserve the existing token labels and show the [provider breakdown](docs/metrics.md#token-consumption) in its own Grafana panel. OpenCode 2.5.1 verification used synthetic records. OpenCode quota and costs remain open.
+- Preserve the existing token labels and show the [provider breakdown](docs/metrics.md#token-consumption) in its own Grafana panel. OpenCode 2.5.1 verification used synthetic records. Check quota and prices independently.
 - [Upgrade history](docs/history.md#upgrading-history) to schema and protocol 2 before importing with v0.2. Back up all stores first. The v0.1 candidate refuses upgraded stores and rollback requires restoring those backups.
-- [Import OpenCode history](docs/history.md#opencode-snapshots) from an explicitly selected database. Reconcile copies, in-place completions and operator revisions across all three stores.
+- [Import OpenCode history](docs/history.md#opencode-snapshots) from an explicitly selected database. Reconcile copies, in-place completions and operator revisions across all three stores. Live collection and history both reject blank or whitespace-only message IDs.
 
 ## [0.1.0-rc.1](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.1.0-rc.1) (private prerelease, 2026-12-16)
 
