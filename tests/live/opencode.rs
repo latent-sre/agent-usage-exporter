@@ -424,6 +424,15 @@ async fn go_quota_has_three_independent_meters_and_no_assumed_month_length() {
         "--quota-ttl",
         "3",
     ];
+    async fn ready(server: &Server, status: u16) {
+        let url = server.1.replace("/metrics", "/readyz");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while client.get(&url).send().await.unwrap().status() != status {
+            assert!(Instant::now() < until, "expected readiness {status}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
     let server = Server::start(root, &args);
     let body=server.expect(&[UP_OC,
         r#"ai_quota_remaining_ratio{agent="opencode",bucket="go_rolling",scope="local",window="five_hour"} 0.7"#,
@@ -435,6 +444,7 @@ async fn go_quota_has_three_independent_meters_and_no_assumed_month_length() {
     );
     let expired=server.expect(&[UP_OC,r#"ai_quota_available{agent="opencode",bucket="go_weekly",scope="local",window="weekly"} 0"#]).await;
     assert!(!expired.contains("ai_quota_remaining_ratio{"));
+    ready(&server, 200).await;
     let now = || {
         time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
@@ -455,9 +465,25 @@ async fn go_quota_has_three_independent_meters_and_no_assumed_month_length() {
     assert_eq!(saved, fs::read_to_string(&file).unwrap());
     feed(response.clone(), true, &["--observed-at", &now()]);
     drop(server);
+    let saved_feed = root.join("saved-go");
+    fs::rename(root.join("go"), &saved_feed).unwrap();
     let standalone = Server::start(root, &["--opencode-quota-dir", "go"]);
+    let down = r#"ai_collector_feature_up{agent="opencode",feature="quota"} 0"#;
+    standalone.expect(&[down]).await;
+    ready(&standalone, 503).await;
+    fs::rename(saved_feed, root.join("go")).unwrap();
     let body=standalone.expect(&[r#"ai_quota_remaining_ratio{agent="opencode",bucket="go_weekly",scope="local",window="weekly"} 0.01"#]).await;
     assert!(!body.contains(r#"ai_tokens_total{agent="opencode""#));
+    ready(&standalone, 200).await;
+    let snapshot = fs::read(&file).unwrap();
+    fs::write(&file, b"{} invalid").unwrap();
+    standalone.expect(&[down]).await;
+    ready(&standalone, 503).await;
+    // An unchanged invalid snapshot must remain unhealthy on subsequent polls.
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    ready(&standalone, 503).await;
+    fs::write(&file, snapshot).unwrap();
+    ready(&standalone, 200).await;
     response["usage"]["weekly"]["percent"] = json!(0);
     response["usage"]["weekly"]["resetsAt"] = json!(expiry(7));
     feed(response.clone(), true, &["--observed-at", &now()]);

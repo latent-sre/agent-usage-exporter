@@ -130,7 +130,7 @@ poll_ms = 1000
 claude = ["session.jsonl"]
 ```
 
-`doctor` performs a read-only source and state permission check and probes configured loopback destinations over TCP. Only delivery metrics verify a collector acknowledgment. `/healthz` checks HTTP liveness and `/readyz` returns 503 while a selected file is unavailable or behind. Both endpoints omit source details. Set `scrape_token_file` or `--scrape-token-file` for Bearer authentication on `/metrics`. Configure Alloy with a matching `bearer_token_file`. Apply the receiver token file rules below and use separate credentials. The [stack test](../examples/README.md) creates disposable credentials for every run.
+`doctor` performs a read-only source and state permission check and probes configured loopback destinations over TCP. Only delivery metrics verify a collector acknowledgment. `/healthz` checks HTTP liveness and `/readyz` returns 503 while a selected file is unavailable or behind, or a configured quota snapshot is missing or invalid. A readable snapshot with an expired balance remains healthy. Both endpoints omit source details. Set `scrape_token_file` or `--scrape-token-file` for Bearer authentication on `/metrics`. Configure Alloy with a matching `bearer_token_file`. Apply the receiver token file rules below and use separate credentials. The [stack test](../examples/README.md) creates disposable credentials for every run.
 
 ## Follow new sessions
 

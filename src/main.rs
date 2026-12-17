@@ -422,7 +422,9 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
         }
         let mut busy = false;
         let mut more_recovery = false;
-        let mut usable = true;
+        // Keep the last read result between polls. A balance can expire
+        // normally while its configured snapshot remains readable.
+        let mut usable = quota_sources.iter().all(|source| source.healthy);
         for agent in [Agent::Claude, Agent::Codex, Agent::Agy] {
             let directory = directories.iter_mut().find(|d| d.agent == agent);
             let mut enabled = directory.is_some();

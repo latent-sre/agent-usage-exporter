@@ -100,6 +100,7 @@ pub fn sources(config: &crate::config::Serve) -> impl Iterator<Item = Source> {
 pub struct Source {
     pub agent: Agent,
     pub dir: PathBuf,
+    pub healthy: bool,
     check: fn(&Path) -> bool,
     update: fn(&mut Self, &Metrics),
     last: Option<blake3::Hash>,
@@ -109,6 +110,7 @@ impl Source {
         Some(Self {
             agent: S::AGENT,
             dir: dir.clone()?,
+            healthy: false,
             check: check::<S>,
             update: Self::read_new::<S>,
             last: None,
@@ -126,6 +128,7 @@ impl Source {
         };
         let Ok(text) = read::<S>(&self.dir) else {
             self.last = None;
+            self.healthy = false;
             metrics.feature(S::AGENT, "quota", false);
             return;
         };
@@ -154,6 +157,7 @@ impl Source {
                 valid = false;
             }
         }
+        self.healthy = valid;
         metrics.feature(S::AGENT, "quota", valid);
     }
 }
