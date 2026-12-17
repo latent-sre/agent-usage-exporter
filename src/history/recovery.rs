@@ -611,6 +611,7 @@ pub(super) async fn covered(
 pub(super) struct Evidence {
     pub(super) spans: Vec<Span>,
     latest: i64,
+    pub(super) latest_provider: Option<crate::provider::Service>,
     usage: bool,
     project: Option<String>,
     compaction: bool,
@@ -649,7 +650,14 @@ pub(super) async fn evidence(
             let row = (id.to_owned(), revision, digest, payload);
             let fact = check_fact(secret, &row)?;
             cursor = (revision, row.2);
-            result.latest = revision;
+            // Rows are ordered by revision. Fold every competing copy
+            // at the current revision, keeping rejected older copies out.
+            if result.latest != revision {
+                result.latest = revision;
+                result.latest_provider = None;
+            }
+            result.latest_provider =
+                crate::provider::Service::merge(result.latest_provider, fact.provider);
             if !fact.deleted && !result.usage {
                 result.usage = true;
                 result.project = fact.project;

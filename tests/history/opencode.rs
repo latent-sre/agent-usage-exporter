@@ -445,6 +445,47 @@ async fn absent_opencode_service_is_missing_and_conflicting_assignments_cannot_c
 }
 
 #[tokio::test]
+async fn correcting_a_disputed_quantity_does_not_choose_a_provider() {
+    for (first, second, expected) in [
+        (("openai", 50), ("openrouter", 51), "unknown"),
+        (("openrouter", 51), ("openai", 50), "unknown"),
+        (("openai", 50), ("openai", 51), "openai"),
+    ] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let mut db = database(&root.join("PRIVATE.db")).await;
+        row_in(&mut db, "same", "other", 2000, first.0, Some(3000)).await;
+        for (provider, output) in [first, second] {
+            sqlx::query("UPDATE session_message SET data=json_set(data,'$.model.providerID',?,'$.tokens.output',?)")
+                .bind(provider).bind(output).execute(&mut db).await.unwrap();
+            run(root, &[], IMPORT);
+        }
+        let disputed = run(root, &[], &["explain"]);
+        assert_eq!(disputed["conflicts"], 1);
+        let id = disputed["sample"][0]["event"].as_str().unwrap();
+        run(
+            root,
+            &[],
+            &[
+                "correct",
+                "--event",
+                id,
+                "--revision",
+                "1",
+                "--output",
+                "60",
+                "--apply",
+            ],
+        );
+        run(root, &[], IMPORT);
+        let report = run(root, &[], &["report"]);
+        assert_eq!(report["by_provider"], json!({(expected):1090}));
+        assert_eq!(report["conflicts"], 0);
+        assert_eq!(run(root, &[], &["verify"])["tokens"], 1090);
+    }
+}
+
+#[tokio::test]
 async fn late_service_evidence_preserves_the_quantity_correction() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
