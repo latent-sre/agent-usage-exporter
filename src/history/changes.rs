@@ -71,9 +71,9 @@ impl Correct {
     }
 }
 
-// Protocol v1. The receipt's composite key binds the identity of a delivery.
+// Protocol v2. The receipt's composite key binds the identity of a delivery.
 // The keyed digest covers operation, event, revision and the normalized body.
-const CONTRACT: i64 = 1;
+pub(super) const CONTRACT: i64 = 2;
 #[derive(clap::Args)]
 pub struct Sync {
     #[command(flatten)]

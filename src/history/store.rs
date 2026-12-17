@@ -41,6 +41,71 @@ pub struct Storage {
     pub installation: Option<String>,
 }
 
+#[derive(clap::Args)]
+pub struct Upgrade {
+    #[command(flatten)]
+    storage: Storage,
+    /// Require a stopped, backed up store. Without this flag only preview the change.
+    #[arg(long)]
+    apply: bool,
+}
+
+const SCHEMA: i64 = 2;
+async fn versions(db: &mut AnyConnection) -> Result<(i64, i64)> {
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT s.version,p.version FROM aue_schema s CROSS JOIN aue_protocol p LIMIT 2",
+    )
+    .fetch_all(db)
+    .await?;
+    match rows.as_slice() {
+        [pair] => Ok(*pair),
+        _ => Err("invalid store markers".into()),
+    }
+}
+impl Upgrade {
+    pub async fn run(self) -> Result<()> {
+        sqlx::any::install_default_drivers();
+        let store = self.storage;
+        let (mut db, _lock) = match store.postgres_file.as_deref() {
+            Some(file) if !store.hybrid => (remote(file).await?, None),
+            _ => {
+                if !store.history_dir.join("ledger.sqlite").is_file() {
+                    return Err("history not initialized".into());
+                }
+                let (db, lock) = local(&store.history_dir, self.apply).await?;
+                (db, Some(lock))
+            }
+        };
+        let mut tx = db.begin().await?;
+        let current = versions(&mut tx).await?;
+        let target = (SCHEMA, changes::CONTRACT);
+        if current != target && current != (1, 1) {
+            return Err("incompatible store".into());
+        }
+        let changed = self.apply && current != target;
+        if changed {
+            // Existing payloads, digests and receipts remain byte-identical.
+            for sql in [
+                "UPDATE aue_schema SET version=2 WHERE version=1",
+                "UPDATE aue_protocol SET version=2 WHERE version=1",
+            ] {
+                if sqlx::query(sql).execute(&mut *tx).await?.rows_affected() != 1 {
+                    return Err("store changed during upgrade".into());
+                }
+            }
+            if versions(&mut tx).await? != target {
+                return Err("unexpected versions".into());
+            }
+        }
+        tx.commit().await?;
+        println!(
+            "{}",
+            serde_json::json!({"current":current.0, "target":SCHEMA, "changed":changed})
+        );
+        Ok(())
+    }
+}
+
 pub struct Store {
     pub db: AnyConnection,
     pub scope: String,
@@ -188,6 +253,15 @@ impl Storage {
                 .fetch_one(&mut *tx)
                 .await?;
                 initialize = exists == 0;
+            } else if sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name LIKE 'aue_%'",
+            )
+            .fetch_one(&mut *tx)
+            .await?
+                > 0
+                && versions(&mut tx).await? != (SCHEMA, changes::CONTRACT)
+            {
+                return Err("incompatible store".into());
             }
             if initialize {
                 sqlx::raw_sql(include_str!("schema.sql"))
@@ -195,10 +269,7 @@ impl Storage {
                     .await?;
             }
         }
-        let versions: Vec<i64> = sqlx::query_scalar("SELECT version FROM aue_schema")
-            .fetch_all(&mut *tx)
-            .await?;
-        if versions != [1] {
+        if versions(&mut tx).await? != (SCHEMA, changes::CONTRACT) {
             return Err("incompatible store".into());
         }
         if write {
@@ -454,6 +525,11 @@ impl Writer<'_> {
                     let mut canonical = fact.clone();
                     canonical.project.clone_from(&prior.project);
                     canonical.task.clone_from(&prior.task);
+                    if revision > 1 && !canonical.deleted && deleted == 0 {
+                        // A quantity correction cannot settle a route dispute.
+                        canonical.provider =
+                            crate::provider::Service::merge(prior.provider, canonical.provider);
+                    }
                     if revision > rev && deleted == 0 && canonical.span.is_some() {
                         // Bind the peer's existing reservations to a correction.
                         // Never infer a reservation from a rejected observation.
@@ -474,10 +550,9 @@ impl Writer<'_> {
                     // Never turn a retry into a new user correction. Keep
                     // weaker receipts immutable and deliver a stronger
                     // observation once, under the original revision.
-                    if revision == 1
-                        && rev == 1
+                    if revision == rev
                         && conflicted == 0
-                        && let Some(merged) = intervals::merge_replay(&prior, &canonical)
+                        && let Some(merged) = intervals::merge_replay(&prior, &canonical, revision)
                     {
                         canonical = merged;
                         enrichment = Some(canonical.span.clone());

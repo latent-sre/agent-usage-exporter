@@ -173,20 +173,24 @@ fn outside_reservation(span: &Span, prior: &Span, first: bool, last: bool) -> bo
 
 // Only a retry of the very same contribution can supply extra evidence.
 // Keep both one-sided readings if a later copy fills in the missing side.
-pub(super) fn merge_replay(known: &Fact, incoming: &Fact) -> Option<Fact> {
+pub(super) fn merge_replay(known: &Fact, incoming: &Fact, revision: i64) -> Option<Fact> {
     let mut merged = incoming.clone();
     // Route evidence is independent of quantity. An older copy may lack
     // the field. Contradictory routes stay unknown across future retries.
-    let route = match (known.provider, incoming.provider) {
-        (None, p) | (p, None) => p,
-        (a, b) if a == b => a,
-        _ => Some(crate::provider::Service::Unknown),
-    };
+    let route = crate::provider::Service::merge(known.provider, incoming.provider);
+    merged.provider = known.provider;
+    if revision > 1 {
+        // Corrected quantities and all interval guards must already agree.
+        if &merged != known {
+            return None;
+        }
+        merged.provider = route;
+        return Some(merged);
+    }
     // Differently sampled copies can disagree about how late the
     // preceding reading was. Never shorten the potential usage interval.
     let start = known.interval_start.min(incoming.interval_start);
     merged.interval_start = known.interval_start;
-    merged.provider = known.provider;
     merged.span.clone_from(&known.span);
     if &merged != known {
         return None;

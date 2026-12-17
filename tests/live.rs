@@ -2059,3 +2059,61 @@ mod claude_quota;
 
 #[path = "live/opencode.rs"]
 mod opencode;
+
+#[tokio::test]
+async fn codex_routes_distinguish_absent_unknown_and_conflicting_headers() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("session");
+    let header = |id: &str, route: serde_json::Value| {
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":route}})
+        )
+    };
+    let start = |id: &str, route| {
+        format!(
+            "{}{}{}",
+            header(id, route),
+            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5\"}}\n",
+            codex(10, 0)
+        )
+    };
+    fs::write(&path, start("a", serde_json::Value::Null)).unwrap();
+    let server = Server::start(tmp.path(), &["--codex", "session"]);
+    server
+        .expect(&[r#"ai_collector_up{agent="codex"} 1"#])
+        .await;
+    append(&path, &codex(20, 0));
+    let body = server
+        .expect(&[r#"ai_tokens_total{agent="codex",model="gpt-5",type="output"} 10"#])
+        .await;
+    assert!(!body.contains("ai_provider_tokens_total{"));
+    let sample = |route: &str, n: u32| {
+        format!(
+            r#"ai_provider_tokens_total{{agent="codex",model="gpt-5",provider="{route}",type="output"}} {n}"#
+        )
+    };
+    append(
+        &path,
+        &(header("a", "openai".into())
+            + &header("a", serde_json::Value::Null)
+            + &header("a", "openai".into())
+            + &codex(40, 0)),
+    );
+    server.expect(&[&sample("openai", 20)]).await;
+    append(&path, &(header("a", "openrouter".into()) + &codex(70, 0)));
+    server
+        .expect(&[&sample("openai", 20), &sample("unknown", 30)])
+        .await;
+    for value in ["PRIVATE".into(), serde_json::json!({"PRIVATE":true})] {
+        let source = tempdir().unwrap();
+        let file = source.path().join("session");
+        fs::write(&file, start("b", value)).unwrap();
+        let custom = Server::start(source.path(), &["--codex", "session"]);
+        custom
+            .expect(&[r#"ai_collector_up{agent="codex"} 1"#])
+            .await;
+        append(&file, &codex(20, 0));
+        custom.expect(&[&sample("unknown", 10)]).await;
+    }
+}

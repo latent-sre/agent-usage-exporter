@@ -6,6 +6,117 @@ use sqlx::Connection;
 
 const IMPORT: &[&str] = &["import", "--opencode-db", "PRIVATE.db"];
 
+#[tokio::test]
+async fn compare_scoped_statement_against_only_the_matching_routes() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut db = database(&root.join("PRIVATE.db")).await;
+    for service in ["openai", "openrouter"] {
+        row_in(&mut db, service, "other", 2000, service, Some(3000)).await;
+    }
+    let scope = ["--account", "PRIVATE"];
+    run(root, &scope, IMPORT);
+    let report = [
+        "report",
+        "--since",
+        "1970-01-01",
+        "--until",
+        "1970-01-02",
+        "--prices",
+        "rates",
+        "--statement",
+        "bill",
+    ];
+    let rates = r#"version=1
+currency="USD"
+[[rates]]
+agent="opencode"
+provider="openai"
+model="gpt-5"
+from=0
+until=4
+nano_usd={input=1000,cache_read=100,cache_write=0,output=2000,reasoning=2000}
+"#;
+    let statement = r#"version=1
+account="PRIVATE"
+scope="local"
+currency="USD"
+zone="UTC"
+since="1970-01-01"
+until="1970-01-02"
+[[entries]]
+id="payment"
+kind="payment"
+nano_usd=19900000000
+[[entries]]
+id="subscription"
+kind="subscription"
+nano_usd=20000000000
+[[entries]]
+id="credit"
+kind="credit"
+nano_usd=100000000
+"#;
+    private(root, "rates", rates);
+    private(root, "bill", statement);
+    let first = run(root, &scope, &report);
+    assert_eq!(first["total"]["unpriced_tokens"], 1080);
+    assert_eq!(first["total"]["estimated_nano_usd"], 620000);
+    assert!(first["financial"]["charges_nano_usd"].is_null());
+    assert!(first["financial"]["net_nano_usd"].is_null());
+    let zero = "[[entries]]\nid='charge'\nkind='charge'\nnano_usd=0\n";
+    private(root, "bill", &format!("{statement}{zero}"));
+    let partial = run(root, &scope, &report);
+    assert_eq!(partial["financial"]["charges_nano_usd"], 0);
+    assert_eq!(partial["financial"]["net_nano_usd"], 19900000000_i64);
+    assert!(partial["financial"]["estimate_minus_net_nano_usd"].is_null());
+    private(
+        root,
+        "rates",
+        &format!(
+            "{rates}[[rates]]\nagent='opencode'\nprovider='openrouter'\nmodel='gpt-5'\nfrom=3\nuntil=4\nnano_usd={{input=0,cache_read=0,cache_write=0,output=0,reasoning=0}}\n"
+        ),
+    );
+    let complete = run(root, &scope, &report);
+    assert_eq!(complete["total"]["unpriced_tokens"], 0);
+    assert_eq!(
+        complete["financial"]["estimate_minus_net_nano_usd"],
+        -19899380000_i64
+    );
+    assert_eq!(complete["financial"]["payments_nano_usd"], 19900000000_i64);
+    row_in(&mut db, "PRIVATE-open", "other", 2000, "openai", None).await;
+    for _ in 0..2 {
+        assert_eq!(run(root, &scope, IMPORT)["unfinished"], 1);
+        let pending = run(root, &scope, &report);
+        assert_eq!(pending["total"]["tokens"], 2160);
+        assert_eq!(pending["financial"]["unsettled_usage"], true);
+        assert!(pending["financial"]["estimate_minus_net_nano_usd"].is_null());
+    }
+    sqlx::query("UPDATE session_message SET data=json_set(data,'$.time.completed',3000) WHERE id='PRIVATE-open'").execute(&mut db).await.unwrap();
+    run(root, &scope, IMPORT);
+    let settled = run(root, &scope, &report);
+    assert_eq!(settled["total"]["tokens"], 3240);
+    assert_eq!(settled["financial"]["unsettled_usage"], false);
+    assert_eq!(
+        settled["financial"]["estimate_minus_net_nano_usd"],
+        -19898760000_i64
+    );
+    assert_eq!(
+        run(root, &scope, &["explain"])["lifetime_reconciliation"]["rows"]["unfinished"],
+        2
+    );
+
+    for bad in [
+        statement.replace("PRIVATE", "other"),
+        statement.replace("01-02", "01-03"),
+        statement.replace("USD", "EUR"),
+        format!("{statement}{zero}{zero}"),
+    ] {
+        private(root, "bill", &bad);
+        assert!(!command(root, &scope, &report).status.success());
+    }
+}
+
 async fn replay_db(root: &Path, store: &[&str]) {
     let path = root.join("PRIVATE.db");
     let mut db = database(&path).await;
@@ -225,113 +336,74 @@ async fn routes_and_reassignment_keep_one_global_total() {
     assert_eq!(run(root, &[], &["verify"])["tokens"], 2240);
 }
 
-#[tokio::test]
-async fn compare_scoped_statement_against_only_the_matching_routes() {
+#[test]
+fn missing_route_has_its_own_group_and_invalid_assignments_are_private() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
-    let mut db = database(&root.join("PRIVATE.db")).await;
-    for service in ["openai", "openrouter"] {
-        row_in(&mut db, service, "other", 2000, service, Some(3000)).await;
-    }
-    let scope = ["--account", "PRIVATE"];
-    run(root, &scope, IMPORT);
-    let report = [
-        "report",
-        "--since",
-        "1970-01-01",
-        "--until",
-        "1970-01-02",
-        "--prices",
-        "rates",
-        "--statement",
-        "bill",
-    ];
-    let rates = r#"version=1
-currency="USD"
-[[rates]]
-agent="opencode"
-provider="openai"
-model="gpt-5"
-from=0
-until=4
-nano_usd={input=1000,cache_read=100,cache_write=0,output=2000,reasoning=2000}
-"#;
-    let statement = r#"version=1
-account="PRIVATE"
-scope="local"
-currency="USD"
-zone="UTC"
-since="1970-01-01"
-until="1970-01-02"
-[[entries]]
-id="payment"
-kind="payment"
-nano_usd=19900000000
-[[entries]]
-id="subscription"
-kind="subscription"
-nano_usd=20000000000
-[[entries]]
-id="credit"
-kind="credit"
-nano_usd=100000000
-"#;
-    private(root, "rates", rates);
-    private(root, "bill", statement);
-    let first = run(root, &scope, &report);
-    assert_eq!(first["total"]["unpriced_tokens"], 1080);
-    assert_eq!(first["total"]["estimated_nano_usd"], 620000);
-    assert!(first["financial"]["charges_nano_usd"].is_null());
-    assert!(first["financial"]["net_nano_usd"].is_null());
-    let zero = "[[entries]]\nid='charge'\nkind='charge'\nnano_usd=0\n";
-    private(root, "bill", &format!("{statement}{zero}"));
-    let partial = run(root, &scope, &report);
-    assert_eq!(partial["financial"]["charges_nano_usd"], 0);
-    assert_eq!(partial["financial"]["net_nano_usd"], 19900000000_i64);
-    assert!(partial["financial"]["estimate_minus_net_nano_usd"].is_null());
-    private(
-        root,
-        "rates",
-        &format!(
-            "{rates}[[rates]]\nagent='opencode'\nprovider='openrouter'\nmodel='gpt-5'\nfrom=3\nuntil=4\nnano_usd={{input=0,cache_read=0,cache_write=0,output=0,reasoning=0}}\n"
-        ),
-    );
-    let complete = run(root, &scope, &report);
-    assert_eq!(complete["total"]["unpriced_tokens"], 0);
-    assert_eq!(
-        complete["financial"]["estimate_minus_net_nano_usd"],
-        -19899380000_i64
-    );
-    assert_eq!(complete["financial"]["payments_nano_usd"], 19900000000_i64);
-    row_in(&mut db, "PRIVATE-open", "other", 2000, "openai", None).await;
-    for _ in 0..2 {
-        assert_eq!(run(root, &scope, IMPORT)["unfinished"], 1);
-        let pending = run(root, &scope, &report);
-        assert_eq!(pending["total"]["tokens"], 2160);
-        assert_eq!(pending["financial"]["unsettled_usage"], true);
-        assert!(pending["financial"]["estimate_minus_net_nano_usd"].is_null());
-    }
-    sqlx::query("UPDATE session_message SET data=json_set(data,'$.time.completed',3000) WHERE id='PRIVATE-open'").execute(&mut db).await.unwrap();
-    run(root, &scope, IMPORT);
-    let settled = run(root, &scope, &report);
-    assert_eq!(settled["total"]["tokens"], 3240);
-    assert_eq!(settled["financial"]["unsettled_usage"], false);
-    assert_eq!(
-        settled["financial"]["estimate_minus_net_nano_usd"],
-        -19898760000_i64
+    fs::write(root.join("source"), row("test", START, 80)).unwrap();
+    run(root, &[], &["import", "--claude", "source"]);
+    private(root, "mapping.toml", "[events.bad]\naccount=PRIVATE\n");
+    assert!(
+        !command(root, &[], &["report", "--assignments", "mapping.toml"])
+            .status
+            .success()
     );
     assert_eq!(
-        run(root, &scope, &["explain"])["lifetime_reconciliation"]["rows"]["unfinished"],
-        2
+        run(root, &[], &["report"])["by_provider"],
+        json!({"missing":1080})
     );
+}
 
-    for bad in [
-        statement.replace("PRIVATE", "other"),
-        statement.replace("01-02", "01-03"),
-        statement.replace("USD", "EUR"),
-        format!("{statement}{zero}{zero}"),
-    ] {
-        private(root, "bill", &bad);
-        assert!(!command(root, &scope, &report).status.success());
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn corrected_replicas_disagree_only_about_service() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let mut db = database(&root.join("PRIVATE.db")).await;
+    row_in(&mut db, "same", "other", 2000, "openai", Some(3000)).await;
+    let shared = [
+        "--postgres-file",
+        &uri,
+        "--account",
+        "mixed",
+        "--key-file",
+        "key",
+    ];
+    for name in ["a", "b"] {
+        let mut store = shared.to_vec();
+        store.extend(["--installation", name, "--history-dir", name, "--hybrid"]);
+        run(root, &store, IMPORT);
+        let report = run(root, &store, &["explain"]);
+        let id = report["sample"][0]["event"].as_str().unwrap();
+        run(
+            root,
+            &store,
+            &[
+                "correct",
+                "--event",
+                id,
+                "--revision",
+                "1",
+                "--output",
+                "60",
+                "--apply",
+            ],
+        );
+        assert_eq!(run(root, &store, &["sync"])["acknowledged"], 2);
+        sqlx::query(
+            "UPDATE session_message SET data=json_set(data,'$.model.providerID','openrouter')",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
     }
+    let mut fleet = shared.to_vec();
+    fleet.extend(["--installation", "a"]);
+    assert_eq!(run(root, &fleet, &["verify"])["tokens"], 1090);
+    assert_eq!(
+        run(root, &fleet, &["report"])["by_provider"],
+        json!({"unknown":1090})
+    );
 }

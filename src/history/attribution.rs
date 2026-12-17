@@ -20,7 +20,8 @@ impl Assignments {
         let Some(path) = path else {
             return Ok(Self::default());
         };
-        let mapped: Self = toml::from_str(&crate::access::private_text(path, 65536)?)?;
+        let mapped: Self = toml::from_str(&crate::access::private_text(path, 65536)?)
+            .map_err(|_| "invalid event assignment")?;
         for (id, row) in &mapped.events {
             if id.len() != 64
                 || !id
@@ -62,7 +63,7 @@ impl Breakdown {
     ) -> Result<()> {
         // The caller has already checked the global sum for overflow.
         let n = fact.accounted()?;
-        let route = fact.provider.map_or("unknown", |p| p.name());
+        let route = fact.provider.map_or("missing", |p| p.name());
         *self.provider.entry(route).or_default() += n;
         *self.model.entry(fact.model.name()).or_default() += n;
         let row = assignments.events.get(id);
