@@ -125,13 +125,14 @@ pub(crate) struct Batch {
     // Exact OpenCode step creation times in milliseconds. Whole-second
     // event dates alone cannot identify an assistant ID reused in a retry.
     pub(crate) pending_messages: Vec<(Key, i64)>,
-    pub(crate) completed_steps: std::collections::BTreeMap<Key, i64>,
     pub(crate) rows: u64,
     pub(crate) invalid: u64,
     pub(crate) huge: u64,
     pub(crate) exclusions: std::collections::BTreeMap<Exclusion, u64>,
     pub(crate) duplicates: u64,
     pub(crate) usage: Vec<(Usage, Credit)>,
+    // A reused OpenCode message ID can refer to a different step.
+    pub(crate) completed_steps: std::collections::BTreeMap<Key, i64>,
     pub(crate) new_session: bool,
     pub(crate) activity: Vec<(Activity, Key, bool)>,
     pub(crate) version: Option<String>,
