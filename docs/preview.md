@@ -84,7 +84,7 @@ Use a trusted local filesystem with stable names and no symlinks. Give the reade
 
 Wait for `ai_collector_up{agent="opencode"} 1`. Existing settled messages establish the baseline. A new completed message should increase [live tokens](metrics.md#token-consumption) once. A restart with the same path, device and inode can recover unseen completions from the last committed scan start up to process startup. They appear only in the [recovery counters](metrics.md#restart-recovery). A replacement starts a new baseline.
 
-The reader checks for changes at most twice per second between scans. It pages through 128 new assistant rows at a time, revisits up to 512 unfinished rows on changes and rescans after overflow or a changed tail ID. It assumes new rows append and completed usage stays final. It can miss in-place revisions of settled messages, backdated inserts and edits to previously rejected rows until a rescan. A conflicting replay increments discrepancies without revising live totals. The database supplies no quota or payer evidence. See the separate [Go quota input](#opencode-go-quota).
+The reader checks for changes at most twice per second between scans. It pages through 128 new assistant rows at a time, revisits up to 512 unfinished rows on changes and rescans after overflow or a changed tail ID. It assumes new rows append and completed usage stays final. It can miss in-place revisions of settled messages, backdated inserts and edits to previously rejected rows until a rescan. A conflicting replay increments discrepancies without revising live totals. There is no OpenCode history import, quota, pricing or payer attribution yet.
 
 ## Configuration and coverage
 
@@ -305,7 +305,9 @@ Trace and log processing stay disabled. The only exposed OTLP service is Metrics
 
 OpenCode's [Go usage endpoint](https://opencode.ai/docs/console/go/#usage) reports three separate meters for one subscription. The exporter makes **no request**. An operator who already obtains a fresh successful response can pipe its JSON directly to `agent-usage-exporter opencode-quota --directory go`. Keep the requesting tool, access key and provider response outside exporter configuration and logs. Check the request status before capture. Never pipe an authentication file. Use one ordered feed per private directory.
 
-For a synthetic trial with an [OpenCode database](#opencode-live-input), set `opencode_quota_dir = "go"` next to `opencode_db` at the top of the profile. From that directory on Linux run the following commands.
+Pass `--observed-at` with the original HTTP Date header or a trusted RFC 3339 observation time. A newer time refreshes unchanged readings. Future and older times are refused. Without this option, an unchanged weekly 100% reading disappears after the default five-minute TTL. A failed meter leaves its prior reading to expire while valid siblings update. Check the exit status.
+
+For a synthetic trial use `serve --opencode-quota-dir go` alone or set `opencode_quota_dir = "go"` at the top of a profile. The database is optional. From that directory on Linux run the following commands.
 
 ```sh
 reset=$(date -u -d '+1 hour' +%FT%TZ)

@@ -336,13 +336,13 @@ claude = ["claude"]
           INSERT INTO session_v2 VALUES ('child',2000,'PRIVATE'),('other',1000,NULL);
         """)
         config.write_text(f"""opencode_db = "PRIVATE.db"
-opencode_quota_dir = "go"
 port = {scrape}
 scrape_token_file = "scrape-token"
 otlp_http = {http}
 otlp_grpc = {grpc}
 poll_ms = 100
 export_ms = 500
+opencode_quota_dir = "go"
 [sources]
 codex = "codex"
 """)

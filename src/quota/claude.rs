@@ -73,7 +73,7 @@ impl status::Snapshot for Snapshot {
             .filter(|limits| limits.five_hour.is_some() || limits.seven_day.is_some()))
     }
 
-    fn merge(&mut self, limits: Limits, observed_ns: i64) -> Result<bool> {
+    fn merge(&mut self, limits: Limits, observed_ns: i64, _: bool) -> Result<bool> {
         let mut changed = false;
         for (slot, value) in [
             (&mut self.five_hour, limits.five_hour),

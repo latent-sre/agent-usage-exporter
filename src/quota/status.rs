@@ -14,11 +14,17 @@ pub trait Snapshot: Default + Serialize + DeserializeOwned {
     const NAME: &'static str;
     type Input;
     fn parse(data: &[u8]) -> Result<Option<Self::Input>>;
-    fn merge(&mut self, input: Self::Input, observed_ns: i64) -> Result<bool>;
+    fn merge(&mut self, input: Self::Input, observed_ns: i64, confirmed: bool) -> Result<bool>;
+    fn partial(&self) -> bool {
+        false
+    }
     fn readings(&self) -> Result<Vec<Reading>>;
 }
 
 pub fn capture<S: Snapshot>(dir: &Path) -> Result<()> {
+    capture_at::<S>(dir, None)
+}
+pub fn capture_at<S: Snapshot>(dir: &Path, observed_at: Option<&str>) -> Result<()> {
     const LIMIT: u64 = 1024 * 1024;
     let mut data = Vec::new();
     std::io::stdin()
@@ -44,15 +50,28 @@ pub fn capture<S: Snapshot>(dir: &Path) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => S::default(),
         Err(e) => return Err(e.into()),
     };
-    let observed_ns = OffsetDateTime::now_utc()
-        .unix_timestamp_nanos()
-        .try_into()?;
-    let changed = snapshot.merge(input, observed_ns)?;
+    let now = OffsetDateTime::now_utc();
+    let observed = match observed_at {
+        Some(value) => OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+            .or_else(|_| httpdate::parse_http_date(value).map(OffsetDateTime::from))?,
+        None => now,
+    };
+    if observed > now {
+        return Err("future observation".into());
+    }
+    let changed = snapshot.merge(
+        input,
+        observed.unix_timestamp_nanos().try_into()?,
+        observed_at.is_some(),
+    )?;
     snapshot.readings()?;
     if changed {
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer(&mut tmp, &snapshot)?;
         tmp.persist(path)?;
+    }
+    if snapshot.partial() {
+        return Err("partial capture".into());
     }
     Ok(())
 }

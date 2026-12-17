@@ -135,6 +135,9 @@ enum Command {
     },
     /// Read one OpenCode Go usage response from stdin. Never reads an API key.
     OpencodeQuota {
+        /// Trusted response Date header or RFC 3339 fetch time. Never use the replay time.
+        #[arg(long)]
+        observed_at: Option<String>,
         #[arg(long)]
         directory: PathBuf,
     },
@@ -261,8 +264,8 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             .map_err(|_| "Check Claude status line input and private quota directory."),
         Command::AgyQuota {directory} => return quota::status::capture::<quota::agy::Snapshot>(&directory)
             .map_err(|_| "Check Antigravity status line input and private quota directory."),
-        Command::OpencodeQuota {directory} => return quota::status::capture::<quota::opencode::Snapshot>(&directory)
-            .map_err(|_| "Check OpenCode Go usage input and private quota directory."),
+        Command::OpencodeQuota {directory, observed_at} => return quota::status::capture_at::<quota::opencode::Snapshot>(&directory, observed_at.as_deref())
+            .map_err(|_| "Check Go input, observation time and private directory. Valid meters may have updated."),
         Command::ConfigSchema => return config::schema(),
         Command::Doctor { config } => return config::load(&config)?.doctor().await,
         Command::Serve(args) => match &args.config {
@@ -361,6 +364,9 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     if opencode.is_some() {
         metrics.enable_source(Agent::Opencode, false, true);
         metrics.scan(Agent::Opencode, 0, 0, 0, 0, &Default::default());
+    }
+    if opencode.is_none() && args.opencode_quota_dir.is_some() {
+        metrics.enable_source(Agent::Opencode, false, false);
     }
     let ready = Arc::new(AtomicBool::default());
     let check_ready = ready.clone();

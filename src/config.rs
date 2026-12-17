@@ -261,16 +261,12 @@ impl Serve {
         {
             return Err("Select receiver ports and a private receiver token together.");
         }
-        if let Some(dir) = &self.opencode_quota_dir {
-            if self.opencode_db.is_none() {
-                return Err("Select an OpenCode database before enabling Go quota.");
-            }
-            if dir == &self.state_dir
+        if let Some(dir) = &self.opencode_quota_dir
+            && (dir == &self.state_dir
                 || Some(dir) == self.agy_quota_dir.as_ref()
-                || Some(dir) == self.claude_quota_dir.as_ref()
-            {
-                return Err("Use separate state and provider quota directories.");
-            }
+                || Some(dir) == self.claude_quota_dir.as_ref())
+        {
+            return Err("Use separate state and provider quota directories.");
         }
         if let Some(dir) = &self.agy_quota_dir {
             if dir == &self.state_dir || Some(dir) == self.claude_quota_dir.as_ref() {
@@ -335,10 +331,11 @@ impl Serve {
             || (count == 0
                 && !native
                 && self.opencode_db.is_none()
+                && self.opencode_quota_dir.is_none()
                 && self.watch.selected().next().is_none())
         {
             return Err(
-                "Select a watch root, up to 32 files, an OpenCode database or a native receiver.",
+                "Select a watch root, up to 32 files, an OpenCode database, Go quota or a native receiver.",
             );
         }
         let credential = |path: &Option<PathBuf>| {
