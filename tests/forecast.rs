@@ -534,6 +534,7 @@ fn forecast_rejects_overlapping_helper_directories_before_creation() {
     for (provider, source) in [
         ("claude", "claude=['source']"),
         ("agy", "agy_headless='source'"),
+        ("opencode", ""),
     ] {
         for (trend, feed) in [
             ("trend", "trend"),

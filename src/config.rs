@@ -268,11 +268,7 @@ impl Serve {
             return Err("Select a Codex file or root before enabling local quota.");
         }
         if let Some(dir) = &self.forecast_dir {
-            let mut feeds = self
-                .claude_quota_dir
-                .iter()
-                .chain(&self.agy_quota_dir)
-                .peekable();
+            let mut feeds = crate::quota::status::sources(self).peekable();
             if !self.codex_quota && feeds.peek().is_none() {
                 return Err("Select a quota feed before enabling forecasts.");
             }
@@ -286,7 +282,7 @@ impl Serve {
             };
             check_separate(&self.state_dir)?;
             for feed in feeds {
-                check_separate(feed.as_path())?;
+                check_separate(&feed.dir)?;
             }
         }
         if let Some(profile) = &self.forecast_profile
