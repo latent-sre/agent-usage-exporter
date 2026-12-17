@@ -98,7 +98,40 @@ impl Report {
         println!("{}", self.render(explain).await?);
         Ok(())
     }
+    fn load_statement(&self) -> Result<Option<statement::Totals>> {
+        let Some(path) = self.statement.as_deref() else {
+            return Ok(None);
+        };
+        if self.today
+            || self.assignments.is_some()
+            || !matches!(self.format, Format::Json)
+            || self.since.is_none()
+            || self.until.is_none()
+        {
+            return Err("statements require a fixed JSON account and date interval".into());
+        }
+        let shared = self.fleet || self.storage.postgres_file.is_some() && !self.storage.hybrid;
+        statement::Totals::load(
+            path,
+            self.storage.account.as_deref(),
+            shared,
+            &self.zone,
+            self.since,
+            self.until,
+        )
+    }
     async fn render(&self, explain: bool) -> Result<String> {
+        let statement = self.load_statement()?;
+        if self.statement.is_some() && statement.is_none() {
+            return Err("statement mismatch".into());
+        }
+        self.render_with(explain, statement).await
+    }
+    async fn render_with(
+        &self,
+        explain: bool,
+        statement: Option<statement::Totals>,
+    ) -> Result<String> {
         if self.assignments.is_some() && !matches!(self.format, Format::Json) {
             return Err("use JSON for assignments".into());
         }
@@ -124,25 +157,6 @@ impl Report {
         }
         let bounded = start.is_some() || end.is_some();
         let shared = self.fleet || self.storage.postgres_file.is_some() && !self.storage.hybrid;
-        let statement = self
-            .statement
-            .as_deref()
-            .map(|path| {
-                statement::Totals::load(
-                    path,
-                    self.storage.account.as_deref(),
-                    shared,
-                    &self.zone,
-                    start,
-                    end,
-                )
-            })
-            .transpose()?;
-        if statement.is_some()
-            && (!matches!(self.format, Format::Json) || self.assignments.is_some())
-        {
-            return Err("statements require a fixed JSON account scope".into());
-        }
         let mut store = self.storage.connect(self.fleet, false).await?;
         use sqlx::Connection;
         let mut tx = store.db.begin().await?;
@@ -159,7 +173,7 @@ impl Report {
         let mut conflicts = 0;
         let mut deleted = 0;
         let mut sample = Vec::new();
-        let mut uncertain_intervals = 0_u64;
+        let mut boundary = statement::Boundary::default();
         // A cumulative increment ending later can overlap the report.
         // Inspect the suffix only for a statement and keep the event-time
         // selection unchanged for usage, corrections and exclusions.
@@ -176,13 +190,33 @@ impl Report {
                 after = id;
                 let fact: Fact = serde_json::from_str(&payload)?;
                 if let Some(end) = fact.at {
-                    if statement.is_some()
-                        && fact.agent == Agent::Codex
-                        && fact.interval_start.is_none_or(|start| {
-                            start > end || start < since || (start < until && end >= until)
-                        })
-                    {
-                        uncertain_intervals += 1;
+                    if statement.is_some() && statement::crosses(&fact, since, until) {
+                        boundary.count += 1;
+                        // Price only when one rate covers every possible instant.
+                        let rate = prices
+                            .as_ref()
+                            .and_then(|b| b.rate(fact.agent, fact.model, fact.provider, fact.at));
+                        let mut uncertain = Group::default();
+                        uncertain.add(&fact, rate)?;
+                        if tombstone != 0
+                            || conflict != 0
+                            || uncertain.incomplete_events != 0
+                            || uncertain.unpriced_tokens != 0
+                            || !fact.interval_start.is_some_and(|t| {
+                                t <= end && rate.is_some_and(|r| r.covers_start(t))
+                            })
+                        {
+                            boundary.unpriced = true;
+                        } else {
+                            let bucket = if end < until {
+                                &mut boundary.inside
+                            } else {
+                                &mut boundary.after
+                            };
+                            *bucket = bucket
+                                .checked_add(uncertain.estimated_nano_usd.unwrap_or(0))
+                                .ok_or("boundary overflow")?;
+                        }
                     }
                     if end >= until {
                         continue;
@@ -239,31 +273,26 @@ impl Report {
             .await?;
         // Hybrid receipts do not carry the sender's scanner exclusions.
         let local_evidence = statement.is_none()
-            || (coverage.0 > 0
-                && sqlx::query_scalar::<_, i64>(
-                    "SELECT CAST(1 AS BIGINT) FROM aue_receipts WHERE scope=$1 LIMIT 1",
-                )
-                .bind(scope)
-                .fetch_optional(&mut *tx)
-                .await?
-                .is_none());
+            || (sqlx::query_scalar::<_, i64>(
+                "SELECT CAST(1 AS BIGINT) FROM aue_receipts WHERE scope=$1 LIMIT 1",
+            )
+            .bind(scope)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_none());
         // An equality conflict can dispute the date itself. The selected
         // payload's timestamp cannot exclude the other revision from a bill.
         // Preserve the ordinary report's interval-scoped counters separately.
-        let disputed: i64 = if statement.is_some() {
-            sqlx::query_scalar(
-                "SELECT COUNT(*) FROM aue_events WHERE scope=$1
-                 AND (conflicted<>0 OR (deleted<>0 AND happened IS NULL))",
-            )
-            .bind(scope)
-            .fetch_one(&mut *tx)
-            .await?
+        let disputed = if statement.is_some() {
+            statement::disputed(&mut tx, scope, since, until).await?
         } else {
             0
         };
         let mut unresolved_prefixes = coverage.4 as u64;
         let mut unsettled = false;
         let mut all_scans_complete = true;
+        let mut found_source = false;
+        let mut fresh = true;
         let reasons = if explain || statement.is_some() {
             let mut counts = Exclusions::default();
             let mut last = String::new();
@@ -278,11 +307,22 @@ impl Report {
                     let saved: Checkpoint = serde_json::from_str(&checkpoint)?;
                     counts.add(&saved.counts);
                     if statement.is_some() {
-                        all_scans_complete &= saved.scan == ScanState::Complete;
+                        found_source = true;
+                        fresh &= saved
+                            .scan_started
+                            .is_some_and(|t| t >= until && t <= Timestamp::now().as_second());
+                        all_scans_complete &= saved.scan == ScanState::Complete
+                            && saved
+                                .scan_bounds
+                                .is_none_or(|(a, b)| a <= since && until <= b);
                         if !unsettled && saved.counts.unfinished > 0 {
-                            unsettled =
-                                statement::has_unsettled(&mut tx, scope, saved.unsettled.as_ref())
-                                    .await?;
+                            unsettled = statement::has_unsettled(
+                                &mut tx,
+                                scope,
+                                saved.unsettled.as_ref(),
+                                until,
+                            )
+                            .await?;
                         }
                         for prefix in &saved.prefixes {
                             if statement::prefix_covered(&mut tx, scope, prefix, since, until)
@@ -336,22 +376,34 @@ impl Report {
                     "coverage":if conflicts>0||coverage.1>0||coverage.2>0||bounded&&unknown_time>0{"partial"}else{"selected_inputs"},
                 });
                 if let Some(statement) = statement {
-                    let comparable = uncertain_intervals == 0
-                        && all_scans_complete
-                        && !unsettled
-                        && local_evidence
-                        && unresolved_prefixes == 0
-                        && total.incomplete_events == 0
-                        && total.unpriced_tokens == 0
-                        && disputed == 0
-                        && unknown_time == 0
-                        && coverage.1 == 0
-                        && coverage.2 == 0
-                        && deleted == 0;
-                    report["financial"] =
-                        statement.compare(total.estimated_nano_usd.filter(|_| comparable))?;
+                    let ended = until <= Timestamp::now().as_second();
+                    let fresh = found_source && fresh;
+                    let local_evidence = local_evidence && found_source;
+                    let gaps = [
+                        (!ended, "period_open"),
+                        (!fresh, "scan_before_period_end"),
+                        (!all_scans_complete, "incomplete_scan"),
+                        (unsettled, "unsettled_usage"),
+                        (!local_evidence, "missing_scanner_evidence"),
+                        (unresolved_prefixes != 0, "unresolved_baseline"),
+                        (total.incomplete_events != 0, "missing_quantities"),
+                        (total.unpriced_tokens != 0, "unpriced_tokens"),
+                        (disputed != 0, "disputed_evidence"),
+                        (unknown_time != 0, "undated_usage"),
+                        (coverage.1 != 0 || coverage.2 != 0, "unbounded_exclusions"),
+                        (deleted != 0, "deleted_usage"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(missing, reason)| missing.then_some(reason))
+                    .collect();
+                    report["financial"] = statement.compare(
+                        total.estimated_nano_usd.unwrap_or(0),
+                        &boundary,
+                        gaps,
+                    )?;
+                    report["financial"]["period_ended"] = ended.into();
+                    report["financial"]["scans_after_period"] = fresh.into();
                     report["financial"]["disputed_or_undated_suppressions"] = disputed.into();
-                    report["financial"]["uncertain_intervals"] = uncertain_intervals.into();
                     report["financial"]["all_scans_complete"] = all_scans_complete.into();
                     report["financial"]["unsettled_usage"] = unsettled.into();
                     report["financial"]["unresolved_baselines"] = unresolved_prefixes.into();
@@ -415,6 +467,10 @@ impl Api {
                 return Err("interval too long".into());
             }
         }
+        let statement = self.report.load_statement()?;
+        if self.report.statement.is_some() && statement.is_none() {
+            eprintln!("Statement omitted. Check the configured scope and date interval.");
+        }
         let report = Arc::new(self.report);
         // Fail before binding for unknown accounts, invalid prices or bad zones.
         let mut store = report.storage.connect(report.fleet, false).await?;
@@ -455,8 +511,23 @@ impl Api {
                 let Ok(_permit) = permits.try_acquire() else {
                     return response(StatusCode::TOO_MANY_REQUESTS, r#"{"error":"busy"}"#.into());
                 };
-                match tokio::time::timeout(std::time::Duration::from_secs(5), report.render(false))
+                // A suffix scan and baseline checks are optional. Preserve
+                // the ordinary usage budget if the enriched request fails.
+                if let Some(totals) = statement
+                    && let Ok(Ok(body)) = tokio::time::timeout(
+                        std::time::Duration::from_millis(1500),
+                        report.render_with(false, Some(totals)),
+                    )
                     .await
+                    && body.len() <= 512 * 1024
+                {
+                    return response(StatusCode::OK, body);
+                }
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    report.render_with(false, None),
+                )
+                .await
                 {
                     Ok(Ok(body)) if body.len() <= 512 * 1024 => response(StatusCode::OK, body),
                     _ => response(

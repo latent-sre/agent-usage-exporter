@@ -187,11 +187,11 @@ pub(super) fn merge_replay(known: &Fact, incoming: &Fact, revision: i64) -> Opti
         merged.provider = route;
         return Some(merged);
     }
+    merged.span.clone_from(&known.span);
     // Differently sampled copies can disagree about how late the
     // preceding reading was. Never shorten the potential usage interval.
     let start = known.interval_start.min(incoming.interval_start);
     merged.interval_start = known.interval_start;
-    merged.span.clone_from(&known.span);
     if &merged != known {
         return None;
     }

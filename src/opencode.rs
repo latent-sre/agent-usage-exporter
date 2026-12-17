@@ -31,7 +31,7 @@ WITH fresh AS (
   WHERE rowid > ? AND rowid <= ? AND type='assistant'
   ORDER BY rowid LIMIT ?
 )
-SELECT m.rowid AS rid,
+SELECT m.rowid AS rid, m.time_created AS created,
        CASE WHEN typeof(m.id)='text' AND length(CAST(m.id AS blob)) BETWEEN 1 AND 512 THEN m.id END AS id,
        CASE
          WHEN s.id IS NULL OR typeof(m.time_created)!='integer' OR typeof(s.time_created)!='integer' THEN NULL
@@ -469,7 +469,7 @@ fn decode(row: &SqliteRow, secret: &Key, batch: &mut Batch) -> Result<Option<Eve
             id: key(secret, &[b"opencode-message", id.as_bytes()]),
             model: Model::parse(model.as_deref()),
             time: Some(done / 1000),
-            interval_start: None,
+            interval_start: Some(row.try_get::<i64, _>("created")?.div_euclid(1000)),
             workload: None,
             span: None,
             tokens: Tokens {
@@ -536,9 +536,10 @@ impl History {
                         .filter(|id| !id.trim().is_empty())
                     {
                         batch.unfinished += 1;
-                        batch
-                            .pending_messages
-                            .push(key(secret, &[b"opencode-message", id.as_bytes()]));
+                        batch.pending_messages.push((
+                            key(secret, &[b"opencode-message", id.as_bytes()]),
+                            row.try_get::<i64, _>("created")?.div_euclid(1000),
+                        ));
                     } else {
                         batch.invalid += 1;
                     }

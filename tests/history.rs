@@ -261,6 +261,9 @@ entries=[{id="a",kind="charge",nano_usd=0},{id="b",kind="subscription",nano_usd=
     assert!(uncertain["financial"]["estimate_minus_net_nano_usd"].is_null());
 }
 
+#[path = "history/statement.rs"]
+mod statement;
+
 fn command(root: &Path, store: &[&str], args: &[&str]) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
         .current_dir(root)

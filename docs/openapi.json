@@ -59,11 +59,16 @@
           }},
           "conflicts": {"type": "integer"},
           "unknown_time": {"type": "integer"},
-          "financial": {"type": "object", "description": "Only when the operator supplies an authorized USD statement. Missing categories are null.", "properties": {
+          "financial": {"type": "object", "description": "Optional matching startup statement. Missing categories are null. A timeout or mismatch omits this block without suppressing usage.", "properties": {
             "currency": {"const": "USD"},
             "source": {"const": "operator_statement"},
             "unresolved_baselines": {"type": "integer", "minimum": 0},
             "disputed_or_undated_suppressions": {"type": "integer", "minimum": 0},
+            "period_ended": {"type": "boolean"},
+            "scans_after_period": {"type": "boolean"},
+            "comparison_gaps": {"type": "array", "items":{"type":"string"}},
+            "difference_min_nano_usd": {"type":["integer","null"]},
+            "difference_max_nano_usd": {"type":["integer","null"]},
             "uncertain_intervals": {"type": "integer", "minimum": 0},
             "all_scans_complete": {"type": "boolean"},
             "unsettled_usage": {"type": "boolean"},

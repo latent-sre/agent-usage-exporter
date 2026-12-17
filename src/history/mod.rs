@@ -172,6 +172,10 @@ enum ScanState {
 #[derive(Serialize, Deserialize)]
 struct Checkpoint {
     #[serde(default)]
+    scan_started: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scan_bounds: Option<(i64, i64)>,
+    #[serde(default)]
     scan: ScanState,
     #[serde(flatten)]
     cursor: reader::Cursor,
@@ -186,6 +190,8 @@ struct Checkpoint {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Unsettled {
     ids: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    starts: std::collections::BTreeMap<String, i64>,
     incomplete: bool,
 }
 
@@ -280,6 +286,8 @@ impl Import {
         let project = alias(b"project", &self.project);
         let task = alias(b"task", &self.task);
         for (agent, path, scope) in paths {
+            // Capture before opening a snapshot, never at the end of a long pass.
+            let scan_started = Some(i64::try_from(crate::now())?);
             let mut database = if agent == Agent::Opencode {
                 Some(crate::opencode::History::open(&path).await?)
             } else {
@@ -372,10 +380,16 @@ impl Import {
                 // resolve an earlier observation. Never retain raw IDs.
                 if !batch.pending_messages.is_empty() {
                     let pending = unsettled.get_or_insert_with(Unsettled::default);
-                    for id in &batch.pending_messages {
-                        if pending.ids.len() < 512 {
-                            pending.ids.insert(hex(*id));
-                        } else if !pending.ids.contains(&hex(*id)) {
+                    for (id, at) in &batch.pending_messages {
+                        let id = hex(*id);
+                        if pending.ids.len() < 512 || pending.ids.contains(&id) {
+                            pending.ids.insert(id.clone());
+                            pending
+                                .starts
+                                .entry(id)
+                                .and_modify(|t| *t = (*t).min(*at))
+                                .or_insert(*at);
+                        } else {
                             pending.incomplete = true;
                         }
                     }
@@ -383,6 +397,7 @@ impl Import {
                 if let Some(pending) = &mut unsettled {
                     for (usage, _) in &batch.usage {
                         pending.ids.remove(&hex(usage.id));
+                        pending.starts.remove(&hex(usage.id));
                     }
                 }
                 let invalid = batch.invalid + batch.huge;
@@ -435,21 +450,8 @@ impl Import {
                 } else {
                     ScanState::Complete
                 };
-                if batch.rows == 0
-                    && done
-                    && (next == scan_state
-                        || (scan_state == ScanState::Unknown
-                            && next == ScanState::Complete
-                            && counts.rows() == 0))
-                {
-                    // SQLx queues an implicit rollback on drop. A following
-                    // open can race the SQLite worker even after our file
-                    // lock is released. Complete the empty transaction here.
-                    if let Some(writer) = writer {
-                        writer.tx.rollback().await?;
-                    }
-                    break;
-                }
+                // A complete empty scan still proves how recently this
+                // source was examined, including a genuinely empty file.
                 if let Some(mut writer) = writer {
                     if let (Some(session), Some(totals)) =
                         (cursor.context.session, cursor.context.history_checkpoint())
@@ -520,6 +522,8 @@ impl Import {
                     );
                     scan_state = next;
                     let checkpoint = Checkpoint {
+                        scan_started,
+                        scan_bounds: bounded.then_some((start, end)),
                         scan: scan_state,
                         prefixes: prefixes.clone(),
                         unsettled: unsettled.clone(),

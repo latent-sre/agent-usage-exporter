@@ -84,6 +84,16 @@ nano_usd=100000000
         -19899380000_i64
     );
     assert_eq!(complete["financial"]["payments_nano_usd"], 19900000000_i64);
+    row_in(&mut db, "later", "other", 86401000, "openai", None).await;
+    run(root, &scope, IMPORT);
+    assert_eq!(
+        run(root, &scope, &report)["financial"]["unsettled_usage"],
+        false
+    );
+    sqlx::query("DELETE FROM session_message WHERE id='later'")
+        .execute(&mut db)
+        .await
+        .unwrap();
     row_in(&mut db, "PRIVATE-open", "other", 2000, "openai", None).await;
     for _ in 0..2 {
         assert_eq!(run(root, &scope, IMPORT)["unfinished"], 1);
@@ -103,13 +113,45 @@ nano_usd=100000000
     );
     assert_eq!(
         run(root, &scope, &["explain"])["lifetime_reconciliation"]["rows"]["unfinished"],
-        2
+        3
     );
 
+    row_in(
+        &mut db,
+        "cross",
+        "other",
+        86390000,
+        "openai",
+        Some(86420000),
+    )
+    .await;
+    run(root, &scope, IMPORT);
+    let crossing = run(root, &scope, &report);
+    assert_eq!(crossing["financial"]["uncertain_intervals"], 1);
+    assert!(crossing["financial"]["estimate_minus_net_nano_usd"].is_null());
+    assert!(crossing["financial"]["difference_max_nano_usd"].is_null());
+    private(
+        root,
+        "rates",
+        &fs::read_to_string(root.join("rates"))
+            .unwrap()
+            .replace("until=4", "until=90000"),
+    );
+    let crossing = run(root, &scope, &report);
+    assert_eq!(
+        crossing["financial"]["difference_min_nano_usd"],
+        -19898760000_i64
+    );
+    assert_eq!(
+        crossing["financial"]["difference_max_nano_usd"],
+        -19898140000_i64
+    );
     for bad in [
         statement.replace("PRIVATE", "other"),
         statement.replace("01-02", "01-03"),
         statement.replace("USD", "EUR"),
+        statement.replace("UTC", "Europe/London"),
+        statement.replace("local", "shared"),
         format!("{statement}{zero}{zero}"),
     ] {
         private(root, "bill", &bad);

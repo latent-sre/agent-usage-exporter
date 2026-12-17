@@ -81,6 +81,9 @@ impl Book {
     }
 }
 impl Rate {
+    pub fn covers_start(&self, start: i64) -> bool {
+        self.from <= start && start < self.until
+    }
     pub fn estimate(&self, kind: &str, n: u64) -> Option<u64> {
         n.checked_mul((*self.nano_usd.get(kind)?).into())
     }
