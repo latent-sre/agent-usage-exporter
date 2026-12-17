@@ -201,6 +201,19 @@ On 2026-12-16 UTC the Linux amd64 release build of `61ccd6d` with Rust 1.100.1 r
 | Complete 600 unfinished rows in place, exceeding the 512-row tracking limit | 30,000 output tokens visible in 560 ms from commit |
 | Remove and restore the closed database, then append one step | Reader down then up. Output held at 30,000 and advanced to 30,050. Sampled peak RSS 16,128 KiB |
 
-A separate [stack restart](../examples/README.md#opencode-and-codex) kept the WAL writer open. After a single offline completion the scrape, Prometheus via Alloy, Grafana queries and both decoded OTLP transports showed 1,080 recovered and zero live. The next completion added 1,080 live without changing recovery. This used Grafana 13.4.0, Prometheus 3.17.0, Alloy 1.22.1 and Collector 0.167.0.
+A separate [stack restart](../examples/README.md#restart-recovery) on the same 2026-12-16 UTC build of `61ccd6d` kept the WAL writer open. After a single offline completion the scrape, Prometheus via Alloy, Grafana queries and both decoded OTLP transports showed 1,080 recovered and zero live. The next completion added 1,080 live without changing recovery. This used Grafana 13.4.0, Prometheus 3.17.0, Alloy 1.22.1 and Collector 0.167.0.
 
-The [OpenCode 2.5.1 CLI statistics comparison](../trials/parser-comparison/README.md#opencode-fork-and-provider-trial) used synthetic rows on Linux x86-64. The load and restart fixtures use its relevant table layout. Coverage includes disjoint token classes, service and model labels, inherited copies, in-place completion and downtime. There was no authenticated inference, production change, receipt guarantee or observation of real billing. See [live reader limits](preview.md#opencode-live-input) for settled edits, file replacement and sidecars. These single runs include polling delay and exclude browser refresh.
+The [OpenCode 2.5.1 CLI statistics comparison](../trials/parser-comparison/README.md#opencode-fork-and-provider-trial) used synthetic rows on Linux x86-64. The original load trial used five message columns. The restart trial included sequence and update time. Neither is a full CLI schema. Coverage includes disjoint token classes, service and model labels, inherited copies, in-place completion and downtime. There was no authenticated inference, production change, receipt guarantee or observation of real billing. See [live reader limits](preview.md#opencode-live-input) for settled edits, file replacement and sidecars. These single runs include polling delay and exclude browser refresh.
+
+### Repeat with a live writer
+
+On 2026-12-17 UTC on the same VM, the load and stack tests used a [shared seven-column message fixture](../examples/opencode_fixture.py). The workload spans 32 full pages of 128 messages. Each contains 2,100 bytes of synthetic marker text. The 600 completions exceed the pending limit by 88, preserve IDs and advance the update time. The two [restart exercises](../examples/README.md#restart-recovery) on the optimized Linux amd64 build of `61ccd6d` passed independently. With no intervening write all five destinations saw zero recovered and zero live. With one offline completion they saw 1,080 recovered and zero live, followed by 1,080 fresh.
+
+Both x86-64 musl builds used Rust 1.100.1 and the same isolated test. Each sample must reach healthy with zero live tokens, show exactly 30,000 output after overflow, report unavailable while the writer commits to the temporarily renamed directory, catch up to 30,050 on restoration and reach 30,100 after one more write. Each expected sample has a 15-second timeout. All six runs passed. Timings include polling and are observations, not a throughput guarantee.
+
+| Build, three warm runs | Startup ms | Completion ms | Peak KiB | Idle ticks in 5 s |
+| --- | --- | --- | --- | --- |
+| `61ccd6d` | 344, 332, 345 | 671, 644, 634 | 13,396, 13,524, 13,384 | 0, 2, 2 |
+| Earlier combined tree `ef07b195` | 340, 330, 331 | 634, 641, 642 | 13,648, 13,760, 13,952 | 1, 0, 1 |
+
+Linux read character counts held steady. Median completion differed by 3 ms, within the observed spread. This tests the whole service with both builds. The [standalone parser trial](../trials/parser-comparison/README.md#opencode-live-reader) covers a different workload.
