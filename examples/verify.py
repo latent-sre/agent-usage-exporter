@@ -785,14 +785,14 @@ if __name__ == "__main__":
     parser.add_argument("--upgrade-from", type=Path,
                         help="start recovery test with a previous executable before switching to --binary")
     args = parser.parse_args()
-    if args.shared_history and not args.opencode:
-        parser.error("--shared-history requires --opencode")
     if args.opencode and (args.recovery or args.native or args.headless or args.hold):
         parser.error("--opencode requires the automated OpenCode and Codex file test")
     if args.upgrade_from and not args.recovery:
         parser.error("--upgrade-from requires --recovery")
     if args.recovery and (args.native or args.headless or args.hold):
         parser.error("--recovery requires the automated file test")
+    if args.shared_history and not args.opencode:
+        parser.error("--shared-history requires --opencode")
     with tempfile.TemporaryDirectory() as directory:
         processes = []
         try:
