@@ -1,8 +1,25 @@
 # Private candidate measurements
 
-The synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The [installed CLI checks](#installed-cli-checks) and [earlier Antigravity check](#antigravity-cli-provider-check) used real clients. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
+Unless dated separately, the synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The [installed CLI checks](#installed-cli-checks) and [earlier Antigravity check](#antigravity-cli-provider-check) used real clients. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
 
 ## v0.2 combined rehearsal
+
+### Standards and roadmap follow-up
+
+On 2026-12-17 UTC, an isolated rehearsal combined PRs #23 through #30 at `58bf6b3`, `8245110`, `1cae447`, `b126003`, `b7b1c8c`, `ec29006`, `6a42a30`, `f85054d` on `61ccd6d`. The development tree was `3249110cbcf7555ed22d707d7cf7ce1b13b62c70`. The [preparation step](release.md#prepare-the-v02-version) changed only the three version files in the disposable checkout. The resulting RC1 tree was `c3bd103afe93298cc3655fef357c61f1cafee32f`. At rehearsal time both main and the preparation PR retained the development version. These measurements describe proposed code only. Recheck the approved main revision before any release.
+
+| Boundary | Synthetic result |
+| --- | --- |
+| Verification | Rust 1.100.1 on Linux amd64 passed 159 regular tests, 24 disposable PostgreSQL 18.7 tests and 159 static musl tests. Formatting, Clippy, rustdoc, lint, license and dependency checks passed |
+| Accounting | A rejected 51-token output could not supply a service for a 50-token original corrected to 60. A compatible copy filled missing evidence. Conflicting services left 1,090 corrected tokens under unknown in either order. Account reassignment previews preserved model, agent, provider and global totals |
+| Period coverage | A fully covered empty month returned estimate zero and a difference of −20,000,000,000 nanodollars. The tests required explicit confirmation for retirement, preserved earlier gaps and reactivated the input on import. A synthetic $3,000 estimate against a $200 bill showed 15× without claiming savings |
+| Distribution | The amd64 executable was 17,238,968 bytes and arm64 was 14,830,288 bytes. Both matched the Docker layers. A separate consumer verified a simulated fingerprint, accepted the corresponding signature and rejected both a changed manifest and the same manifest signed by a second key. Both extracted demos gave 32 events and 33,511 tokens. Local arm64 used QEMU |
+| Workflow | Chromium and Firefox matched the 33,511-token demo, workload filtering, empty history, missing values, a Chicago daylight-saving boundary, downloads and a 35% quota. The integrated dashboard matched the recorded $19.90 net and a sustainable pace of 3.5 points per hour |
+| Replay | The scrape, Prometheus through Alloy, Grafana and both decoded OTLP transports agreed. SQLite, direct PostgreSQL and hybrid each retained 2,240 tokens on replay. A restart with no writes added zero. One offline step recovered 1,080 with zero live. The next step added 1,080 live. The Go trial verified distinct deadlines and independent weekly expiry and renewal |
+| Recovery and capacity | The v0.1 RC1 upgrade preserved the hybrid queue through a mismatched protocol. A pending 50 joined 80 once. The live upgrade counted the next 1,105 Claude tokens once. At 4 MiB, recorder health fell from 1 to 0 at all five destinations and live quota still updated to 45%. A 1.7-second database lock omitted the optional financial comparison while the daily API returned the 80 usage tokens |
+| Scope | No production key, tag, external publication, provider account or deployment. The release signer still needs independent confirmation by the maintainer. Real subscriptions and forecast accuracy remain unverified |
+
+The same run before the accepted-original fix used tree `2039753f92e25399cba2f00cbc6bd05b70f0521b`. The follow-up preparation script at `1a956a4` also checks that all component paths are tracked. Its combined preview left the working tree unchanged and its applied version files matched those of the tested RC1 tree. A checkout of the preparation branch alone failed the missing-component check before any edit.
 
 ### Initial review follow-up, superseded
 
