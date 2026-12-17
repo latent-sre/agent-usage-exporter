@@ -87,12 +87,22 @@
           "observed_remaining_percent": {"type": ["number","null"], "minimum": 0, "maximum": 100},
           "independent_windows": {"type": "integer", "minimum": 1, "description": "Observed windows, including unscored ones"},
           "projection": {"oneOf": [{"$ref": "#/components/schemas/Projection"}, {"type": "null"}]},
-          "withheld": {"enum": [null,"missing_reset","missing_ratio","sparse","discontinuous","stale","refresh_required"]},
+          "withheld": {"enum": [null,"missing_reset","missing_ratio","sparse","discontinuous","stale","refresh_required","conflicting_observations"]},
           "backtest": {
             "type": "object",
             "required": ["prediction_at","recent","same_weekday_utc"],
             "properties": {
               "prediction_at": {"const": "third_observation"},
+              "excluded": {
+                "type": "object", "description": "Windows excluded before scoring either method, one reason per window",
+                "properties": {
+                  "conflicting_observations": {"type":"integer","minimum":0},
+                  "inconsistent_reset": {"type":"integer","minimum":0},
+                  "missing_ratio": {"type":"integer","minimum":0},
+                  "balance_increased": {"type":"integer","minimum":0},
+                  "outcome_unknown": {"type":"integer","minimum":0}
+                }
+              },
               "recent": {"$ref": "#/components/schemas/ForecastScore"},
               "same_weekday_utc": {"$ref": "#/components/schemas/ForecastScore"}
             }

@@ -10,7 +10,16 @@ const mode = live ? {
   views: {overview: 'Overview', usage: 'Usage', workloads: 'Workloads', models: 'Models', costs: 'Costs', system: 'System'}
 }
 const number = n => n == null ? 'Unknown' : n.toLocaleString('en-US')
-const usd = n => !Number.isSafeInteger(n) ? 'Unknown' : '$' + (n / 1e9).toFixed(9).replace(/0{1,7}$/, '')
+function usd(n) {
+  if (!Number.isSafeInteger(n)) return 'Unknown'
+  const digits = String(Math.abs(n)).padStart(10, '0')
+  return (n < 0 ? '$-' : '$') + digits.slice(0, -9) + '.' + digits.slice(-9).replace(/0{1,7}$/, '')
+}
+function rate(n) {
+  if (n == null) return 'Unknown'
+  if (n > 0 && n < 0.000001) return '<0.000001'
+  return n.toLocaleString('en-US', {maximumFractionDigits: 6})
+}
 const when = t => t == null ? 'Unknown' : new Date(t * 1000).toLocaleString()
 const sum = (rows, field) => rows.reduce((n, r) => n + r[field], 0)
 let forecastsMissing = false
@@ -128,14 +137,8 @@ function render() {
     table('API-equivalent estimates', ['Day','Agent','Model','Unpriced','Estimate'],
       rows.map(r => [r.date, r.agent, r.model, number(r.usage.unpriced_tokens), usd(r.usage.estimated_nano_usd)]),
       'Estimated from priced classes only. Price version ' + (data.pricing_version ?? 'unavailable') + '.')
-    if (data.financial) {
-      const ratio = data.financial.estimate_to_net_ratio
-      table('Recorded cash flows', ['Measure','USD'], Object.entries(data.financial)
-        .filter(([k]) => k.endsWith('_nano_usd')).map(([k,v]) => [k.replace('_nano_usd','').replaceAll('_',' '),usd(v)]),
-        'Full authorized interval. Usage filters do not allocate payments. ' +
-        (ratio == null ? '' : 'Estimate / net ' + number(ratio) + ' ×. ') +
-        'A cost difference cannot establish realized cash savings.')
-    } else section('Payments unavailable','A token estimate cannot establish an invoice or a subscription payment.')
+    if (data.financial) statement(data.financial, fullScope)
+    else section('Payments unavailable','No matching statement returned. Check the account and dates or retry the report.')
     return
   }
   if (active === 'workloads') {
@@ -164,9 +167,62 @@ function render() {
     [key, number(v.events), number(v.tokens), number(Math.round(v.tokens / v.events))]),
     'An event may cover several requests. Versions and workload mix are unavailable for comparison.')
 }
+function statement(bill, fullScope) {
+  const period = data.since + ' through ' + nextDay(data.until, -1) + ' · ' + data.zone
+  const categories = ['subscriptions', 'charges', 'credits', 'payments', 'net']
+  table('Recorded cash flows', ['Measure','USD'], categories.map(key => [key, usd(bill[key + '_nano_usd'])]),
+    period + ' · Payments are separate from net. Filters cannot allocate these amounts.')
+  if (!fullScope) return section('Comparison hidden', 'Reset the filters to compare the full statement period.')
+  const gaps = bill.comparison_gaps ?? []
+  if (gaps.length) {
+    const reasons = {
+      period_open: 'The statement period is still open.',
+      scan_before_period_end: 'Scan every selected source after the period ends.',
+      incomplete_scan: 'Finish the outstanding source scans.',
+      unsettled_usage: 'Reconcile unfinished usage with a matching completion.',
+      missing_scanner_evidence: 'Check coverage against the original source files.',
+      unresolved_baseline: 'Find an earlier reading that establishes the starting counters.',
+      missing_quantities: 'Some usage lacks required token quantities.',
+      unpriced_tokens: 'Supply effective prices for all recorded token classes.',
+      disputed_evidence: 'Review conflicting observations or suppressions.',
+      undated_usage: 'Some usage lacks a reliable timestamp.',
+      unbounded_exclusions: 'Excluded activity may fall inside this interval.',
+      deleted_usage: 'The selected scope includes deleted usage.',
+      incomplete_statement: 'Provide charges, subscriptions and credits, including known zeroes.',
+      unpriced_interval: 'A crossing interval lacks a consistent price.'
+    }
+    const card = section('Comparison withheld', 'The recorded amounts and any partial estimate remain separate.')
+    const list = el('ul')
+    for (const gap of gaps) list.append(el('li', reasons[gap] ?? gap.replaceAll('_',' ')))
+    card.append(list)
+    return
+  }
+  const point = bill.estimate_minus_net_nano_usd
+  const low = bill.difference_min_nano_usd, high = bill.difference_max_nano_usd
+  const ratio = bill.estimate_to_net_ratio
+  let result
+  if (Number.isSafeInteger(point)) {
+    result = usd(point) + (ratio == null ? '' : ' · Estimate / net ' + rate(ratio) + ' ×')
+  } else if (Number.isSafeInteger(low) && Number.isSafeInteger(high)) {
+    result = usd(low) + ' to ' + usd(high) + ' · Intervals crossing the period boundary ' + number(bill.uncertain_intervals)
+  } else return section('Comparison unavailable', 'Check the full JSON report for precise amounts and coverage.')
+  section('API estimate minus net', result + '. This calculation cannot establish cash savings.')
+}
 function read(path, control) {
   return fetch(path, {headers: {Authorization:'Bearer ' + token},
     cache:'no-store', redirect:'error', signal:control.signal})
+}
+function showBacktest(name, backtest) {
+  if (!backtest) return
+  const scores = [['Recent', backtest.recent], ['Same weekday', backtest.same_weekday_utc]]
+  const excluded = Object.entries(backtest.excluded ?? {}).filter(([,count]) => count > 0)
+    .map(([reason, count]) => reason.replaceAll('_',' ') + ' · ' + number(count))
+  const hint = 'One decision per eligible window at the third reading. Timing uses the first observed zero.' +
+    (excluded.length ? ' Excluded windows — ' + excluded.join(', ') + '.' : '')
+  table('Forecast history · ' + name, ['Method','Eligible','Withheld','False warnings','Missed exhaustions','Timed','Mean error'],
+    scores.map(([method, score]) => [method, number(score.windows), number(score.withheld),
+      number(score.false_warnings), number(score.missed_exhaustions), number(score.timed),
+      score.timed ? number(score.absolute_error_seconds / score.timed) + ' s' : 'Unknown']), hint)
 }
 async function projections() {
   const card = section('Forecasts', 'Recent rate held constant until reset. Rates use percentage points per hour.')
@@ -197,25 +253,27 @@ async function projections() {
       const support = number(meter.independent_windows) + ' observed window(s)'
       const label = name + ' · ' + support
       if (!projection) {
-        card.append(el('p', label + ' · Withheld · ' + meter.withheld.replaceAll('_',' ')))
+        section(label, 'Withheld · ' + meter.withheld.replaceAll('_',' '))
+        showBacktest(name, meter.backtest)
         continue
       }
       const pace = projection.above_sustainable_rate ? 'Above sustainable pace' : 'Within sustainable pace'
       const current = number(meter.observed_remaining_percent) + '% at ' + when(meter.observed_at)
       const scenarios = (projection.scenarios ?? []).map(scenario => [
         scenario.multiplier === 1 ? 'Recent' : number(scenario.multiplier) + ' × recent',
-        number(scenario.points_per_hour),
+        rate(scenario.points_per_hour),
         scenario.exhaustion_at == null ? 'No exhaustion before reset' : when(scenario.exhaustion_at),
         number(scenario.unused_percent) + '%'])
       const weekday = projection.same_weekday_utc
       const history = weekday?.points_per_hour == null ? 'Weekday comparison unavailable' :
-        'Same UTC weekday ' + number(weekday.points_per_hour) + ' points / hour over ' +
+        'Same UTC weekday ' + rate(weekday.points_per_hour) + ' points / hour over ' +
           number(weekday.support_windows) + ' previous window(s)' +
           (weekday.above_historical_range ? ' · Above historical range' : '')
       table(label, ['Scenario','Points / hour','Exhaustion','Unused'], scenarios,
-        current + ' · ' + pace + ' · Sustainable ' + number(projection.sustainable_points_per_hour) +
+        current + ' · ' + pace + ' · Sustainable ' + rate(projection.sustainable_points_per_hour) +
         ' points / hour · Based on ' + number(projection.observations) + ' readings in ' +
         number(projection.support_windows) + ' window(s) · ' + history)
+      showBacktest(name, meter.backtest)
     }
   } catch {
     if (!control.signal.aborted) message.textContent = 'Forecast request failed. Retrying at the next refresh.'

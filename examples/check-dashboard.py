@@ -145,25 +145,6 @@ def verify_calendar(page, binary, root):
     with opened(page, binary, root, command):
         page.get_by_text("No recorded usage", exact=True).wait_for()
         assert page.locator(".stat b").all_text_contents() == ["0", "0", "0", "Unknown"]
-    # The optional statement reader can confirm a zero across a fully
-    # scanned empty period. This branch can exercise that API contract
-    # without depending on statement support in the binary under test.
-    period = [*command[:-1], "2026-03-10"]
-    empty = json.loads(subprocess.check_output([binary, "report", "--daily", *period[3:]], cwd=root))
-    assert empty["groups"] == []
-    empty["total"]["estimated_nano_usd"] = 0
-    empty["financial"] = {"net_nano_usd": 20_000_000_000, "estimate_minus_net_nano_usd": -20_000_000_000}
-    page.route("**/api/v1/usage/daily", lambda route: route.fulfill(json=empty), times=1)
-    with opened(page, binary, root, period):
-        page.get_by_role("button", name="Costs").click()
-        estimate = page.locator(".stat b").last
-        assert estimate.text_content() == "$0.00", estimate.text_content()
-        assert "-20.00" in page.locator("#content").text_content()
-        page.locator("#through").fill("2026-03-08")
-        page.locator("#through").dispatch_event("change")
-        assert estimate.text_content() == "Unknown"
-        page.locator("#reset").click()
-        assert estimate.text_content() == "$0.00"
     observations = [("2026-03-08T05:59:59Z", 100), ("2026-03-08T06:00:00Z", 10),
                     ("2026-03-09T04:59:59Z", 20), ("2026-03-09T05:00:00Z", 200)]
     with source.open("a") as out:
@@ -194,6 +175,104 @@ def verify_quota(page, binary, root):
         page.get_by_text("Forecasts are unavailable in this build or profile.", exact=True).wait_for()
 
 
+def verify_statements(page, binary, root):
+    def private(name, text):
+        path = root / name
+        path.touch(mode=0o600)
+        path.write_text(text)
+
+    private("bill", """version=1
+account="demo"
+scope="local"
+currency="USD"
+zone="UTC"
+since="2026-03-01"
+until="2026-04-01"
+entries=[{id="fee",kind="subscription",nano_usd=20000000000},{id="usage",kind="charge",nano_usd=0},
+         {id="credit",kind="credit",nano_usd=0},{id="settled",kind="payment",nano_usd=20000000000}]
+""")
+    private("rates", """version=1
+currency="USD"
+[[rates]]
+agent="codex"
+model="gpt-5"
+from=0
+until=4102444800
+nano_usd={input_inclusive=1,output_inclusive=2}
+""")
+    scope = ["--account", "demo"]
+    command = ["api", "--token-file", "auth", *scope, "--since", "2026-03-01", "--until", "2026-04-01",
+               "--statement", "bill", "--prices", "rates"]
+    source = root / "codex"
+    source.write_text("")
+    ingest = [binary, "import", *scope, "--codex", "codex"]
+    subprocess.run(ingest, cwd=root, check=True, stdout=subprocess.DEVNULL)
+    with opened(page, binary, root, command):
+        page.get_by_role("button", name="Costs").click()
+        estimate = page.locator(".stat b").last
+        assert estimate.text_content() == "$0.00"
+        assert "$-20.00" in page.locator("#content").text_content()
+        page.locator("#through").fill("2026-03-08")
+        page.locator("#through").dispatch_event("change")
+        assert estimate.text_content() == "Unknown"
+        assert "Comparison hidden" in page.locator("#content").text_content()
+        assert "$-20.00" not in page.locator("#content").text_content()
+        page.locator("#reset").click()
+        assert estimate.text_content() == "$0.00"
+
+    def sample(stamp, n):
+        return dict(type="event_msg", timestamp=stamp, payload=dict(type="token_count",
+                    info=dict(total_token_usage=dict(input_tokens=n, output_tokens=n))))
+
+    rows = [dict(type="session_meta", payload=dict(id="PRIVATE")),
+            dict(type="turn_context", payload=dict(model="gpt-5")),
+            sample("2026-02-28T23:59:00Z", 0), sample("2026-03-01T00:01:00Z", 10)]
+    with source.open("a") as out:
+        for row in rows:
+            print(json.dumps(row), file=out)
+    subprocess.run(ingest, cwd=root, check=True, stdout=subprocess.DEVNULL)
+    with opened(page, binary, root, command):
+        page.get_by_role("button", name="Costs").click()
+        # The whole 10 * (1 + 2) nanodollar increment could belong to either month.
+        assert "$-20.00 to $-19.99999997" in page.locator("#content").text_content()
+        assert page.get_by_role("table", name="Recorded cash flows").locator("tbody tr").count() == 5
+    with opened(page, binary, root, command[:-2]):
+        page.get_by_role("button", name="Costs").click()
+        content = page.locator("#content").text_content()
+        assert "Comparison withheld" in content and "effective prices" in content
+        assert "API estimate minus net" not in content
+
+
+def verify_forecasts(page, binary, root):
+    trend = root / "trend"
+    trend.mkdir(mode=0o700)
+    history = trend / "observations.jsonl"
+    history.touch(mode=0o600)
+    (root / "empty").write_text("")
+    now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+    with history.open("w") as out:
+        for i in range(3):
+            start = now - 3600 - (2 - i) * 604800
+            levels = [(0, .2), (1800, .15), (3600, .1)]
+            if i < 2:
+                levels.append((7260, 0))
+            if i == 1:
+                levels.append((10799, .8))
+            for delta, left in levels:
+                print(json.dumps(dict(agent="codex", bucket="primary", window="weekly",
+                                      at=start + delta, reset=start + 10800, remaining=left)), file=out)
+    command = ["serve", "--codex", "empty", "--codex-quota", "--forecast-dir", "trend",
+               "--scrape-token-file", "auth"]
+    with opened(page, binary, root, command):
+        page.get_by_role("button", name="Subscriptions").click()
+        score = page.get_by_role("table", name="Forecast history", exact=False)
+        score.wait_for(timeout=12000)
+        values = score.locator("tbody tr").first.locator("td").all_text_contents()
+        assert values == ["Recent", "1", "0", "0", "0", "1", "60 s"], values
+        assert "balance increased · 1" in page.locator("#content").text_content()
+        assert "Above sustainable pace" in page.locator("#content").text_content()
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, sync_playwright() as driver:
         executable = Path(sys.argv[1]).resolve()
@@ -210,6 +289,10 @@ if __name__ == "__main__":
         calendar = Path(tmp) / "calendar"
         calendar.mkdir(mode=0o700)
         verify_calendar(tab, executable, calendar)
+        checks = Path(tmp) / "comparison"
+        checks.mkdir(mode=0o700)
+        verify_statements(tab, executable, checks)
+        verify_forecasts(tab, executable, checks)
         browser.close()
         assert not errors, errors
-        print("Dashboard matched demo totals, workload filters, live activity, 35% quota, empty history and Chicago DST.")
+        print("Dashboard matched demo totals, workload filters, live activity, 35% quota, DST, forecast exclusions and statement comparisons.")

@@ -447,11 +447,71 @@ fn contradictory_instants_neither_score_nor_train_weekday_estimates() {
             );
             assert_eq!(meter["backtest"]["same_weekday_utc"]["windows"], accepted);
             assert_eq!(
+                meter["backtest"]["excluded"]["conflicting_observations"],
+                1 - accepted
+            );
+            assert_eq!(
                 meter["projection"]["same_weekday_utc"]["support_windows"],
                 accepted
             );
         }
     }
+}
+
+#[test]
+fn simultaneous_conflicts_do_not_select_a_balance_or_reset_by_file_order() {
+    let dir = tempfile::tempdir().unwrap();
+    for reset in [18000, 19000] {
+        let mut rows = vec![
+            sample(0, 18000, 0.9),
+            sample(600, 18000, 0.8),
+            sample(1200, 18000, 0.7),
+            sample(1200, reset, 0.3),
+        ];
+        let first = forecast(dir.path(), &rows, 1200);
+        rows.swap(2, 3);
+        assert_eq!(first, forecast(dir.path(), &rows, 1200));
+        let meter = &first["meters"][0];
+        assert!(meter["observed_remaining_percent"].is_null());
+        assert_eq!(meter["reset"], json!((reset == 18000).then_some(reset)));
+        assert_eq!(meter["withheld"], "conflicting_observations");
+        rows.extend([sample(1500, 18000, 0.5), sample(1800, 18000, 0.48)]);
+        assert!(forecast(dir.path(), &rows, 1800)["meters"][0]["projection"].is_null());
+        rows.push(sample(2100, 18000, 0.46));
+        assert_eq!(
+            forecast(dir.path(), &rows, 2100)["meters"][0]["projection"]["observations"],
+            3
+        );
+    }
+}
+
+#[test]
+fn exhausted_then_refilled_before_reset_cannot_validate_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = vec![
+        sample(0, 10800, 0.2),
+        sample(1800, 10800, 0.15),
+        sample(3600, 10800, 0.1),
+        sample(7200, 10800, 0.0),
+        sample(10799, 10800, 0.8),
+    ];
+    for i in 1..=2 {
+        let t = i * 604800;
+        rows.extend([
+            sample(t, t + 10800, 0.2),
+            sample(t + 1800, t + 10800, 0.15),
+            sample(t + 3600, t + 10800, 0.1),
+        ]);
+    }
+    let report = forecast(dir.path(), &rows, 2 * 604800 + 3600);
+    let meter = &report["meters"][0];
+    assert_eq!(meter["backtest"]["recent"]["windows"], 0);
+    assert_eq!(meter["backtest"]["excluded"]["balance_increased"], 1);
+    assert_eq!(meter["backtest"]["excluded"]["outcome_unknown"], 1);
+    assert_eq!(
+        meter["projection"]["same_weekday_utc"]["support_windows"],
+        0
+    );
 }
 
 #[test]
