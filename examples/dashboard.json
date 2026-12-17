@@ -203,6 +203,17 @@
       "fieldConfig": {"defaults": {"noValue": "Unknown", "mappings": [{"type": "value", "options": {"0": {"text": "Enabled"}, "1": {"text": "Disabled"}}}]}}
     },
     {
+      "id": 34,
+      "type": "stat",
+      "title": "Forecast recorder",
+      "description": "The recorder stops on a write error or at 4 MiB. Stop the exporter and archive its private history before restarting.",
+      "gridPos": {"x": 0, "y": 51, "w": 24, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_forecast_recorder_up", "instant": true, "range": false, "legendFormat": "{{instance}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"noValue": "No recorder data", "mappings": [{"type": "value", "options": {"0": {"text": "Stopped", "color": "red"}, "1": {"text": "Recording", "color": "green"}}}]}}
+    },
+    {
       "id": 31,
       "type": "stat",
       "title": "Recovered tokens at restart",

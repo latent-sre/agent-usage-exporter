@@ -4,6 +4,22 @@
   "servers": [{"url": "http://127.0.0.1:9109"}],
   "security": [{"reportToken": []}],
   "paths": {
+    "/api/v1/forecast": {
+      "servers": [{"url": "http://127.0.0.1:9108"}],
+      "get": {
+        "operationId": "localForecast",
+        "security": [{"scrapeToken": []}],
+        "description": "Optional live listener for one isolated local profile. Returns the last observations even after expiry. Requests cannot override the profile or time.",
+        "responses": {
+          "200": {"description": "Observed meters and conditional projections", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Forecast"}}}},
+          "400": {"description": "Query parameter supplied"},
+          "401": {"description": "Missing or incorrect scrape token"},
+          "404": {"description": "Recording or the protected live endpoint is disabled"},
+          "429": {"description": "Another forecast is running"},
+          "503": {"description": "Observation history unavailable"}
+        }
+      }
+    },
     "/api/v1/usage/daily": {
       "get": {
         "operationId": "dailyUsage",
@@ -19,8 +35,92 @@
     }
   },
   "components": {
-    "securitySchemes": {"reportToken": {"type": "http", "scheme": "bearer"}},
+    "securitySchemes": {"reportToken": {"type": "http", "scheme": "bearer"}, "scrapeToken": {"type": "http", "scheme": "bearer"}},
     "schemas": {
+      "Forecast": {
+        "type": "object",
+        "required": ["as_of","scope","meters","invalid_rows","incomplete_tail"],
+        "properties": {
+          "as_of": {"type": "integer", "description": "Unix seconds"},
+          "scope": {"const": "local"},
+          "invalid_rows": {"type": "integer", "minimum": 0},
+          "incomplete_tail": {"type": "boolean"},
+          "meters": {"type": "array", "items": {"$ref": "#/components/schemas/ForecastMeter"}}
+        }
+      },
+      "ForecastMeter": {
+        "type": "object",
+        "required": ["agent","bucket","window","observed_at","observed_subsec_ns","reset","observed_remaining_percent","independent_windows","projection","withheld","backtest"],
+        "properties": {
+          "agent": {"enum": ["claude","codex","agy","opencode"]},
+          "bucket": {"type": "string"},
+          "window": {"enum": ["hourly","five_hour","daily","weekly","monthly"]},
+          "observed_at": {"type": "integer", "description": "Unix seconds"},
+          "observed_subsec_ns": {"type": "integer", "minimum": 0, "maximum": 999999999},
+          "reset": {"type": ["integer","null"], "description": "Unix seconds"},
+          "observed_remaining_percent": {"type": ["number","null"], "minimum": 0, "maximum": 100},
+          "independent_windows": {"type": "integer", "minimum": 1, "description": "Observed windows, including unscored ones"},
+          "projection": {"oneOf": [{"$ref": "#/components/schemas/Projection"}, {"type": "null"}]},
+          "withheld": {"enum": [null,"missing_reset","missing_ratio","sparse","discontinuous","stale","refresh_required"]},
+          "backtest": {
+            "type": "object",
+            "required": ["prediction_at","recent","same_weekday_utc"],
+            "properties": {
+              "prediction_at": {"const": "third_observation"},
+              "recent": {"$ref": "#/components/schemas/ForecastScore"},
+              "same_weekday_utc": {"$ref": "#/components/schemas/ForecastScore"}
+            }
+          }
+        }
+      },
+      "Projection": {
+        "type": "object",
+        "description": "Constant percentage points per hour from the last observation to its fixed reset. A null exhaustion time means no exhaustion before reset.",
+        "required": ["assumption","confidence","support_windows","observations","span_seconds","points_per_hour","exhaustion_at","unused_percent","sustainable_points_per_hour","above_sustainable_rate","scenarios","same_weekday_utc"],
+        "properties": {
+          "assumption": {"const": "constant_recent_rate"},
+          "confidence": {"const": "single_window"},
+          "support_windows": {"const": 1},
+          "observations": {"type": "integer", "minimum": 3},
+          "span_seconds": {"type": "integer", "minimum": 600, "maximum": 21600},
+          "points_per_hour": {"type": "number", "minimum": 0},
+          "exhaustion_at": {"type": ["integer","null"], "description": "Unix seconds"},
+          "unused_percent": {"type": "number", "minimum": 0, "maximum": 100},
+          "sustainable_points_per_hour": {"type": "number", "minimum": 0},
+          "above_sustainable_rate": {"type": "boolean"},
+          "scenarios": {"type": "array", "minItems": 3, "maxItems": 3, "items": {
+            "type": "object", "required": ["multiplier","points_per_hour","exhaustion_at","unused_percent"],
+            "properties": {
+              "multiplier": {"enum": [0.5,1,1.5]},
+              "points_per_hour": {"type": "number", "minimum": 0},
+              "exhaustion_at": {"type": ["integer","null"], "description": "Unix seconds"},
+              "unused_percent": {"type": "number", "minimum": 0, "maximum": 100}
+            }
+          }},
+          "same_weekday_utc": {
+            "type": "object",
+            "required": ["support_windows","points_per_hour","above_historical_range"],
+            "properties": {
+              "support_windows": {"type": "integer", "minimum": 0},
+              "points_per_hour": {"type": ["number","null"], "minimum": 0},
+              "above_historical_range": {"type": ["boolean","null"]}
+            }
+          }
+        }
+      },
+      "ForecastScore": {
+        "type": "object",
+        "required": ["windows","withheld","false_warnings","missed_exhaustions","timed","absolute_error_seconds","support_windows"],
+        "properties": {
+          "windows": {"type": "integer", "minimum": 0},
+          "withheld": {"type": "integer", "minimum": 0},
+          "false_warnings": {"type": "integer", "minimum": 0},
+          "missed_exhaustions": {"type": "integer", "minimum": 0},
+          "timed": {"type": "integer", "minimum": 0},
+          "absolute_error_seconds": {"type": "integer", "minimum": 0},
+          "support_windows": {"type": "integer", "minimum": 0, "description": "Distinct windows behind the most recent issued prediction, zero if none"}
+        }
+      },
       "Usage": {
         "type": "object",
         "required": ["events", "tokens", "quantities", "estimated_nano_usd", "unpriced_tokens"],

@@ -16,6 +16,8 @@ The script warms up Codex with one output token, then appends the same synthetic
 | Codex | 400 uncached input, 600 reads, 50 output, 30 reasoning, followed by 37 total-only tokens | 51 output including warm-up, 1,118 reported including warm-up, 37 unclassified |
 | agy | 100 input, 400 cache reads, 31 inclusive output | 531 on `gemini-4-neon-high` |
 
+Add `--forecast --alloy` to the automated test to check the **Forecast recorder** panel. The harness fills the disposable 4 MiB file, updates Claude’s five-hour meter and verifies recorder health falls from 1 to 0 while the remaining quota changes from 76.5% to 45% on all five outputs.
+
 The three diagnostic panels separate accounting exclusions, quota rejections and suppressed duplicates. The test sends one regressing Codex total and one unsupported quota pool. It expects one exclusion, one rejected quota observation and one aggregate discrepancy. A subsequent valid increment still uses the original baseline. See the [reason catalog](../docs/metrics.md#reader-health-and-accounting-quality).
 
 The [counting rules](../docs/metrics.md#token-consumption) explain why the Codex reported total already includes the 37. The chart uses a five-minute rate estimate. Stat panels show the exact values. Times printed are cumulative elapsed times for sequential checks and include polling delays.

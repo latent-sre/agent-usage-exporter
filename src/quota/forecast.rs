@@ -12,9 +12,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const FILE: &str = "observations.jsonl";
-const MAX: u64 = 4 * 1024 * 1024;
+const HISTORY_FILE: &str = "observations.jsonl";
+const PROFILE_FILE: &str = "profile.keyed";
+const MAX_HISTORY_BYTES: u64 = 4 * 1024 * 1024;
 const HOUR: u64 = 3600;
+const NANOS_PER_SECOND: u128 = 1_000_000_000;
+const HOUR_NS: u128 = HOUR as u128 * NANOS_PER_SECOND;
+const MIN_SPAN_NS: u128 = 600 * NANOS_PER_SECOND;
 
 #[derive(clap::Args)]
 pub struct Forecast {
@@ -24,6 +28,9 @@ pub struct Forecast {
     /// Replay at a Unix second, ignoring later readings.
     #[arg(long)]
     as_of: Option<u64>,
+    /// Indent JSON for interactive inspection.
+    #[arg(long)]
+    pretty: bool,
     #[arg(long,default_value_t=300,value_parser=clap::value_parser!(u64).range(1..=86400))]
     quota_ttl: u64,
 }
@@ -42,34 +49,45 @@ struct Sample {
 }
 impl Sample {
     fn instant(&self) -> u128 {
-        u128::from(self.at) * 1_000_000_000 + u128::from(self.subsec_ns)
+        u128::from(self.at) * NANOS_PER_SECOND + u128::from(self.subsec_ns)
     }
 
-    fn valid(&self) -> bool {
-        let slot = (self.agent, self.bucket.as_str(), self.window.as_str());
-        let known = matches!(
-            slot,
-            (
-                Agent::Codex,
-                "primary" | "secondary" | "spark_primary" | "spark_secondary",
-                "hourly" | "five_hour" | "daily" | "weekly"
-            ) | (Agent::Claude, "five_hour", "five_hour")
-                | (Agent::Claude, "seven_day", "weekly")
-                | (Agent::Agy, "gemini-weekly" | "3p-weekly", "weekly")
-                | (Agent::Agy, "gemini-5h" | "3p-5h", "five_hour")
-                | (Agent::Opencode, "go_rolling", "five_hour")
-                | (Agent::Opencode, "go_weekly", "weekly")
-                | (Agent::Opencode, "go_monthly", "monthly")
-        );
-        let max = match self.window.as_str() {
-            "hourly" => HOUR,
-            "five_hour" => 5 * HOUR,
-            "daily" => 24 * HOUR,
-            "weekly" => 168 * HOUR,
-            _ => 31 * 24 * HOUR,
+    fn reset_limit(&self) -> Option<u64> {
+        let matches = |(bucket, window, duration): (&str, &str, u64)| {
+            (self.bucket == bucket && self.window == window).then_some(duration)
         };
-        known
-            && self.subsec_ns < 1_000_000_000
+        match self.agent {
+            Agent::Agy => super::agy::SLOTS.into_iter().find_map(matches),
+            Agent::Claude => super::claude::SLOTS.into_iter().find_map(matches),
+            Agent::Codex => {
+                let bucket = self.bucket.as_str();
+                if !super::CODEX_BUCKETS.contains(&bucket)
+                    && !super::SPARK_BUCKETS.contains(&bucket)
+                {
+                    return None;
+                }
+                super::CODEX_WINDOWS
+                    .into_iter()
+                    .find_map(|(minutes, name)| {
+                        (self.window == name).then_some(u64::from(minutes) * 60)
+                    })
+            }
+            // Permit replay of normalized Go recordings even in builds
+            // without the Go adapter. Monthly has a ceiling, no fixed length.
+            Agent::Opencode => [
+                ("go_rolling", "five_hour", 5 * HOUR),
+                ("go_weekly", "weekly", 168 * HOUR),
+                ("go_monthly", "monthly", 31 * 24 * HOUR),
+            ]
+            .into_iter()
+            .find_map(matches),
+        }
+    }
+    fn valid(&self) -> bool {
+        let Some(max) = self.reset_limit() else {
+            return false;
+        };
+        u128::from(self.subsec_ns) < NANOS_PER_SECOND
             && self.remaining.is_none_or(|n| (0.0..=1.0).contains(&n))
             && self.reset.is_none_or(|t| {
                 (self.agent == Agent::Agy && t <= self.at)
@@ -85,19 +103,53 @@ pub struct Recorder {
     heartbeat: u64,
 }
 impl Recorder {
-    pub fn open(dir: &Path, ttl: u64) -> Result<Self> {
+    pub fn open(
+        dir: &Path,
+        ttl: u64,
+        profile: Option<&str>,
+        secret: &crate::provider::Key,
+    ) -> Result<Self> {
         let lock = state::private_directory(dir)?;
+        let mut bound = false;
         for entry in std::fs::read_dir(dir)? {
-            if entry?.file_name() != FILE {
+            let name = entry?.file_name();
+            if name == PROFILE_FILE {
+                bound = true;
+            } else if name != HISTORY_FILE {
                 return Err("dedicated directory required".into());
             }
         }
-        let path = dir.join(FILE);
+        let path = dir.join(HISTORY_FILE);
         let existing = if path.try_exists()? {
-            access::private_text(&path, MAX)?
+            access::private_text(&path, MAX_HISTORY_BYTES)?
         } else {
             String::new()
         };
+        // The alias stays private. A different live profile key, changing
+        // aliases or silently dropping the binding must never mix histories.
+        let binding = dir.join(PROFILE_FILE);
+        if let Some(alias) = profile {
+            let tag = crate::provider::key(secret, &[b"forecast-profile", alias.as_bytes()]);
+            let encoded = blake3::Hash::from_bytes(tag).to_hex();
+            if bound {
+                if access::private_text(&binding, 64)? != encoded.as_str() {
+                    return Err("different forecast profile".into());
+                }
+            } else {
+                if !existing.is_empty() {
+                    return Err("cannot bind existing observations".into());
+                }
+                let mut file = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&binding)?;
+                file.write_all(encoded.as_bytes())?;
+                file.sync_all()?;
+            }
+        } else if bound {
+            return Err("forecast profile required".into());
+        }
         let out = OpenOptions::new()
             .create(true)
             .append(true)
@@ -173,7 +225,7 @@ impl Recorder {
             buf.push(b'\n');
         }
         if !buf.is_empty() {
-            if self.out.metadata()?.len().saturating_add(buf.len() as u64) > MAX {
+            if self.out.metadata()?.len().saturating_add(buf.len() as u64) > MAX_HISTORY_BYTES {
                 return Err("history full".into());
             }
             self.out.write_all(&buf)?;
@@ -182,17 +234,33 @@ impl Recorder {
     }
 }
 
-// Each prediction sees only its prefix. The last six hours require a
-// continuous decreasing or flat series with a known, unchanged reset.
-fn rate(rows: &[Sample]) -> std::result::Result<f64, &'static str> {
-    let last = rows.last().ok_or("sparse")?;
-    let hour_ns = u128::from(HOUR) * 1_000_000_000;
-    let recent = &rows[rows.partition_point(|r| r.instant() + 6 * hour_ns < last.instant())..];
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Withheld {
+    Sparse,
+    Discontinuous,
+    MissingReset,
+    MissingRatio,
+    Stale,
+    RefreshRequired,
+}
+
+struct Pace {
+    speed: f64,
+    observations: usize,
+    span_seconds: u64,
+}
+
+// Each prediction sees only its prefix. Use just the latest continuous,
+// decreasing or flat series with an unchanged reset in the last six hours.
+fn rate(rows: &[Sample]) -> std::result::Result<Pace, Withheld> {
+    let last = rows.last().ok_or(Withheld::Sparse)?;
+    let recent = &rows[rows.partition_point(|r| r.instant() + 6 * HOUR_NS < last.instant())..];
     let mut start = 0;
     for (i, pair) in recent.windows(2).enumerate().rev() {
         let (a, b) = (&pair[0], &pair[1]);
         if b.instant() == a.instant()
-            || b.instant() - a.instant() > hour_ns
+            || b.instant() - a.instant() > HOUR_NS
             || a.reset != b.reset
             || a.remaining.is_none()
             || b.remaining.is_none()
@@ -204,24 +272,25 @@ fn rate(rows: &[Sample]) -> std::result::Result<f64, &'static str> {
         }
     }
     let recent = &recent[start..];
-    let first = recent.first().ok_or("discontinuous")?;
+    let first = recent.first().ok_or(Withheld::Discontinuous)?;
     let elapsed = last.instant() - first.instant();
-    if recent.len() < 3 || elapsed < 600_000_000_000 {
+    if recent.len() < 3 || elapsed < MIN_SPAN_NS {
         return Err(if start == 0 {
-            "sparse"
+            Withheld::Sparse
         } else {
-            "discontinuous"
+            Withheld::Discontinuous
         });
     }
-    Ok(
-        (first.remaining.ok_or("missing")? - last.remaining.ok_or("missing")?)
-            * 100.0
-            * hour_ns as f64
-            / elapsed as f64,
-    )
+    let consumed = first.remaining.ok_or(Withheld::MissingRatio)?
+        - last.remaining.ok_or(Withheld::MissingRatio)?;
+    Ok(Pace {
+        speed: consumed * 100.0 * HOUR_NS as f64 / elapsed as f64,
+        observations: recent.len(),
+        span_seconds: (elapsed / NANOS_PER_SECOND) as u64,
+    })
 }
 
-fn display(value: f64) -> f64 {
+fn rounded(value: f64) -> f64 {
     (value * 1e6).round() / 1e6
 }
 
@@ -244,15 +313,26 @@ struct Score {
     missed_exhaustions: usize,
     timed: usize,
     absolute_error_seconds: u64,
+    // Distinct windows supporting the most recently issued prediction.
+    support_windows: u64,
+}
+
+struct Prediction {
+    at: Option<u64>,
+    support_windows: u64,
 }
 impl Score {
-    fn score(&mut self, predicted: Option<Option<u64>>, actual: Option<u64>) {
+    fn record(&mut self, prediction: Option<Prediction>, actual: Option<u64>) {
         self.windows += 1;
-        match (predicted, actual) {
-            (None, _) => self.withheld += 1,
-            (Some(Some(_)), None) => self.false_warnings += 1,
-            (Some(None), Some(_)) => self.missed_exhaustions += 1,
-            (Some(Some(p)), Some(a)) => {
+        let Some(prediction) = prediction else {
+            self.withheld += 1;
+            return;
+        };
+        self.support_windows = prediction.support_windows;
+        match (prediction.at, actual) {
+            (Some(_), None) => self.false_warnings += 1,
+            (None, Some(_)) => self.missed_exhaustions += 1,
+            (Some(p), Some(a)) => {
                 self.timed += 1;
                 self.absolute_error_seconds += p.abs_diff(a);
             }
@@ -261,89 +341,148 @@ impl Score {
     }
 }
 
+#[derive(Default)]
+struct Weekday {
+    sum: f64,
+    max: f64,
+    count: u64,
+}
+impl Weekday {
+    fn mean(&self) -> Option<f64> {
+        (self.count >= 2).then(|| self.sum / self.count as f64)
+    }
+}
+
+#[derive(Default)]
+struct Backtest {
+    baseline: Score,
+    weekday: Score,
+    history: [Weekday; 7],
+}
+
+fn weekday(at: u64) -> usize {
+    ((at / 86400) % 7) as usize
+}
+
+impl Backtest {
+    fn complete(&mut self, window: &[Sample]) {
+        let Some(end) = window.last() else { return };
+        let Some(reset) = end.reset else { return };
+        // An elapsed status line is valid evidence, but cannot establish
+        // the outcome before expiry. Require an observed end or exhaustion.
+        if end.at >= reset
+            || window
+                .iter()
+                .any(|r| r.reset != Some(reset) || r.remaining.is_none())
+        {
+            return;
+        }
+        let actual = window
+            .iter()
+            .find(|r| r.remaining == Some(0.0))
+            .map(|r| r.at);
+        if actual.is_none() && reset - end.at > 300 {
+            return;
+        }
+        let mut baseline = None;
+        let mut historical = None;
+        // One prediction per window. Add this observation to the weekday
+        // reference only after predicting from earlier completed windows.
+        if let Some(p) = window.get(2)
+            && let Some(left) = p.remaining
+            && left > 0.0
+            && let Ok(pace) = rate(&window[..3])
+        {
+            let prior = &mut self.history[weekday(p.at)];
+            let predict = |speed, support_windows| Prediction {
+                at: exhaustion(p.at, left, speed, reset),
+                support_windows,
+            };
+            baseline = Some(predict(pace.speed, 1));
+            historical = prior.mean().map(|speed| predict(speed, prior.count));
+            prior.sum += pace.speed;
+            prior.max = prior.max.max(pace.speed);
+            prior.count += 1;
+        }
+        self.baseline.record(baseline, actual);
+        self.weekday.record(historical, actual);
+    }
+}
+
+fn projection(
+    last: &Sample,
+    current: &[Sample],
+    prior: &Weekday,
+    as_of: u64,
+    ttl: u64,
+) -> std::result::Result<Value, Withheld> {
+    let reset = last.reset.ok_or(Withheld::MissingReset)?;
+    let left = last.remaining.ok_or(Withheld::MissingRatio)?;
+    if as_of >= reset || as_of - last.at >= ttl {
+        return Err(Withheld::Stale);
+    }
+    let pace = rate(current)?;
+    let hours = (reset - last.at) as f64 / HOUR as f64;
+    let sustainable = 100.0 * left / hours;
+    let deadline = exhaustion(last.at, left, pace.speed, reset);
+    if deadline.is_some_and(|t| t <= as_of && left > 0.0) {
+        return Err(Withheld::RefreshRequired);
+    }
+    let unused = |speed: f64| rounded((100.0 * left - speed * hours).max(0.0));
+    let scenarios = [0.5, 1.0, 1.5].map(|multiplier| {
+        let speed = pace.speed * multiplier;
+        json!({"multiplier":multiplier,"points_per_hour":rounded(speed),
+            "exhaustion_at":exhaustion(last.at,left,speed,reset),"unused_percent":unused(speed)})
+    });
+    let mean = prior.mean();
+    Ok(json!({
+        "points_per_hour":rounded(pace.speed),"exhaustion_at":deadline,
+        "unused_percent":unused(pace.speed),"sustainable_points_per_hour":rounded(sustainable),
+        "above_sustainable_rate":pace.speed>sustainable,
+        "assumption":"constant_recent_rate","confidence":"single_window",
+        "support_windows":1,"observations":pace.observations,"span_seconds":pace.span_seconds,
+        "scenarios":scenarios,
+        "same_weekday_utc":{"support_windows":prior.count,
+            "points_per_hour":mean.map(rounded),
+            "above_historical_range":mean.map(|_|rounded(pace.speed)>rounded(prior.max))}
+    }))
+}
+
 fn meter(mut rows: Vec<Sample>, as_of: u64, ttl: u64) -> Result<Value> {
     rows.sort_by_key(Sample::instant);
     rows.dedup();
     let last = rows.last().ok_or("empty")?;
-    let mut windows = Vec::<&[Sample]>::new();
+    let mut backtest = Backtest::default();
+    let mut windows = 1;
     let mut start = 0;
     for i in 1..rows.len() {
         if rows[i - 1]
             .reset
             .is_some_and(|reset| rows[i].at >= reset && rows[i].reset != Some(reset))
         {
-            windows.push(&rows[start..i]);
+            backtest.complete(&rows[start..i]);
+            windows += 1;
             start = i;
         }
     }
-    let mut current = &rows[start..];
+    let current = &rows[start..];
     if last.reset.is_some_and(|r| r <= as_of) {
-        windows.push(current);
-        current = &[];
+        backtest.complete(current);
     }
-    let recent = (|| {
-        let reset = last.reset.ok_or("missing_reset")?;
-        let left = last.remaining.ok_or("missing_ratio")?;
-        if as_of >= reset || as_of - last.at >= ttl {
-            return Err("stale");
-        }
-        let speed = rate(current)?;
-        let hours = (reset - last.at) as f64 / HOUR as f64;
-        let deadline = exhaustion(last.at, left, speed, reset);
-        if deadline.is_some_and(|t| t <= as_of && left > 0.0) {
-            return Err("refresh_required");
-        }
-        Ok(
-            json!({"points_per_hour":display(speed),"exhaustion_at":deadline,
-            "unused_percent":display((100.0*left-speed*hours).max(0.0)),
-            "sustainable_points_per_hour":display(100.0*left/hours),
-            "above_sustainable_rate":speed>100.0*left/hours,
-            "assumption":"constant_recent_rate","confidence":"single_window"}),
-        )
-    })();
-    let mut baseline = Score::default();
-    let mut weekday = Score::default();
-    let mut history = [(0.0, 0u64); 7];
-    for w in &windows {
-        // One prediction per window at observation three. Score only windows
-        // with an observed exhaustion or an observation close to reset.
-        let Some(end) = w.last() else { continue };
-        let Some(reset) = end.reset else { continue };
-        // An already expired status line is valid historical evidence,
-        // but cannot establish balance or exhaustion before the reset.
-        if end.at >= reset
-            || w.iter()
-                .any(|r| r.reset != Some(reset) || r.remaining.is_none())
-        {
-            continue;
-        }
-        let actual = w.iter().find(|r| r.remaining == Some(0.0)).map(|r| r.at);
-        if actual.is_none() && reset - end.at > 300 {
-            continue;
-        }
-        let mut predictions = [None, None];
-        if let Some(p) = w.get(2)
-            && let Some(left) = p.remaining
-            && left > 0.0
-            && let Ok(speed) = rate(&w[..3])
-        {
-            predictions[0] = Some(exhaustion(p.at, left, speed, reset));
-            let (sum, n) = &mut history[((p.at / 86400) % 7) as usize];
-            if *n >= 2 {
-                predictions[1] = Some(exhaustion(p.at, left, *sum / *n as f64, reset));
-            }
-            *sum += speed;
-            *n += 1;
-        }
-        baseline.score(predictions[0], actual);
-        weekday.score(predictions[1], actual);
-    }
-    Ok(
-        json!({"agent":last.agent,"bucket":last.bucket,"window":last.window,"observed_at":last.at,"observed_subsec_ns":last.subsec_ns,
-        "reset":last.reset,"observed_remaining_percent":last.remaining.map(|n|display(n*100.0)),
-        "independent_windows":windows.len()+usize::from(!current.is_empty()),"projection":recent.as_ref().ok(),"withheld":recent.err(),
-        "backtest":{"prediction_at":"third_observation","recent":baseline,"same_weekday_utc":weekday}}),
-    )
+    let estimate = projection(
+        last,
+        current,
+        &backtest.history[weekday(last.at)],
+        as_of,
+        ttl,
+    );
+    Ok(json!({
+        "agent":last.agent,"bucket":last.bucket,"window":last.window,
+        "observed_at":last.at,"observed_subsec_ns":last.subsec_ns,
+        "reset":last.reset,"observed_remaining_percent":last.remaining.map(|n|rounded(n*100.0)),
+        "independent_windows":windows,"projection":estimate.as_ref().ok(),"withheld":estimate.err(),
+        "backtest":{"prediction_at":"third_observation","recent":backtest.baseline,"same_weekday_utc":backtest.weekday}
+    }))
 }
 
 impl Forecast {
@@ -353,7 +492,11 @@ impl Forecast {
             self.as_of.unwrap_or_else(now),
             self.quota_ttl,
         )?;
-        println!("{report}");
+        if self.pretty {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!("{report}");
+        }
         Ok(())
     }
 }
@@ -361,7 +504,7 @@ fn committed(text: &str) -> (&str, &str) {
     text.split_at(text.rfind('\n').map_or(0, |i| i + 1))
 }
 pub fn report(directory: &Path, as_of: u64, ttl: u64) -> Result<Value> {
-    let text = access::private_text(&directory.join(FILE), MAX)?;
+    let text = access::private_text(&directory.join(HISTORY_FILE), MAX_HISTORY_BYTES)?;
     let mut groups = BTreeMap::new();
     let (prefix, tail) = committed(&text);
     let mut invalid = 0u64;

@@ -111,7 +111,8 @@ async fn opted_in_live_capture_is_private_and_scoped() {
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
     let reset = now.unix_timestamp() + 3600;
-    let row = json!({"type":"event_msg","timestamp":stamp,"payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"window_minutes":300,"resets_at":reset,"used_percent":65},"account":"PRIVATE"}}});
+    let marker = format!("PRIVATE-{}", getrandom::u64().unwrap());
+    let row = json!({"type":"event_msg","timestamp":stamp,"payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"window_minutes":300,"resets_at":reset,"used_percent":65},"account":marker}}});
     fs::write(
         root.join("source"),
         format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"PRIVATE\"}}}}\n{row}\n"),
@@ -166,6 +167,7 @@ async fn opted_in_live_capture_is_private_and_scoped() {
             .text()
             .await
             .unwrap();
+        assert!(!text.contains(&marker) && !text.contains(&token));
         if text.contains("observed_remaining_percent") {
             let result: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(result["invalid_rows"], 0);
@@ -179,6 +181,7 @@ async fn opted_in_live_capture_is_private_and_scoped() {
                 .text()
                 .await
                 .unwrap();
+            assert!(!metrics.contains(&marker) && !metrics.contains(&token));
             assert!(metrics.contains("ai_forecast_recorder_up 1"));
             assert_eq!(result["meters"][0]["observed_remaining_percent"], 35.0);
             assert_eq!(result["meters"][0]["observed_subsec_ns"], now.nanosecond());
@@ -186,7 +189,7 @@ async fn opted_in_live_capture_is_private_and_scoped() {
             assert!(
                 !fs::read_to_string(root.join("trend/observations.jsonl"))
                     .unwrap()
-                    .contains("PRIVATE")
+                    .contains(&marker)
             );
             return;
         }
@@ -279,4 +282,132 @@ fn incomplete_append_does_not_disable_other_forecasts() {
     let parsed: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(parsed["meters"], expected["meters"]);
     assert_eq!(parsed["incomplete_tail"], true);
+}
+
+#[test]
+fn scenario_rates_come_from_one_window_and_preserve_missing_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = vec![
+        sample(6400, 46000, 0.4),
+        sample(8200, 46000, 0.375),
+        sample(10000, 46000, 0.35),
+    ];
+    let value = forecast(dir.path(), &rows, 10000);
+    let p = &value["meters"][0]["projection"];
+    assert_eq!(p["support_windows"], 1);
+    assert_eq!(p["observations"], 3);
+    assert_eq!(p["same_weekday_utc"]["support_windows"], 0);
+    assert_eq!(
+        p["scenarios"],
+        json!([
+            {"multiplier":0.5,"points_per_hour":2.5,"exhaustion_at":null,"unused_percent":10.0},
+            {"multiplier":1.0,"points_per_hour":5.0,"exhaustion_at":35200,"unused_percent":0.0},
+            {"multiplier":1.5,"points_per_hour":7.5,"exhaustion_at":26800,"unused_percent":0.0}
+        ])
+    );
+    for (key, reason) in [("remaining", "missing_ratio"), ("reset", "missing_reset")] {
+        rows[2] = sample(10000, 46000, 0.35);
+        rows[2][key] = Value::Null;
+        let v = forecast(dir.path(), &rows, 10000);
+        assert_eq!(v["meters"][0]["withheld"], reason);
+        assert!(v["meters"][0]["projection"].is_null());
+    }
+}
+
+#[test]
+fn weekday_comparison_excludes_other_days_and_the_current_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = vec![];
+    // Days 0 and 7 consumed 5 and 7 points per hour. The intervening
+    // day consumed 30. The next same-day prediction uses only (5+7)/2.
+    for (day, delta) in [(0, 0.05), (1, 0.30), (7, 0.07), (14, 0.09)] {
+        let t = 10000 + day * 86400;
+        // On day 14, 20 points remain with two hours to go. Pooling
+        // all weekdays predicts 28 points of use and a false warning.
+        let initial = if day == 14 { 0.29 } else { 0.8 };
+        for (seconds, left) in [
+            (0, initial),
+            (1800, initial - delta / 2.0),
+            (3600, initial - delta),
+            (10799, initial - delta),
+        ] {
+            let mut observation = sample(t + seconds, t + 10800, left);
+            observation["window"] = json!("five_hour");
+            rows.push(observation);
+        }
+    }
+    let result = forecast(dir.path(), &rows, 10000 + 14 * 86400 + 3600);
+    let m = &result["meters"][0];
+    assert_eq!(m["independent_windows"], 4);
+    assert_eq!(m["backtest"]["same_weekday_utc"]["withheld"], 3);
+    let weekday = &m["projection"]["same_weekday_utc"];
+    assert_eq!(weekday["support_windows"], 2);
+    assert_eq!(weekday["points_per_hour"], 6.0);
+    assert_eq!(weekday["above_historical_range"], true);
+    let next = forecast(dir.path(), &rows, 10000 + 14 * 86400 + 10800);
+    let scores = &next["meters"][0]["backtest"]["same_weekday_utc"];
+    assert_eq!(scores["withheld"], 3);
+    assert_eq!(scores["windows"], 4);
+    assert_eq!(scores["support_windows"], 2);
+    assert_eq!(scores["false_warnings"], 0);
+}
+
+#[test]
+fn an_explicit_profile_cannot_be_switched_or_removed_in_place() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("source"), "").unwrap();
+    let open = |name: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"));
+        command.current_dir(dir.path()).args([
+            "serve",
+            "--port",
+            "0",
+            "--codex",
+            "source",
+            "--codex-quota",
+            "--forecast-dir",
+            "forecast",
+        ]);
+        if let Some(name) = name {
+            command.args(["--forecast-profile", name]);
+        }
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let profile = format!("PRIVATE-{}", getrandom::u64().unwrap());
+    for _ in 0..2 {
+        let mut writer = open(Some(&profile));
+        let mut url = String::new();
+        BufReader::new(writer.stdout.take().unwrap())
+            .read_line(&mut url)
+            .unwrap();
+        let _ = writer.kill();
+        writer.wait().unwrap();
+        assert!(url.starts_with("http://127.0.0.1:"));
+    }
+    for alias in [None, Some("PRIVATE-second")] {
+        let mut writer = open(alias);
+        let mut url = String::new();
+        BufReader::new(writer.stdout.take().unwrap())
+            .read_line(&mut url)
+            .unwrap();
+        if !url.is_empty() {
+            let _ = writer.kill();
+        }
+        let result = writer.wait_with_output().unwrap();
+        assert!(url.is_empty() && !result.status.success());
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("PRIVATE"));
+    }
+    for entry in fs::read_dir(dir.path().join("forecast")).unwrap() {
+        assert!(
+            !fs::read_to_string(entry.unwrap().path())
+                .unwrap()
+                .contains(&profile)
+        );
+    }
 }

@@ -111,6 +111,10 @@ Storage and collector modes are independent. For a collector, `passive` reads lo
 | `backup`, `restore --verify-only` | Produce or check a consistent snapshot without overwriting the live store |
 | `retention status`, `maintenance compact` | Explain deletion boundaries and recover space safely |
 
+## Live forecast access
+
+The separate loopback scrape listener implements `GET /api/v1/forecast` when it has a private scrape credential and a forecast directory. The [OpenAPI contract](openapi.json) specifies local scope and the scrape bearer. See [recording and scenario assumptions](forecast.md) before enabling this route. This file-backed endpoint never queries the report ledger or fetches provider data.
+
 ## Read-only HTTP API
 
 The [private daily report](history.md#private-report-endpoint) implements one bounded route. Additional routes below remain proposals. Keep query access private by default. Restrict remote clients to authorized accounts, enforce request limits, paginate long intervals and return structured errors without filesystem details. Never expose a SQL console, raw transcripts or configuration mutations.

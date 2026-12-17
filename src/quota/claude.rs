@@ -4,8 +4,10 @@ use crate::{Result, provider::Agent};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-const FIVE_HOURS: u64 = 5 * 3600;
-const WEEK: u64 = 7 * 86400;
+pub(super) const SLOTS: [(&str, &str, u64); 2] = [
+    ("five_hour", "five_hour", 5 * 3600),
+    ("seven_day", "weekly", 7 * 86400),
+];
 
 #[derive(Deserialize)]
 struct Status {
@@ -40,7 +42,10 @@ pub struct Snapshot {
 }
 
 impl Saved {
-    fn reading(self, bucket: &'static str, window: &'static str, duration: u64) -> Result<Reading> {
+    fn reading(
+        self,
+        (bucket, window, duration): (&'static str, &'static str, u64),
+    ) -> Result<Reading> {
         let observed = OffsetDateTime::from_unix_timestamp_nanos(self.observed_ns.into())?;
         let seconds = u64::try_from(observed.unix_timestamp())?;
         if observed > OffsetDateTime::now_utc()
@@ -100,12 +105,8 @@ impl status::Snapshot for Snapshot {
             return Err("missing window".into());
         }
         Ok([
-            self.five_hour
-                .map(|s| s.reading("five_hour", "five_hour", FIVE_HOURS))
-                .transpose()?,
-            self.seven_day
-                .map(|s| s.reading("seven_day", "weekly", WEEK))
-                .transpose()?,
+            self.five_hour.map(|s| s.reading(SLOTS[0])).transpose()?,
+            self.seven_day.map(|s| s.reading(SLOTS[1])).transpose()?,
         ]
         .into_iter()
         .flatten()

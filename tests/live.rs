@@ -99,9 +99,10 @@ async fn live_claude() {
     let args = ["--claude", "PRIVATE.jsonl"];
     let server = Server::start(dir.path(), &args);
     let zero = r#"ai_tokens_total{agent="claude",model="demo",type="output"} 0"#;
-    server
+    let baseline = server
         .expect(&[UP, zero, r#"ai_input_breakdown_complete{agent="claude"} 1"#])
         .await;
+    assert!(!baseline.contains("ai_forecast_recorder_up"));
     let new = row("new", 80);
     let (a, b) = new.split_at(41);
     append(&path, a);
@@ -263,14 +264,19 @@ fn codex(n: u64, reason: u64) -> String {
     )
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn three_agents_over_both_protocols() {
+struct Capture {
+    port: String,
+    batches: mpsc::Receiver<Batch>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn collectors(reject_point: bool) -> (Capture, Capture) {
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rpc = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let hp = http.local_addr().unwrap().port().to_string();
     let gp = rpc.local_addr().unwrap().port().to_string();
-    let (ht, mut hr) = mpsc::channel(32);
-    let (gt, mut gr) = mpsc::channel(32);
+    let (ht, hr) = mpsc::channel(32);
+    let (gt, gr) = mpsc::channel(32);
     let router = Router::new().route(
         "/v1/metrics",
         post(move |body: Bytes| async move {
@@ -278,7 +284,7 @@ async fn three_agents_over_both_protocols() {
             (
                 [("content-type", "application/x-protobuf")],
                 Ack {
-                    partial_success: Some(ExportMetricsPartialSuccess {
+                    partial_success: reject_point.then(|| ExportMetricsPartialSuccess {
                         rejected_data_points: 1,
                         error_message: "PRIVATE".into(),
                     }),
@@ -295,6 +301,116 @@ async fn three_agents_over_both_protocols() {
             .await
             .unwrap()
     });
+    (
+        Capture {
+            port: hp,
+            batches: hr,
+            task: http_task,
+        },
+        Capture {
+            port: gp,
+            batches: gr,
+            task: grpc_task,
+        },
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_forecast_history_stops_recording_but_quota_remains_live() {
+    let dir = tempdir().unwrap();
+    let marker = format!("PRIVATE-{}", getrandom::u64().unwrap());
+    let source = dir.path().join("input");
+    fs::write(
+        &source,
+        format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{marker}\"}}}}\n"),
+    )
+    .unwrap();
+    let (mut http, mut grpc) = collectors(false).await;
+    let server = Server::start(
+        dir.path(),
+        &[
+            "--codex",
+            "input",
+            "--codex-quota",
+            "--forecast-dir",
+            "trend",
+            "--otlp-http",
+            &http.port,
+            "--otlp-grpc",
+            &grpc.port,
+            "--export-ms",
+            "200",
+        ],
+    );
+    for expected in [1, 0] {
+        if expected == 0 {
+            let file = OpenOptions::new()
+                .append(true)
+                .open(dir.path().join("trend/observations.jsonl"))
+                .unwrap();
+            file.set_len(4 * 1024 * 1024).unwrap();
+            let now = time::OffsetDateTime::now_utc();
+            let reading = serde_json::json!({"type":"event_msg","timestamp":now.format(&time::format_description::well_known::Rfc3339).unwrap(),
+            "payload":{"type":"token_count","rate_limits":{"limit_id":"codex","account":marker,
+                "primary":{"window_minutes":300,"resets_at":now.unix_timestamp()+3600,"used_percent":65}}}});
+            append(&source, &format!("{reading}\n"));
+        }
+        server
+            .expect(&[&format!("ai_forecast_recorder_up {expected}")])
+            .await;
+        for capture in [&mut http, &mut grpc] {
+            timeout(Duration::from_secs(6), async {
+                while let Some(batch) = capture.batches.recv().await {
+                    assert!(
+                        !batch
+                            .encode_to_vec()
+                            .windows(marker.len())
+                            .any(|s| s == marker.as_bytes())
+                    );
+                    for metric in batch
+                        .resource_metrics
+                        .iter()
+                        .flat_map(|r| &r.scope_metrics)
+                        .flat_map(|s| &s.metrics)
+                        .filter(|m| m.name == "ai_forecast_recorder_up")
+                    {
+                        let Some(Data::Gauge(gauge)) = &metric.data else {
+                            panic!("expected a gauge")
+                        };
+                        assert_eq!(metric.unit, "1");
+                        assert_eq!(gauge.data_points.len(), 1);
+                        let point = &gauge.data_points[0];
+                        assert!(point.attributes.is_empty());
+                        if point.value == Some(Value::AsInt(expected)) {
+                            return;
+                        }
+                    }
+                }
+                panic!("collector stopped");
+            })
+            .await
+            .expect("missing recorder gauge");
+        }
+    }
+    server.expect(&[r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="five_hour"} 0.35"#]).await;
+    http.task.abort();
+    grpc.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_agents_over_both_protocols() {
+    let (
+        Capture {
+            port: hp,
+            batches: mut hr,
+            task: http_task,
+        },
+        Capture {
+            port: gp,
+            batches: mut gr,
+            task: grpc_task,
+        },
+    ) = collectors(true).await;
     let dir = tempdir().unwrap();
     let c = dir.path().join("claude");
     let x = dir.path().join("codex");

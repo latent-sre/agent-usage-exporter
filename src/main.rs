@@ -390,15 +390,22 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 ))
             }),
         );
+    if args.forecast_dir.is_some() && metrics.quota.is_none() {
+        return Err("Select a quota feed before enabling forecasts.");
+    }
     let mut recorder = args
         .forecast_dir
         .as_deref()
-        .map(|dir| quota::forecast::Recorder::open(dir, args.quota_ttl))
+        .map(|dir| {
+            quota::forecast::Recorder::open(
+                dir,
+                args.quota_ttl,
+                args.forecast_profile.as_deref(),
+                &state.secret,
+            )
+        })
         .transpose()
-        .map_err(|_| "Check dedicated private forecast directory.")?;
-    if recorder.is_some() && metrics.quota.is_none() {
-        return Err("Select a quota feed before enabling forecasts.");
-    }
+        .map_err(|_| "Check the dedicated forecast directory, permissions and profile binding.")?;
     let recording = meter
         .u64_gauge("ai_forecast_recorder_up")
         .with_unit("1")

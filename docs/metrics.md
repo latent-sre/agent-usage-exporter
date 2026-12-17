@@ -152,7 +152,11 @@ The [status line helper](preview.md#antigravity-cli-quota) reads the top-level [
 
 #### Forecast recording
 
-With [recording](forecast.md) enabled, `ai_forecast_recorder_up` is a unit-1 gauge without labels. It falls from 1 to 0 when the 4 MiB cap or a write failure stops recording. Check disk space, stop the exporter, archive the protected file and restart. Token measurement continues independently.
+| Example | Kind | Source and meaning |
+| --- | --- | --- |
+| `ai_forecast_recorder_up 1` | G | Exporter [forecast recorder](forecast.md) accepts writes. A write failure or the 4 MiB cap changes it to 0 until restart. Omit when recording is off |
+
+The raw scrape above corresponds to OTLP `ai_forecast_recorder_up`, Gauge, unit `1`, integer value 1 and no point attributes. The [stack exercise](../examples/README.md) checks both states on Grafana panel 34, Prometheus and decoded OTLP HTTP and gRPC. This reports writer health only. Check observation timestamps for freshness. If recording stops, check disk space, stop the exporter, archive the protected observations and restart. Token and quota measurement continue independently.
 
 ### Agent activity, versions and capabilities
 
