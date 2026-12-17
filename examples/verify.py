@@ -327,14 +327,9 @@ claude = ["claude"]
 {codex_source}
 """)
     if args.opencode:
+        import opencode_fixture as oc_fixture
         db = sqlite3.connect(work / "PRIVATE.db")
-        db.executescript("""
-          PRAGMA journal_mode=WAL;
-          CREATE TABLE session_v2(id TEXT PRIMARY KEY, time_created INTEGER, fork_session_id TEXT);
-          CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,
-            time_created INTEGER,time_updated INTEGER,data TEXT);
-          INSERT INTO session_v2 VALUES ('child',2000,'PRIVATE'),('other',1000,NULL);
-        """)
+        db.executescript(oc_fixture.SCHEMA)
         config.write_text(f"""opencode_db = "PRIVATE.db"
 port = {scrape}
 scrape_token_file = "scrape-token"
@@ -459,12 +454,8 @@ codex = "codex"
         for mid, sid, created, route in [("copy", "child", 1999, "openai"),
                                           ("direct", "child", 2100, "openai"),
                                           ("routed", "other", 2100, "openrouter")]:
-            data = dict(time=dict(created=created, completed=now),
-                        model=dict(id="gpt-5", providerID=route),
-                        content=[dict(text="PRIVATE")],
-                        tokens=dict(input=400, output=50, reasoning=30, cache=dict(read=600, write=0)))
-            db.execute("INSERT INTO session_message VALUES (?,?, 'assistant',1,?,?,?)",
-                       (mid, sid, created, now, json.dumps(data)))
+            data = oc_fixture.message(created, now, route)
+            oc_fixture.insert(db, mid, sid, data)
         db.commit()
         routes = {("opencode", "gpt-5", provider, kind): count
                   for provider in ["openai", "openrouter"] for kind, count in counts.items()}
@@ -499,7 +490,52 @@ codex = "codex"
         print("History replay added zero live tokens. One new completion added 1080.", flush=True)
         for name in ("http", "grpc"):
             assert b"PRIVATE" not in (work / (name + ".jsonl")).read_bytes()
+        if args.recovery:
+            # Keep the WAL writer open while the exporter is stopped. Reuse
+            # the committed database, checkpoint directory and collectors.
+            def stop_exporter():
+                exporter = processes[-1]
+                exporter.terminate()
+                assert exporter.wait(timeout=8) == 0
+
+            def complete(mid):
+                at = time.time_ns() // 1_000_000
+                oc_fixture.insert(db, mid, "other", oc_fixture.message(at, at))
+                db.commit()
+
+            stop_exporter()
+            start("idle.log", str(args.binary.resolve()), "serve", "--config", "exporter.toml")
+            start_time = time.monotonic()
+            zero = {key: 0 for key in expected if key[0] == "opencode"}
+            check(1, "ai_tokens", zero)
+            check(31, "ai_recovered_tokens", {("opencode",): 0, ("codex",): 0}, ("agent",))
+            print("Restart with no new writes added zero live and zero recovered.", flush=True)
+            stop_exporter()
+            recovered = {("opencode",): 1080, ("codex",): 0}
+            complete("offline")
+            start("resumed.log", str(args.binary.resolve()), "serve", "--config", "exporter.toml")
+            start_time = time.monotonic()
+            check(31, "ai_recovered_tokens", recovered, ("agent",))
+            check(32, "ai_collector_recovery_records",
+                  {(agent, result): int(agent == "opencode" and result == "recovered")
+                   for agent in ("codex", "opencode")
+                   for result in ("recovered", "undated", "outside_window")}, ("agent", "result"))
+            check(1, "ai_tokens", zero)
+            check(33, "ai_provider_tokens", {key: 0 for key in routes if key[0] == "opencode"},
+                  ("agent", "model", "provider", "type"))
+            complete("fresh")
+            check(1, "ai_tokens", {k: counts[k[-1]] for k in zero})
+            check(33, "ai_provider_tokens",
+                  {key: counts[key[-1]] if key[2] == "openai" else 0
+                   for key in routes if key[0] == "opencode"}, ("agent", "model", "provider", "type"))
+            check(31, "ai_recovered_tokens", recovered, ("agent",))
+            print("OpenCode recovered 1080 with zero live, then added one fresh 1080.", flush=True)
         db.close()
+        logs = ["http.jsonl", "grpc.jsonl", "exporter.log"]
+        if args.recovery:
+            logs.extend(["idle.log", "resumed.log"])
+        for name in logs:
+            assert b"PRIVATE" not in (work / name).read_bytes(), name
         print("Verified OpenCode +1080 per route and independent Codex +80.", flush=True)
         return
 
@@ -818,7 +854,7 @@ if __name__ == "__main__":
     parser.add_argument("--upgrade-from", type=Path,
                         help="start recovery test with a previous executable before switching to --binary")
     args = parser.parse_args()
-    if args.opencode and (args.recovery or args.native or args.headless or args.hold):
+    if args.opencode and (args.native or args.headless or args.hold):
         parser.error("--opencode requires the automated OpenCode and Codex file test")
     if args.upgrade_from and not args.recovery:
         parser.error("--upgrade-from requires --recovery")
@@ -832,7 +868,7 @@ if __name__ == "__main__":
             run(Path(directory), processes, args)
         except Exception:
             for log in Path(directory).glob("*.log"):
-                print(log.name, log.read_text()[-600:] if not args.native else "private log omitted")
+                print(log.name, "log content omitted", log.stat().st_size, "bytes")
             raise
         finally:
             for process in reversed(processes):
