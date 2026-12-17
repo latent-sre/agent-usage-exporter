@@ -1,5 +1,7 @@
 # Changelog
 
+The [v0.2 preparation check](docs/release.md#prepare-the-v02-version) keeps the development version until the required sections are present. Starting with RC1, verify the signed manifest against the maintainer’s independently confirmed key. The [offline rehearsal](docs/release.md#offline-v02-rehearsal) uses only disposable keys. Tonic moves to 0.14.11. Rust 1.100.1 and Apache-2.0 are unchanged.
+
 ## Unreleased — v0.2
 
 - Include explicit Codex routes in `ai_provider_tokens_total` and the renamed Grafana panel 33. Add JSON breakdowns by provider, model, billing method and account with [private assignment previews](docs/history.md#report-time-assignments).

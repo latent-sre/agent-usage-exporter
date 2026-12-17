@@ -24,15 +24,25 @@ test "$(cat IMAGE)" = ghcr.io/latent-sre/agent-usage-exporter@sha256:44edcf06c82
 
 ### Signed v0.2.0 candidates
 
-Before downloading, obtain the maintainer's OpenSSH public key through a separately trusted channel and confirm its fingerprint. Put a single line containing `release`, a space and that public key in a protected allowed-signers file. Set `SIGNERS` to its absolute path. Require [signature verification](https://man.openbsd.org/ssh-keygen#Y) for every v0.2.0 candidate. Stop if the signature is missing or invalid.
+Before downloading, obtain the dedicated Ed25519 public key from `latent-sre`. Compare its full SHA256 fingerprint **in person or by calling the maintainer on an independently known number**. Do not take the expected fingerprint from the release assets. Set `PUBLIC_KEY` to the protected public key path, `EXPECTED_FINGERPRINT` to the separately confirmed value and `SIGNERS` to a new absolute path in a private directory. No production fingerprint has been issued in this repository. Require [signature verification](https://man.openbsd.org/ssh-keygen#Y) for every v0.2.0 candidate. Stop if the signature is missing or invalid.
 
 ```sh
 set -eu
 umask 077
+test -n "$EXPECTED_FINGERPRINT"
+awk 'NR > 1 || $1 != "ssh-ed25519" {exit 1} END {if (NR != 1) exit 1}' "$PUBLIC_KEY"
+actual=$(ssh-keygen -lf "$PUBLIC_KEY" -E sha256)
+test "$(printf '%s\n' "$actual" | awk '{print $2}')" = "$EXPECTED_FINGERPRINT"
+(set -C && printf 'release %s\n' "$(cat "$PUBLIC_KEY")" > "$SIGNERS")
 gh release download v0.2.0-rc.1 --repo latent-sre/agent-usage-exporter
 ssh-keygen -Y verify -f "$SIGNERS" -I release -n agent-usage-exporter-release \
   -s SHA256SUMS.sig < SHA256SUMS
-sha256sum --strict --check SHA256SUMS
+# Recompute all eleven required checksums, including both archives on each platform.
+sums=$(sha256sum IMAGE REVISION VERSION \
+  ai-exporter-linux-amd64.docker.tar ai-exporter-linux-amd64.tar.gz \
+  ai-exporter-linux-arm64.docker.tar ai-exporter-linux-arm64.tar.gz \
+  amd64-provenance.json amd64-sbom.cdx.json arm64-provenance.json arm64-sbom.cdx.json)
+printf '%s\n' "$sums" | cmp - SHA256SUMS
 test "$(cat VERSION)" = 0.2.0-rc.1
 cat REVISION IMAGE
 ```
@@ -127,3 +137,24 @@ Inspect `assets/` and run the matching install checks above against it. Both pat
 5. Repeat the consumer checks from a fresh directory. Keep the verified revision and digest in the release record. On failure, inspect both destinations before retrying. A private draft or pushed image can remain if a later step fails. The tool refuses an existing image tag. Never silently replace a candidate. Withdraw a faulty release under owner approval and use a new candidate version for corrected bytes.
 
 Before public distribution, review third-party obligations, verify [private vulnerability reporting](../SECURITY.md#reporting-a-vulnerability) and make a separate publication decision. This procedure supports only private v0.1.0 and v0.2.0 release candidates.
+
+## Prepare the v0.2 version
+
+Leave the development version in place until the seven reviewed sections are together on main. On a clean short-lived version branch from that revision, preview the change and run the following commands. The [preparation tool](../packaging/prepare_candidate.py) checks the component files and current versions before editing the manifest, lockfile and API version. Missing sections block the edit. The file check cannot establish approval or passing CI. Submit those version edits for owner review and repeat qualification on the resulting main revision. No command here creates a tag or authorizes publication.
+
+```sh
+python3 -B packaging/prepare_candidate.py
+python3 -B packaging/prepare_candidate.py --apply
+git diff -- Cargo.toml Cargo.lock docs/openapi.json
+./ci/verify
+```
+
+## Offline v0.2 rehearsal
+
+On a clean candidate checkout with the tools in [Contributing](../CONTRIBUTING.md#verification-and-private-delivery), build both architectures at the same revision. Use native runners or the documented musl cross-toolchain and QEMU. Retain each `target/delivery/<arch>` directory including its checksum file. Run the following on a compatible Linux host with OpenSSH signing support and both native or emulated targets.
+
+```sh
+python3 -B packaging/rehearse.py
+```
+
+The [rehearsal](../packaging/rehearse.py) checks local provenance and checksums, assembles the two Docker archives into a local OCI index, then creates a disposable signing identity in temporary storage. The rehearsal signs the same manifest with two disposable keys and removes both private keys. A separate consumer process in a new directory receives the simulated fingerprint on standard input and constructs its own allowed-signers file. It verifies the approved signature, rejects both a changed manifest and a valid signature by the substitute key, recomputes the entire eleven-file manifest from the expected names and runs both extracted demos only after an exact match. It creates no tags or releases and needs no registry or owner login. It cannot establish trust in a production release key or verify a tag workflow. For the actual candidate, follow the [maintainer procedure](#maintainer-procedure) with a dedicated release key and independently distributed fingerprint.

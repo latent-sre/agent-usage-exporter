@@ -1,6 +1,88 @@
 # Private candidate measurements
 
-The synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The [installed CLI checks](#installed-cli-checks) and [earlier Antigravity check](#antigravity-cli-provider-check) used real clients. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
+Unless dated separately, the synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The [installed CLI checks](#installed-cli-checks) and [earlier Antigravity check](#antigravity-cli-provider-check) used real clients. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
+
+## v0.2 combined rehearsal
+
+### Cross-PR regression checks
+
+On 2026-12-17 UTC the eight proposed changes were combined locally in numerical order on `61ccd6d`. PRs #23 through #30 used `58bf6b3`, `b12c56d`, `6ace6a0`, `6f683f7`, `bf8efcb`, `4989d50`, `3a76824` and `7697575`. Preserving all merges and preserving only #23 and #26 while squashing the other six produced the same development tree `3838ae0074862e62ba762f0b922006a29a670719`. The [version check](release.md#prepare-the-v02-version) refused the standalone preparation branch. In the disposable combined checkout it changed three files, yielding RC1 tree `12be60e998cd0c20b2b43ac519402682e9338df5`. This record was added afterward.
+
+| Check | Synthetic result |
+| --- | --- |
+| Local verification | 171 regular Rust tests, 25 PostgreSQL 18.7 tests and 20 packaging tests passed. Formatting, Clippy, rustdoc, shell, workflow, license and dependency checks passed |
+| Financial coverage | A sparse snapshot with 40 input and 10 output initially withheld the comparison. An independent copy proved 50 tokens worth 60 nanodollars. A single unchanged counter could not establish zero. A compatible earlier baseline widened the interval in both correction orders without changing the corrected 60 tokens |
+| OpenCode evidence | Reopening an assistant ID 200 ms later left usage unsettled. A completion one millisecond before creation was rejected. An excluded February step allowed a March comparison while an excluded March–April crossing withheld it |
+| Quota | A missing or invalid Go snapshot made readiness return 503. Restoration returned 200. Normal expiry preserved readiness. Forecast preflight rejected missing feeds and overlapping directories. Contradictory readings in either order supplied no backtest evidence. Equal rates of 15 percentage points per hour produced no warning |
+| Installation | All 20 packaging tests also passed against simulated RC2 and RC10 version files. The separate consumer rejected a valid signature over only `VERSION`. Fourteen additional signed inventories exercised each single omission, a duplicate, a duplicate hiding an omission and a rename. All failed before extraction |
+| Packaging | All 171 Linux amd64 musl tests passed. The static amd64 executable was 17,238,968 bytes and arm64 was 14,813,392 bytes. Each matched its Docker layer. After the fingerprint and eleven-file inventory checks, both extracted demos returned 32 events and 33,511 tokens. Local arm64 used QEMU |
+| Cross-PR checks | Chromium and Firefox read an actual authenticated empty March report from the combined exporter. Costs showed $0.00 and a −$20.00 difference, then Unknown on a narrower empty selection and $0.00 after reset. Pricing only OpenAI left all 1,090 disputed tokens unpriced and withheld the difference in both import orders |
+| Replay | Raw Prometheus samples, Prometheus through Alloy, Grafana queries and decoded OTLP HTTP and gRPC agreed. Replay added zero live usage. One offline OpenCode completion recovered 1,080 with zero live, followed by 1,080 live on the next completion. PostgreSQL and hybrid replay each preserved 2,240 tokens |
+| Recovery and capacity | The 600 completions after the scan sentinel reached 30,000 output tokens in 967 ms and finished the outage exercise at 30,100. The v0.1 RC1 upgrade counted 1,105 fresh Claude tokens once. Hitting the 4 MiB forecast cap dropped recorder health at all five destinations while quota continued updating. A 1.7 s ledger lock withheld the comparison but returned the 80 tokens |
+
+The earlier combined tree `9e3b9eb98169f9aeef1d7a898f588468df241a41` preceded the added unchanged-counter cases. All inputs were synthetic. These local checks used disposable keys. Repeat qualification on the approved main revision before any release.
+
+### Standards and roadmap follow-up
+
+On 2026-12-17 UTC, an isolated rehearsal combined PRs #23 through #30 at `58bf6b3`, `8245110`, `1cae447`, `b126003`, `b7b1c8c`, `ec29006`, `6a42a30`, `f85054d` on `61ccd6d`. The development tree was `3249110cbcf7555ed22d707d7cf7ce1b13b62c70`. The [preparation step](release.md#prepare-the-v02-version) changed only the three version files in the disposable checkout. The resulting RC1 tree was `c3bd103afe93298cc3655fef357c61f1cafee32f`. At rehearsal time both main and the preparation PR retained the development version. These measurements describe proposed code only. Recheck the approved main revision before any release.
+
+| Boundary | Synthetic result |
+| --- | --- |
+| Verification | Rust 1.100.1 on Linux amd64 passed 159 regular tests, 24 disposable PostgreSQL 18.7 tests and 159 static musl tests. Formatting, Clippy, rustdoc, lint, license and dependency checks passed |
+| Accounting | A rejected 51-token output could not supply a service for a 50-token original corrected to 60. A compatible copy filled missing evidence. Conflicting services left 1,090 corrected tokens under unknown in either order. Account reassignment previews preserved model, agent, provider and global totals |
+| Period coverage | A fully covered empty month returned estimate zero and a difference of −20,000,000,000 nanodollars. The tests required explicit confirmation for retirement, preserved earlier gaps and reactivated the input on import. A synthetic $3,000 estimate against a $200 bill showed 15× without claiming savings |
+| Distribution | The amd64 executable was 17,238,968 bytes and arm64 was 14,830,288 bytes. Both matched the Docker layers. A separate consumer verified a simulated fingerprint, accepted the corresponding signature and rejected both a changed manifest and the same manifest signed by a second key. Both extracted demos gave 32 events and 33,511 tokens. Local arm64 used QEMU |
+| Workflow | Chromium and Firefox matched the 33,511-token demo, workload filtering, empty history, missing values, a Chicago daylight-saving boundary, downloads and a 35% quota. The integrated dashboard matched the recorded $19.90 net and a sustainable pace of 3.5 points per hour |
+| Replay | The scrape, Prometheus through Alloy, Grafana and both decoded OTLP transports agreed. SQLite, direct PostgreSQL and hybrid each retained 2,240 tokens on replay. A restart with no writes added zero. One offline step recovered 1,080 with zero live. The next step added 1,080 live. The Go trial verified distinct deadlines and independent weekly expiry and renewal |
+| Recovery and capacity | The v0.1 RC1 upgrade preserved the hybrid queue through a mismatched protocol. A pending 50 joined 80 once. The live upgrade counted the next 1,105 Claude tokens once. At 4 MiB, recorder health fell from 1 to 0 at all five destinations and live quota still updated to 45%. A 1.7-second database lock omitted the optional financial comparison while the daily API returned the 80 usage tokens |
+| Scope | No production key, tag, external publication, provider account or deployment. The release signer still needs independent confirmation by the maintainer. Real subscriptions and forecast accuracy remain unverified |
+
+The same run before the accepted-original fix used tree `2039753f92e25399cba2f00cbc6bd05b70f0521b`. The follow-up preparation script at `1a956a4` also checks that all component paths are tracked. Its combined preview left the working tree unchanged and its applied version files matched those of the tested RC1 tree. A checkout of the preparation branch alone failed the missing-component check before any edit.
+
+### Initial review follow-up, superseded
+
+On 2026-12-17 UTC, a disposable Linux amd64 checkout combined `04e87e4`, `7c8ba3a`, `866c5ed`, `681472e`, `bf299b6`, `bccc79e`, `3d3b07f` and `46ea7f4` (PRs #23 through #30) over `61ccd6d`. Both numerical order and the sequence #23, #26, #29, #24, #25, #28, #27, #30 produced tree `3786185f0cd27ae807ae427168d4c2f793ccfccd` without manual edits. The qualification record itself was added afterward. This tree is unmerged. Repeat the checks on approved main before signing.
+
+| Check | Result on synthetic inputs |
+| --- | --- |
+| Rust 1.100.1 | 146 regular tests on Linux amd64, 146 release tests with musl and 23 PostgreSQL 18.7 tests passed. Formatting, Clippy, rustdoc, lint, license, audit and content checks passed |
+| Storage | The checksum-verified private v0.1.0-rc.1 executable wrote 80 tokens. The new reader refused version 1 before upgrade. After applying schema and delivery protocol 2, verification matched the old output byte for byte, the old reader and writer refused the store and replay added zero. Two hybrid replicas with matching corrections and contradictory services retained 1,090 tokens under unknown |
+| Statements | A 31-day March ledger yielded 66,650,000 nanodollars at synthetic rates, or −19,933,350,000 after subtracting a $20 subscription. An outdated scan withheld the difference until an idle import. A fully priced OpenCode step spanning the upper bound widened the range by 620,000 nanodollars. A changed statement file left authenticated usage available |
+| Protocols | The scrape, Alloy to Prometheus, Grafana panel queries and decoded OTLP HTTP and gRPC points matched 2,240 tokens split 1,160 and 1,080 between OpenAI and OpenRouter. The priced portion was $0.0026 with 1,160 unpriced tokens. Replay added zero. Restart recovered 1,080 with zero live, then added 1,080 live. The RC1 state upgrade recovered 1,105 Claude, 37 Codex and 531 Antigravity tokens, then added 1,105 Claude tokens once |
+| Quota | A newer HTTP Date refreshed unchanged weekly exhaustion without a database. Three captures added 3, 0 and 3 history rows. At the 4 MiB cap the recorder gauge fell to zero while a new weekly balance of 2% remained visible on the live scrape |
+| Browser | Chromium and Firefox matched 33,511 tokens, CLI JSON, +80 live and recovery after 429 and 503. With the debug build both probed a missing forecast route once and locked on 401. Chromium also showed $19.90 net, explicit zero charges and 3.5 sustainable percentage points per hour. Browser password manager prompts were outside automation |
+| Distribution | The 16,931,768-byte amd64 and 14,576,080-byte arm64 binaries matched their Docker layers. Both extracted demos gave 32 events and 33,511 tokens. The disposable signer and clean verifier checked the manifest, checksums, SBOMs, provenance and two-platform image and rejected a changed manifest. Local arm64 execution used QEMU 10.2.1 |
+
+The offline Cargo update of the three Tonic packages from main reproduced the candidate lockfile after changing the application version. The resolver selected `windows-sys` 0.52.0 for errno, rustix and tempfile. Neither Linux musl dependency tree contains that package. The offline disk-pressure exercise recovered one +80 with no private marker in the scrape, process output or state. All tests used synthetic data. No trusted signing, deployment or publication was attempted.
+
+A later CI run on the release branch exposed a timing race in the [idle WAL test](../tests/live/opencode.rs). Forcing a writer to close with an active reader reproduced the failure. [SQLite can retain WAL files](https://sqlite.org/wal.html) when the last connection is interrupted. The test now isolates a complete write between polls, then forces a second write with an overlapping reader and closes the writer last. All 24 parallel stress repetitions passed. The rerun including the test change used tree `ef07b195605962117654ca1ce0fb67c2b3dc77dc` with release head `35387db`. All 146 regular, 23 PostgreSQL and 146 musl tests passed. Both packaged executables matched the preceding rehearsal byte for byte.
+
+A subsequent offline `cargo update -p errno -p rustix -p tempfile` restored their `windows-sys` selections to 0.61.2 with no other package changes. The earlier 0.52.0 selection was a resolver choice. Ring still requires the older Windows dependency. Revisit that copy when Ring permits the newer API. Neither Linux musl target contains it.
+
+### Earlier runs, superseded
+
+The next two runs after the initial table below used the same Linux amd64 and emulated arm64 workflow. Each passed 138 regular tests, 22 PostgreSQL tests and 138 musl tests, including replay, both package comparisons, disposable signature verification and rejection of a modified manifest. Both also passed the RC1 upgrade, disk-pressure, Grafana, OTLP and Chromium checks.
+
+| Local tree | Financial head | amd64 bytes | arm64 bytes |
+| --- | --- | ---: | ---: |
+| `f1c3fb097d1bdd8bc3fc1282b0f3d0fb2dfe870a` | `91f5cfc` | 16,722,872 | 14,394,704 |
+| `5bb069c6e788324c8890cdd98ab6646de6967982` | `fbd843c` | 16,784,312 | 14,449,232 |
+
+#### Initial rehearsal
+
+On 2026-12-16 UTC a disposable Linux amd64 checkout combined the proposed history, attribution, quota, operating checks, dashboard, forecast, statement and version changes over `61ccd6d`. The tested feature heads were `75d3317`, `c81544f`, `e1d3cc6`, `6688dd8`, `29edfcf`, `b53aed4`, `d7293f5` and `dda6587`. The local source tree ID was `10b9075897ef79fae19d300cdba353b73ae6f858`. Overlapping edits to the report, quota configuration, command dispatch, examples and documentation were reconciled locally. The owner still needs to review and merge each PR. Repeat qualification on the resulting main revision before tagging.
+
+| Boundary | Synthetic evidence |
+| --- | --- |
+| Accounting | 137 regular Rust tests on Linux amd64 and again with musl. All 21 separate PostgreSQL 18.7 tests passed. The forecast tests preserve subsecond observation order and isolate expired Antigravity buckets. A priced output-only Claude row retains a partial estimate and withholds the statement difference |
+| OpenCode | The raw scrape, Prometheus through Alloy, Grafana panel queries and decoded HTTP and gRPC Collector streams matched 2,240 mixed tokens split into 1,160 OpenAI and 1,080 OpenRouter. Replay added zero. The subsequent +1,080 matched separately. Restart recovered 1,080 with zero live credit, then credited a new 1,080 |
+| Browser | Chromium matched the 33,511-token demo against the CLI download. Refresh exposed a new model with 42 tokens without losing the agent selection. The integrated views showed the $19.90 net, explicit $0 charges and a sustainable 3.5 percentage points per hour in separate fixtures |
+| RC1 upgrade | A checksum-verified copy of the private v0.1.0-rc.1 archive created a synthetic profile. The proposed binary resumed its state, recovered 1,105 Claude, 37 Codex and 531 Antigravity tokens without live replay, then counted one fresh 1,105. The [offline exercise](../examples/README.md#offline-failure-exercise) also passed |
+| Distribution | Rust 1.100.1 produced 16,718,776-byte amd64 and 14,385,744-byte arm64 musl executables. The native and Docker bytes matched on both platforms. The [local signing rehearsal](release.md#offline-v02-rehearsal) checked provenance, inventories, the two-platform index, signature and manifest. Both extracted demos returned 32 events and 33,511 tokens. Local arm64 used QEMU 10.2.1 |
+
+The dependency review found no new stable direct major releases. The Tonic family moved to 0.14.11 with Rust 1.88 minimum and MIT licensing. Axum still pins matchit 0.8.4. Recheck on the next Axum update. The application retains one SQLite binding and no new shipping dependencies.
+
+All inputs were synthetic. No provider login, production update, trusted release signature, tag, registry upload or publication occurred. A disposable key cannot establish the release identity. Follow the [maintainer procedure](release.md#maintainer-procedure) after review and separate authorization.
 
 ## Retention lookup
 

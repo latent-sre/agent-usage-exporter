@@ -9,6 +9,8 @@ import unittest
 from unittest.mock import patch
 
 import prerelease as rc
+import rehearse
+import prepare_candidate
 
 
 def tag_build(tag):
@@ -337,6 +339,59 @@ class Candidate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "checksum"):
                 rc.verify_files(d, "amd64", "revision", run)
 
+    def test_candidate_requires_complete_content_before_any_version_edit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            package = 'name = "agent-usage-exporter"\nversion = "0.2.0-dev"\n'
+            (root / "Cargo.toml").write_text("[package]\n" + package)
+            (root / "Cargo.lock").write_text("version = 4\n\n[[package]]\n" + package)
+            (root / "docs/openapi.json").write_text('{"info":{"version":"0.2.0-dev"}}\n')
+            before = (root / "Cargo.toml").read_bytes()
+            with self.assertRaisesRegex(ValueError, "missing candidate"):
+                prepare_candidate.prepare(root, apply=True)
+            self.assertEqual(before, (root / "Cargo.toml").read_bytes())
+            for path in prepare_candidate.FEATURES:
+                marker = root / path
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.touch()
+            prepare_candidate.prepare(root, apply=False)
+            self.assertEqual(before, (root / "Cargo.toml").read_bytes())
+            prepare_candidate.prepare(root, apply=True)
+            for name in prepare_candidate.INPUTS:
+                self.assertIn('"0.2.0-rc.1"', (root / name).read_text())
+            with self.assertRaisesRegex(ValueError, "unexpected version"):
+                prepare_candidate.prepare(root, apply=True)
+
+    def test_consumer_rejects_incomplete_signed_inventory_before_extraction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            assets = work / "assets"
+            assets.mkdir()
+            for name, value in {"VERSION": rc.VERSION, "REVISION": "rev",
+                                "IMAGE": f"{rc.REGISTRY}@digest"}.items():
+                (assets / name).write_text(value + "\n")
+            for arch in ("amd64", "arm64"):
+                for name in (f"ai-exporter-linux-{arch}.tar.gz", f"ai-exporter-linux-{arch}.docker.tar",
+                             f"{arch}-sbom.cdx.json", f"{arch}-provenance.json"):
+                    (assets / name).write_bytes(b"unverified")
+            # Both signatures are genuine, but the signed bytes cover only VERSION.
+            manifest = work / "SHA256SUMS"
+            manifest.write_text(f"{rc.sha((assets / 'VERSION').read_bytes())}  VERSION\n")
+            (assets / "SHA256SUMS").write_bytes(manifest.read_bytes())
+            for key, signature in (("release", "trusted.sig"), ("other", "substitute.sig")):
+                subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fixture",
+                                "-f", work / key], check=True)
+                signers = work / "signers"
+                signers.write_text("release " + (work / f"{key}.pub").read_text())
+                rc.sign(work, work / key, signers)
+                (work / "SHA256SUMS.sig").rename(work / signature)
+            pin = rehearse.fingerprint(work / "release.pub")
+            with self.assertRaisesRegex(ValueError, "signed inventory"):
+                rehearse.consume(work, "rev", "digest", pin)
+            self.assertFalse((work / "amd64").exists())
+            self.assertFalse((work / "arm64").exists())
+
     def test_signature_requires_exact_manifest_and_trusted_key(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
@@ -349,10 +404,18 @@ class Candidate(unittest.TestCase):
             (d / "demo").write_bytes(b"fixture")
             data.write_text(f"{rc.sha(b'fixture')}  demo\n")
             rc.sign(d, d / "test", signers)
+            fingerprint = rehearse.fingerprint(d / "test.pub")
+            rehearse.trust(d / "test.pub", fingerprint, d / "accepted")
+            with self.assertRaisesRegex(ValueError, "fingerprint"):
+                rehearse.trust(d / "other.pub", fingerprint, d / "rejected")
+            self.assertFalse((d / "rejected").exists())
+            with (d / "test.pub").open("a") as f:
+                f.write((d / "other.pub").read_text())
+            with self.assertRaises(ValueError):
+                rehearse.trust(d / "test.pub", fingerprint, d / "multi")
             for key, content in [("other", data.read_bytes()), ("test", b"modified")]:
                 signers.write_text("release " + (d / (key + ".pub")).read_text())
-                result = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", signers, "-I", "release",
-                                         "-n", rc.NAMESPACE, "-s", d / "SHA256SUMS.sig"],
+                result = subprocess.run(rc.verify_command(signers, d / "SHA256SUMS.sig"),
                                         input=content, capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
 
