@@ -35,6 +35,10 @@ struct Fact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider: Option<crate::provider::Service>,
     at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interval_start: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opencode_created_ms: Option<i64>,
     tokens: Tokens,
     parser: u16,
     // Keyed reference to the selected revision-one evidence at correction.
@@ -83,6 +87,7 @@ impl Fact {
         self.model = Model::Unknown;
         self.provider = None;
         self.route_basis = None;
+        self.opencode_created_ms = None;
     }
 }
 
@@ -446,6 +451,8 @@ impl Import {
                             model: u.model,
                             provider: u.provider,
                             at: u.time,
+                            interval_start: u.interval_start,
+                            opencode_created_ms: batch.completed_steps.get(&u.id).copied(),
                             tokens: u.tokens,
                             parser: 1,
                             route_basis: None,
