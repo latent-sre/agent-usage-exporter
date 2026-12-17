@@ -82,9 +82,10 @@ pub struct Recorder {
     _lock: File,
     out: File,
     previous: Vec<Sample>,
+    heartbeat: u64,
 }
 impl Recorder {
-    pub fn open(dir: &Path) -> Result<Self> {
+    pub fn open(dir: &Path, ttl: u64) -> Result<Self> {
         let lock = state::private_directory(dir)?;
         for entry in std::fs::read_dir(dir)? {
             if entry?.file_name() != FILE {
@@ -92,9 +93,11 @@ impl Recorder {
             }
         }
         let path = dir.join(FILE);
-        if path.try_exists()? {
-            access::private_text(&path, MAX)?;
-        }
+        let existing = if path.try_exists()? {
+            access::private_text(&path, MAX)?
+        } else {
+            String::new()
+        };
         let out = OpenOptions::new()
             .create(true)
             .append(true)
@@ -109,7 +112,20 @@ impl Recorder {
         {
             return Err("private file required".into());
         }
+        let (prefix, tail) = committed(&existing);
+        if !tail.is_empty() {
+            // Serialized samples contain only ASCII. Never append a new
+            // observation to an interrupted write or trim an unrelated file.
+            let marker = "{\"agent\":";
+            if !(marker.starts_with(tail) || tail.starts_with(marker))
+                || m.len() != existing.len() as u64
+            {
+                return Err("unrecognized history tail".into());
+            }
+            out.set_len(prefix.len() as u64)?;
+        }
         Ok(Self {
+            heartbeat: (ttl / 2).clamp(1, 900),
             _lock: lock,
             out,
             previous: Vec::new(),
@@ -136,18 +152,31 @@ impl Recorder {
             })
             .collect();
         let mut buf = Vec::new();
-        for r in &current {
-            if !self.previous.contains(r) {
-                serde_json::to_writer(&mut buf, r)?;
-                buf.push(b'\n');
+        for r in current {
+            let prior = self
+                .previous
+                .iter_mut()
+                .find(|s| s.agent == r.agent && s.bucket == r.bucket && s.window == r.window);
+            if let Some(old) = prior {
+                if r.instant() <= old.instant()
+                    || (old.reset == r.reset
+                        && old.remaining == r.remaining
+                        && r.at - old.at < self.heartbeat)
+                {
+                    continue;
+                }
+                old.clone_from(&r);
+            } else {
+                self.previous.push(r.clone());
             }
+            serde_json::to_writer(&mut buf, &r)?;
+            buf.push(b'\n');
         }
         if !buf.is_empty() {
             if self.out.metadata()?.len().saturating_add(buf.len() as u64) > MAX {
                 return Err("history full".into());
             }
             self.out.write_all(&buf)?;
-            self.previous = current;
         }
         Ok(())
     }
@@ -159,12 +188,8 @@ fn rate(rows: &[Sample]) -> std::result::Result<f64, &'static str> {
     let last = rows.last().ok_or("sparse")?;
     let hour_ns = u128::from(HOUR) * 1_000_000_000;
     let recent = &rows[rows.partition_point(|r| r.instant() + 6 * hour_ns < last.instant())..];
-    let first = recent.first().ok_or("sparse")?;
-    let elapsed = last.instant() - first.instant();
-    if recent.len() < 3 || elapsed < 600_000_000_000 {
-        return Err("sparse");
-    }
-    for pair in recent.windows(2) {
+    let mut start = 0;
+    for (i, pair) in recent.windows(2).enumerate().rev() {
         let (a, b) = (&pair[0], &pair[1]);
         if b.instant() == a.instant()
             || b.instant() - a.instant() > hour_ns
@@ -173,8 +198,20 @@ fn rate(rows: &[Sample]) -> std::result::Result<f64, &'static str> {
             || b.remaining.is_none()
             || b.remaining > a.remaining
         {
-            return Err("discontinuous");
+            // Neither member of a contradictory pair is trustworthy.
+            start = i + 1 + usize::from(a.instant() == b.instant());
+            break;
         }
+    }
+    let recent = &recent[start..];
+    let first = recent.first().ok_or("discontinuous")?;
+    let elapsed = last.instant() - first.instant();
+    if recent.len() < 3 || elapsed < 600_000_000_000 {
+        return Err(if start == 0 {
+            "sparse"
+        } else {
+            "discontinuous"
+        });
     }
     Ok(
         (first.remaining.ok_or("missing")? - last.remaining.ok_or("missing")?)
@@ -182,6 +219,10 @@ fn rate(rows: &[Sample]) -> std::result::Result<f64, &'static str> {
             * hour_ns as f64
             / elapsed as f64,
     )
+}
+
+fn display(value: f64) -> f64 {
+    (value * 1e6).round() / 1e6
 }
 
 fn exhaustion(at: u64, remaining: f64, rate: f64, reset: u64) -> Option<u64> {
@@ -252,11 +293,13 @@ fn meter(mut rows: Vec<Sample>, as_of: u64, ttl: u64) -> Result<Value> {
         if deadline.is_some_and(|t| t <= as_of && left > 0.0) {
             return Err("refresh_required");
         }
-        Ok(json!({"points_per_hour":speed,"exhaustion_at":deadline,
-            "unused_percent":(100.0*left-speed*hours).max(0.0),
-            "sustainable_points_per_hour":100.0*left/hours,
+        Ok(
+            json!({"points_per_hour":display(speed),"exhaustion_at":deadline,
+            "unused_percent":display((100.0*left-speed*hours).max(0.0)),
+            "sustainable_points_per_hour":display(100.0*left/hours),
             "above_sustainable_rate":speed>100.0*left/hours,
-            "assumption":"constant_recent_rate","confidence":"single_window"}))
+            "assumption":"constant_recent_rate","confidence":"single_window"}),
+        )
     })();
     let mut baseline = Score::default();
     let mut weekday = Score::default();
@@ -297,9 +340,9 @@ fn meter(mut rows: Vec<Sample>, as_of: u64, ttl: u64) -> Result<Value> {
     }
     Ok(
         json!({"agent":last.agent,"bucket":last.bucket,"window":last.window,"observed_at":last.at,"observed_subsec_ns":last.subsec_ns,
-        "reset":last.reset,"observed_remaining_percent":last.remaining.map(|n|n*100.0),
+        "reset":last.reset,"observed_remaining_percent":last.remaining.map(|n|display(n*100.0)),
         "independent_windows":windows.len()+usize::from(!current.is_empty()),"projection":recent.as_ref().ok(),"withheld":recent.err(),
-        "backtest":{"recent":baseline,"same_weekday_utc":weekday}}),
+        "backtest":{"prediction_at":"third_observation","recent":baseline,"same_weekday_utc":weekday}}),
     )
 }
 
@@ -314,19 +357,42 @@ impl Forecast {
         Ok(())
     }
 }
+fn committed(text: &str) -> (&str, &str) {
+    text.split_at(text.rfind('\n').map_or(0, |i| i + 1))
+}
 pub fn report(directory: &Path, as_of: u64, ttl: u64) -> Result<Value> {
     let text = access::private_text(&directory.join(FILE), MAX)?;
     let mut groups = BTreeMap::new();
-    for line in text.lines() {
-        let row: Sample = serde_json::from_str(line)?;
-        if row.at > as_of {
-            continue;
-        }
-        if !row.valid() || row.at > i64::MAX as u64 {
-            return Err("invalid observation".into());
-        }
+    let (prefix, tail) = committed(&text);
+    let mut invalid = 0u64;
+    for line in prefix.lines() {
+        let row = match serde_json::from_str::<Sample>(line) {
+            Ok(row) if row.at > as_of => continue,
+            Ok(row) if row.valid() && row.at <= i64::MAX as u64 => row,
+            _ => {
+                invalid += 1;
+                // Do not bridge a damaged record. Preserve other meters
+                // when the affected slot is identifiable.
+                if let Ok(value) = serde_json::from_str::<Value>(line)
+                    && let (Some(agent), Some(bucket), Some(window)) = (
+                        value["agent"].as_str(),
+                        value["bucket"].as_str(),
+                        value["window"].as_str(),
+                    )
+                {
+                    groups.remove(&(agent.to_owned(), bucket.to_owned(), window.to_owned()));
+                } else {
+                    groups.clear();
+                }
+                continue;
+            }
+        };
         groups
-            .entry((row.agent.name(), row.bucket.clone(), row.window.clone()))
+            .entry((
+                row.agent.name().to_owned(),
+                row.bucket.clone(),
+                row.window.clone(),
+            ))
             .or_insert_with(Vec::new)
             .push(row);
     }
@@ -334,7 +400,9 @@ pub fn report(directory: &Path, as_of: u64, ttl: u64) -> Result<Value> {
     for rows in groups.into_values() {
         meters.push(meter(rows, as_of, ttl)?);
     }
-    Ok(json!({"as_of":as_of,"scope":"local","meters":meters}))
+    Ok(
+        json!({"as_of":as_of,"scope":"local","meters":meters,"invalid_rows":invalid,"incomplete_tail":!tail.is_empty()}),
+    )
 }
 
 /// Serve derived values only on the explicitly authenticated live listener.

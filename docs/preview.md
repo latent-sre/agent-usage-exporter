@@ -149,6 +149,8 @@ The first scan of existing files establishes a baseline and can read substantial
 
 ## Activity and quota
 
+Set `forecast_dir = "trend"` alongside a quota input to [record private observations](forecast.md). The scrape credential, including any copy held by Alloy, then grants access to `/api/v1/forecast` with stale balances, reset times, nanosecond activity timestamps and backtest counts. Leave recording off if this audience is too broad.
+
 For a Codex file or sessions root belonging to one known profile, set `codex_quota = true` or pass `--codex-quota`. This opts into the local account scope. The exporter reads passive snapshots only. Omit the setting when multiple accounts share the input. `quota_ttl` defaults to 300 seconds. Stale observations retain their timestamp and availability flag while their ratio and exhaustion state disappear. No provider commands run.
 
 Use the [activity and capability metrics](metrics.md#agent-activity-versions-and-capabilities) to distinguish observed support from configuration. A malformed quota can fail a quota check while verified token collection continues. A zero activity count with an up reader indicates no recorded starts or completions since baseline. It says nothing about how many agents remain open.

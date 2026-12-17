@@ -127,14 +127,14 @@ enum Command {
         #[arg(long)]
         directory: PathBuf,
     },
+    /// Estimate exhaustion from a private local quota observation history.
+    Forecast(quota::forecast::Forecast),
     /// Read Antigravity CLI status line JSON from stdin. Save only known quota buckets.
     AgyQuota {
         /// Dedicated private directory shared with serve --agy-quota-dir.
         #[arg(long)]
         directory: PathBuf,
     },
-    /// Estimate exhaustion from a private local quota observation history.
-    Forecast(quota::forecast::Forecast),
     /// Print the JSON Schema for TOML configuration.
     ConfigSchema,
     /// Collect new usage and serve loopback metrics.
@@ -393,11 +393,18 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     let mut recorder = args
         .forecast_dir
         .as_deref()
-        .map(quota::forecast::Recorder::open)
+        .map(|dir| quota::forecast::Recorder::open(dir, args.quota_ttl))
         .transpose()
         .map_err(|_| "Check dedicated private forecast directory.")?;
     if recorder.is_some() && metrics.quota.is_none() {
         return Err("Select a quota feed before enabling forecasts.");
+    }
+    let recording = meter
+        .u64_gauge("ai_forecast_recorder_up")
+        .with_unit("1")
+        .build();
+    if recorder.is_some() {
+        recording.record(1, &[]);
     }
     let app = match (args.forecast_dir, access.scrape) {
         (Some(dir), Some(auth)) => quota::forecast::route(app, dir, auth, args.quota_ttl),
@@ -430,6 +437,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 eprintln!(
                     "Quota history stopped. Check permissions, free space and the 4 MiB limit."
                 );
+                recording.record(0, &[]);
                 recorder = None;
             }
             next_discovery =

@@ -150,6 +150,10 @@ The [status line helper](preview.md#antigravity-cli-quota) reads the top-level [
 - Prefer RFC 3339 `reset_time`. When only `reset_in_seconds` is present, anchor the countdown to local capture time. A zero countdown without an absolute reset or an elapsed absolute reset expires only that bucket. Keep the first known deadline across positive countdown repaints at an unchanged balance. An explicit new absolute deadline or changed balance can refresh the window. A countdown-only rollover at an identical balance may remain stale until the next change. A reported balance with neither reset field clears a previous deadline and uses TTL alone, even at an unchanged balance. Identical repeats without a reset retain that observation time. Omitting the entire bucket leaves it unchanged.
 - Observations expire at the earlier of reset and TTL. Keep enabled and disabled status distinct from freshness. File failures affect quota feature health independently of token health. Use one trusted status feed per account because the CLI supplies no cross-session ordering timestamp.
 
+#### Forecast recording
+
+With [recording](forecast.md) enabled, `ai_forecast_recorder_up` is a unit-1 gauge without labels. It falls from 1 to 0 when the 4 MiB cap or a write failure stops recording. Check disk space, stop the exporter, archive the protected file and restart. Token measurement continues independently.
+
 ### Agent activity, versions and capabilities
 
 | Example | Kind | Source and meaning |

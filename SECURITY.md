@@ -19,6 +19,7 @@ Security fixes target the current private v0.1 candidate. Superseded development
 | Provider files → adapter | Prompts, code, credentials and arbitrary content | Limit readers to configured usage roots and the OS user's existing access. Avoid broad home-directory mounts and symlink escapes. Treat input as data |
 | OTLP → receiver | Untrusted fields, identity, malformed messages and oversized requests | Make listeners opt-in. Validate client identity and payload bounds. Drop arbitrary attributes and content before persistence or logging |
 | Local records → shared database | Cross-account correlation and activity history | Sync only explicitly selected, normalized facts. Verify TLS, use restricted credentials and isolate reporting permissions |
+| Scrape bearer → optional forecast API | Last observed ratios even after expiry, reset times, nanosecond observation times and backtest counts | Enable recording only if every scrape bearer holder may read this history. Keep one protected directory per account profile |
 | Metrics, HTTP, CLI and support bundles → users | Sensitive labels, stack traces and excessive detail | Limit fields and response size. Redact errors. Separate diagnostic detail from public liveness |
 | Config and release artifacts → installations | Secret leakage and supply-chain risk | Reference secrets through protected runtime configuration. Keep them out of command lines, examples, fixtures, Git, crash dumps and logs |
 

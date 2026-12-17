@@ -107,13 +107,13 @@ pub struct Serve {
     /// Private snapshot directory for one Antigravity CLI account.
     #[arg(long)]
     pub agy_quota_dir: Option<PathBuf>,
-    /// Save normalized readings for one private local profile.
-    #[arg(long)]
-    pub forecast_dir: Option<PathBuf>,
     /// Quota freshness in seconds. Readings also expire at their reset.
     #[arg(long, default_value_t = 300)]
     #[schemars(range(min = 1, max = 86400))]
     pub quota_ttl: u64,
+    /// Save normalized readings for one private local profile.
+    #[arg(long)]
+    pub forecast_dir: Option<PathBuf>,
     /// Select one token writer. Other native instruments are rejected.
     #[arg(long, value_enum)]
     pub native_mapping: Option<crate::mapping::Mapping>,

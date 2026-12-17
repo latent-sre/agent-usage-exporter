@@ -124,6 +124,12 @@ async fn opted_in_live_capture_is_private_and_scoped() {
             let _ = self.0.wait();
         }
     }
+    let trend = root.join("trend");
+    fs::create_dir(&trend).unwrap();
+    fs::set_permissions(&trend, fs::Permissions::from_mode(0o700)).unwrap();
+    let log = trend.join("observations.jsonl");
+    fs::write(&log, "{\"agent\":\"cod").unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
     let mut server = Server(
         Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
             .current_dir(root)
@@ -162,6 +168,18 @@ async fn opted_in_live_capture_is_private_and_scoped() {
             .unwrap();
         if text.contains("observed_remaining_percent") {
             let result: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(result["invalid_rows"], 0);
+            assert_eq!(result["incomplete_tail"], false);
+            let metrics = client
+                .get(url.replace("/api/v1/forecast", "/metrics"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(metrics.contains("ai_forecast_recorder_up 1"));
             assert_eq!(result["meters"][0]["observed_remaining_percent"], 35.0);
             assert_eq!(result["meters"][0]["observed_subsec_ns"], now.nanosecond());
             assert_eq!(result["meters"][0]["withheld"], "sparse");
@@ -207,4 +225,58 @@ fn fractional_observations_survive_out_of_order_delivery() {
     final_read["subsec_ns"] = json!(100_000_000);
     let result = forecast(dir.path(), &[later, early, final_read], 10000);
     assert_eq!(result["meters"][0]["projection"]["exhaustion_at"], 35200);
+}
+
+#[test]
+fn recovery_after_a_gap_or_changed_reset_uses_only_the_clean_suffix() {
+    let dir = tempfile::tempdir().unwrap();
+    for (at, reset, left) in [
+        (5400, 18000, 0.60),
+        (1800, 18000, 0.99),
+        (1800, 19000, 0.60),
+    ] {
+        let mut rows = vec![
+            sample(0, 18000, 0.9),
+            sample(600, 18000, 0.8),
+            sample(1200, 18000, 0.7),
+            sample(at, reset, left),
+            sample(at + 300, reset, left - 0.01),
+        ];
+        assert_eq!(
+            forecast(dir.path(), &rows, at + 300)["meters"][0]["withheld"],
+            "discontinuous"
+        );
+        rows.push(sample(at + 600, reset, left - 0.02));
+        assert_eq!(
+            forecast(dir.path(), &rows, at + 600)["meters"][0]["projection"]["points_per_hour"],
+            12.0
+        );
+    }
+}
+
+#[test]
+fn incomplete_append_does_not_disable_other_forecasts() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let expected = forecast(
+        dir.path(),
+        &[
+            sample(1000, 18000, 0.8),
+            sample(1300, 18000, 0.7),
+            sample(1600, 18000, 0.6),
+        ],
+        1600,
+    );
+    let path = dir.path().join("observations.jsonl");
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(b"{\"agent\":\"cod").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
+        .current_dir(dir.path())
+        .args(["forecast", "--directory", ".", "--as-of", "1600"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let parsed: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(parsed["meters"], expected["meters"]);
+    assert_eq!(parsed["incomplete_tail"], true);
 }
