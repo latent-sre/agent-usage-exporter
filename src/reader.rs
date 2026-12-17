@@ -173,11 +173,18 @@ impl Batch {
     }
 }
 
+pub(crate) fn source_keys(agent: Agent, path: &Path, scope: &str, secret: &Key) -> (Key, Key) {
+    let scope = key(secret, &[agent.name().as_bytes(), scope.as_bytes()]);
+    (
+        scope,
+        key(secret, &[&scope, path.as_os_str().as_encoded_bytes()]),
+    )
+}
+
 impl Source {
     pub fn new(agent: Agent, path: PathBuf, scope: &str, secret: &Key) -> Self {
         let headless = agent == Agent::Agy && scope.is_empty();
-        let scope = key(secret, &[agent.name().as_bytes(), scope.as_bytes()]);
-        let source = key(secret, &[&scope, path.as_os_str().as_encoded_bytes()]);
+        let (scope, source) = source_keys(agent, &path, scope, secret);
         Self {
             agent,
             path,

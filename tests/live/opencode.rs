@@ -235,10 +235,13 @@ async fn no_symlinks_and_no_partial_credit_for_invalid_breakdowns() {
         .await
         .unwrap();
     }
+    for id in ["", " \t "] {
+        row_in(&mut tx, id, "other", 3000, "openai", Some(millis())).await;
+    }
     tx.commit().await.unwrap();
     let body = server
         .expect(&[
-            r#"ai_collector_parse_errors_total{agent="opencode",reason="schema"} 3"#,
+            r#"ai_collector_parse_errors_total{agent="opencode",reason="schema"} 5"#,
             r#"ai_collector_feature_up{agent="opencode",feature="tokens"} 0"#,
         ])
         .await;

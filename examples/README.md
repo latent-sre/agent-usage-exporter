@@ -42,6 +42,10 @@ On Linux with Bubblewrap, Python 3 and unprivileged network namespaces available
 
 Add `--headless` to replace the interactive agy fixture with a repeated final JSON result. Expect 1,000 input, 600 cache reads, 21 output and 10 reasoning. That gives 1,631 classified and a separate reported total of 1,031 with no unclassified remainder.
 
+### Shared history
+
+For storage coverage, add `--shared-history` to the [OpenCode test](#opencode-and-codex). Put PostgreSQL's `initdb` and `pg_ctl` on PATH. Run as an unprivileged user. The test creates a temporary Unix-socket cluster with no TCP listener. It imports the same two OpenCode messages and Codex increment twice into direct and hybrid accounts, syncs twice, then repeats locally in SQLite. Each ledger should hold 2,240 tokens. The following increment checks that all five live outputs rise by exactly 1,080.
+
 ### OpenCode and Codex
 
 Run `python3 examples/verify.py --grafana-home /usr/share/grafana --opencode --alloy` with a v0.2 development build. The script creates a synthetic SQLite database in WAL mode and appends Codex JSONL. It requires no OpenCode installation or provider credentials.

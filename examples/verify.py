@@ -445,6 +445,9 @@ codex = "codex"
         # every sink. A new step would expose any history added to live usage.
         def history(*command):
             return json.loads(subprocess.check_output([initial, *command], cwd=work))
+        if args.shared_history:
+            from shared_history import replay
+            replay(work, history)
         for accepted in (3, 0):
             summary = history("import", "--opencode-db", "PRIVATE.db", "--codex", "codex")
             assert summary["accepted"] == accepted
@@ -773,6 +776,8 @@ if __name__ == "__main__":
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--native", nargs="?", const="claude", choices=["claude", "codex"])
     parser.add_argument("--hold", action="store_true")
+    parser.add_argument("--shared-history", action="store_true",
+                        help="also replay the OpenCode fixture into disposable PostgreSQL and hybrid stores")
     parser.add_argument("--opencode", action="store_true",
                         help="exercise two OpenCode providers with the same model alongside Codex")
     parser.add_argument("--recovery", action="store_true",
@@ -780,6 +785,8 @@ if __name__ == "__main__":
     parser.add_argument("--upgrade-from", type=Path,
                         help="start recovery test with a previous executable before switching to --binary")
     args = parser.parse_args()
+    if args.shared_history and not args.opencode:
+        parser.error("--shared-history requires --opencode")
     if args.opencode and (args.recovery or args.native or args.headless or args.hold):
         parser.error("--opencode requires the automated OpenCode and Codex file test")
     if args.upgrade_from and not args.recovery:

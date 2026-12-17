@@ -76,7 +76,28 @@ async fn replay_db(root: &Path, store: &[&str]) {
 async fn history_replay() {
     let tmp = tempdir().unwrap();
     replay_db(tmp.path(), &[]).await;
-    for entry in fs::read_dir(tmp.path().join("history")).unwrap() {
+    let root = tmp.path();
+    let before = run(root, &[], &["verify"]);
+    assert_eq!(run(root, &[], &["backup", "--to", "saved"]), before);
+    assert_eq!(
+        run(
+            root,
+            &["--history-dir", "saved"],
+            &["restore", "--to", "restored"]
+        ),
+        before
+    );
+    assert_eq!(
+        run(root, &["--history-dir", "restored"], &["verify"]),
+        before
+    );
+    for dir in ["history", "saved", "restored"] {
+        check_private(&root.join(dir));
+    }
+}
+
+fn check_private(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
         assert!(
             !fs::read(entry.unwrap().path())
                 .unwrap()
@@ -109,13 +130,57 @@ async fn shared_replay() {
         }
         replay_db(root, &store).await;
         if hybrid {
+            check_private(&root.join("history"));
             assert_eq!(run(root, &store, &["sync"])["acknowledged"], 4);
             assert_eq!(run(root, &store, &["sync"])["acknowledged"], 0);
             store.pop();
         }
         store[7] = "b";
         assert_eq!(run(root, &store, IMPORT)["accepted"], 0);
-        assert_eq!(run(root, &store, &["verify"])["tokens"], 3250);
+        let before = run(root, &store, &["verify"]);
+        assert_eq!(before["tokens"], 3250);
+        store.extend(["--history-dir", "migrated"]);
+        for direction in ["sqlite", "postgres"] {
+            let result = run(root, &store, &["migrate", "--to", direction, "--apply"]);
+            assert_eq!(result["matched"], true);
+            assert_eq!(result["destination"]["tokens"], 3250);
+        }
+        check_private(&root.join("migrated"));
+        assert_eq!(run(root, &store, &["verify"]), before);
+    }
+}
+
+#[tokio::test]
+async fn empty_ids_cannot_credit_and_account_windows_stay_separate() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut db = database(&root.join("PRIVATE.db")).await;
+    for (id, end) in [
+        ("", 3000),
+        (" \t", 3000),
+        ("before", 2999),
+        ("start", 3000),
+        ("last", 3999),
+        ("end", 4000),
+    ] {
+        row_in(&mut db, id, "other", 2100, "openai", Some(end)).await;
+    }
+    for (account, from, to, accepted) in [("a", "03", "04", 2), ("b", "04", "05", 1)] {
+        let store = ["--account", account];
+        let args = [
+            "import",
+            "--opencode-db",
+            "PRIVATE.db",
+            "--since",
+            &format!("1970-01-01T00:00:{from}Z"),
+            "--until",
+            &format!("1970-01-01T00:00:{to}Z"),
+        ];
+        let result = run(root, &store, &args);
+        assert_eq!(result["accepted"], accepted);
+        assert_eq!(result["invalid"], 2);
+        assert_eq!(run(root, &store, &args)["accepted"], 0);
+        assert_eq!(run(root, &store, &["verify"])["tokens"], 1080 * accepted);
     }
 }
 
