@@ -3,7 +3,7 @@
 use crate::{
     Result,
     metrics::Metrics,
-    provider::{Agent, Exclusion, Key, Model, Usage, key},
+    provider::{Agent, Exclusion, Key, Model, Service, Usage, key},
     reader::{self, Batch, Credit, Reservation},
     state::State,
     tokens::Tokens,
@@ -418,12 +418,7 @@ impl Source {
         );
         for (event, credit) in accepted {
             metrics.supported(AGENT, "tokens");
-            metrics.attributed_usage(
-                AGENT,
-                &event.usage,
-                credit == Credit::Live,
-                Some(event.provider),
-            );
+            metrics.usage(AGENT, &event.usage, credit == Credit::Live);
             metrics.recovery(AGENT, &event.usage.tokens, credit);
         }
         Ok(Status { ready: !more, more })
@@ -433,13 +428,14 @@ impl Source {
 struct Event {
     evidence: Key,
     usage: Usage,
-    provider: &'static str,
     done: i64,
 }
 
 fn decode(row: &SqliteRow, secret: &Key, batch: &mut Batch) -> Result<Option<Event>> {
     let data: Option<&str> = row.try_get("usage")?;
-    let id: Option<&str> = row.try_get("id")?;
+    let id: Option<&str> = row
+        .try_get::<Option<&str>, _>("id")?
+        .filter(|id| !id.trim().is_empty());
     match data {
         Some("inherited") => return Ok(None),
         Some("large") => {
@@ -465,19 +461,11 @@ fn decode(row: &SqliteRow, secret: &Key, batch: &mut Batch) -> Result<Option<Eve
         return Ok(None);
     }
     let evidence = key(secret, &[data.ok_or("missing usage")?.as_bytes()]);
-    let provider = match provider.as_deref() {
-        Some("openai") => "openai",
-        Some("openrouter") => "openrouter",
-        Some("anthropic") => "anthropic",
-        Some("google") => "google",
-        Some("opencode") => "opencode",
-        _ => "unknown",
-    };
     Ok(Some(Event {
         evidence,
-        provider,
         done,
         usage: Usage {
+            provider: Some(Service::parse(provider.as_deref())),
             id: key(secret, &[b"opencode-message", id.as_bytes()]),
             model: Model::parse(model.as_deref()),
             time: Some(done / 1000),
@@ -494,4 +482,96 @@ fn decode(row: &SqliteRow, secret: &Key, batch: &mut Batch) -> Result<Option<Eve
             },
         },
     }))
+}
+
+/// A one-shot, read-only view. A persistent rowid cursor would skip in-place
+/// completions and corrections. Bound memory by paging the same WAL snapshot.
+/// The destination commits independently and can safely replay earlier pages.
+pub(crate) struct History {
+    path: PathBuf,
+    observed: Identity,
+    db: SqliteConnection,
+    last: i64,
+}
+impl History {
+    pub async fn open(path: &Path) -> Result<Self> {
+        let observed = identity(path)?;
+        let mut db = connect(path, observed).await?;
+        sqlx::query("BEGIN").execute(&mut db).await?;
+        if !supported(&mut db).await? || identity(path)? != observed {
+            return Err("unsupported or changed OpenCode database".into());
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            observed,
+            db,
+            last: 0,
+        })
+    }
+
+    pub async fn page(&mut self, secret: &Key) -> Result<(Batch, bool)> {
+        let rows = sqlx::query(PAGE_SQL)
+            .bind(self.last)
+            .bind(i64::MAX)
+            .bind(PAGE as i64)
+            .bind("[]")
+            .fetch_all(&mut self.db)
+            .await?;
+        if identity(&self.path)? != self.observed {
+            return Err("database replaced".into());
+        }
+        let done = rows.len() < PAGE;
+        if done {
+            sqlx::query("ROLLBACK").execute(&mut self.db).await?;
+        }
+        let mut batch = Batch::default();
+        for row in rows {
+            self.last = row.try_get("rid")?;
+            batch.rows += 1;
+            match row.try_get::<Option<&str>, _>("usage")? {
+                Some("inherited") => batch.inherited += 1,
+                Some("pending") => batch.unfinished += 1,
+                _ => {
+                    if let Some(event) = decode(&row, secret, &mut batch)? {
+                        batch.usage.push((event.usage, Credit::Baseline));
+                    }
+                }
+            }
+        }
+        Ok((batch, done))
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/common/opencode.rs"]
+mod fixture;
+
+#[cfg(test)]
+#[tokio::test]
+async fn history_uses_one_wal_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("source.sqlite");
+    let mut writer = fixture::database(&path).await;
+    for i in 0..=PAGE {
+        fixture::row_in(&mut writer, &i.to_string(), "other", 2000, "openai", None).await;
+    }
+    let secret = &[0; 32];
+    let mut history = History::open(&path).await.unwrap();
+    assert!(!history.page(secret).await.unwrap().1);
+    sqlx::query(
+        "UPDATE session_message SET data=json_set(data,'$.time.completed',3000) WHERE rowid=?",
+    )
+    .bind((PAGE + 1) as i64)
+    .execute(&mut writer)
+    .await
+    .unwrap();
+    fixture::row_in(&mut writer, "late", "other", 2000, "openai", Some(3000)).await;
+    let (page, done) = history.page(secret).await.unwrap();
+    assert!(done);
+    assert_eq!((page.rows, page.unfinished, page.usage.len()), (1, 1, 0));
+    let mut next = History::open(&path).await.unwrap();
+    assert!(!next.page(secret).await.unwrap().1);
+    let (page, done) = next.page(secret).await.unwrap();
+    assert!(done);
+    assert_eq!((page.rows, page.unfinished, page.usage.len()), (2, 0, 2));
 }
