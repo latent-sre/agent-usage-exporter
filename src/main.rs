@@ -388,10 +388,10 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 ))
             }),
         );
-    let app = dashboard::install(app, args.dashboard, true);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| "Cannot handle shutdown.")?;
     servers.spawn(async move {
+        let app = dashboard::install(app, args.dashboard, true);
         let _ = axum::serve(listener, app).await;
     });
     println!("http://{addr}/metrics");

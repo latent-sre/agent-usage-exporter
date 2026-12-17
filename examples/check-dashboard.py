@@ -37,6 +37,8 @@ def verify(page, binary, root, live):
             page.locator("#secret").fill(token)
             page.keyboard.press("Enter")
             page.locator("#workspace").wait_for()
+            assert page.locator("#secret").get_attribute("autocomplete") == "one-time-code"
+            assert not page.locator("#secret").input_value()
             if live:
                 row = {"type": "assistant", "requestId": "PRIVATE", "message": {
                     "id": "PRIVATE", "model": "demo", "usage": {"output_tokens": 80}}}
@@ -44,6 +46,16 @@ def verify(page, binary, root, live):
                     print(json.dumps(row), file=out)
                 page.locator("td").filter(has_text="80").first.wait_for(timeout=12000)
             else:
+                endpoint = "**/api/v1/usage/daily"
+                for status in (429, 503):
+                    page.route(endpoint, lambda route: route.fulfill(status=status), times=1)
+                    page.locator("#refresh").click()
+                    page.get_by_text("Last data may be stale.", exact=False).wait_for(timeout=3000)
+                    assert page.locator("#workspace").is_visible()
+                    with page.expect_response(endpoint) as response:
+                        page.locator("#refresh").click()
+                    assert response.value.status == 200
+                    page.locator("#status").wait_for(state="hidden")
                 assert page.locator(".stat b").first.text_content() == "33,511"
                 for width in [360, 1280]:
                     page.set_viewport_size({"width": width, "height": 820})
@@ -64,6 +76,7 @@ def verify(page, binary, root, live):
                 page.get_by_text("No matching usage").wait_for()
                 page.locator("#reset").click()
                 page.get_by_role("button", name="Workloads").click()
+                assert "Model" in page.locator("th").all_text_contents()
                 assert "Unknown" in page.locator("#content").text_content()
                 page.locator("#agent").select_option("claude")
                 model = "claude-sonnet-4-6"
@@ -93,7 +106,7 @@ if __name__ == "__main__":
         executable = Path(sys.argv[1]).resolve()
         work = Path(tmp) / "sample"
         subprocess.run([executable, "demo", "--directory", work], check=True)
-        browser = driver.chromium.launch()
+        browser = (driver.firefox if "--firefox" in sys.argv else driver.chromium).launch()
         tab = browser.new_page()
         errors = []
         tab.on("pageerror", lambda error: errors.append(error.name))

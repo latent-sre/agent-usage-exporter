@@ -77,6 +77,9 @@ impl Group {
 }
 impl Report {
     pub async fn run(self, explain: bool) -> Result<()> {
+        if self.workloads && matches!(self.format, Format::Csv) {
+            return Err("workloads require JSON".into());
+        }
         println!("{}", self.render(explain).await?);
         Ok(())
     }
@@ -163,6 +166,10 @@ impl Report {
                 let rate = prices
                     .as_ref()
                     .and_then(|b| b.rate(fact.agent, fact.model, fact.at));
+                groups
+                    .entry((day.clone(), fact.agent.name(), fact.model.name()))
+                    .or_default()
+                    .add(&fact, rate)?;
                 if self.workloads && !truncated {
                     // Per-response ordinals reveal no stable keys. Never expose
                     // partial group sums if a report exceeds the detail cap.
@@ -190,10 +197,6 @@ impl Report {
                         detail.clear();
                     }
                 }
-                groups
-                    .entry((day, fact.agent.name(), fact.model.name()))
-                    .or_default()
-                    .add(&fact, rate)?;
                 total.add(&fact, rate)?;
             }
         }
@@ -256,6 +259,9 @@ impl Report {
                     "provenance":"derived_from_observations",
                     "coverage":if conflicts>0||coverage.1>0||coverage.2>0||bounded&&unknown_time>0{"partial"}else{"selected_inputs"},
                 });
+                if explain {
+                    report["sample"] = serde_json::Value::Array(sample);
+                }
                 if self.workloads {
                     report["detail_truncated"] = truncated.into();
                     let mut items = Vec::with_capacity(detail.len());
@@ -265,9 +271,6 @@ impl Report {
                         items.push(serde_json::json!({ "date":date,"agent":agent,"model":model,"project":project,"session":session,"workload":workload,"corrected":corrected,"usage":usage }));
                     }
                     report["detail"] = serde_json::Value::Array(items);
-                }
-                if explain {
-                    report["sample"] = serde_json::Value::Array(sample);
                 }
                 Ok(serde_json::to_string(&report)?)
             }

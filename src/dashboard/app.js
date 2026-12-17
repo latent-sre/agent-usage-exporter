@@ -7,6 +7,7 @@ const number = n => n == null ? 'Unknown' : n.toLocaleString('en-US')
 const usd = n => !Number.isSafeInteger(n) ? 'Unknown' : '$' + (n / 1e9).toFixed(9).replace(/0{1,7}$/, '')
 const when = t => t == null ? 'Unknown' : new Date(t * 1000).toLocaleString()
 const sum = (rows, field) => rows.reduce((n, r) => n + r[field], 0)
+let forecastsMissing = false
 let active = views[0], token = '', request, data, download, projectionRequest
 const el = (tag, value, cls) => {
   const node = document.createElement(tag)
@@ -114,8 +115,8 @@ function render() {
         'Enable --workloads on the historical API to include private groups.')
     const selection = data.detail.filter(r => r.date >= $('from').value && r.date <= $('through').value &&
       (!$('agent').value || r.agent === $('agent').value) && (!$('model').value || r.model === $('model').value))
-    table('Projects and sessions', ['Date','Agent','Project','Session','Workload','Corrected','Tokens'],
-      selection.map(r => [r.date, r.agent, r.project ?? 'Unknown', r.session ?? 'Unknown',
+    table('Projects and sessions', ['Date','Agent','Model','Project','Session','Workload','Corrected','Tokens'],
+      selection.map(r => [r.date, r.agent, r.model, r.project ?? 'Unknown', r.session ?? 'Unknown',
                          r.workload ?? 'Unknown', number(r.corrected), number(r.usage.tokens)]),
       'Numbers are local to this response. Only credited events appear here.')
     return
@@ -142,11 +143,20 @@ async function projections() {
   const card = section('Forecasts', 'Recent rate held constant until reset. Rates use percentage points per hour.')
   const message = el('p', 'Checking for private forecast history…')
   card.append(message)
+  const unavailable = 'Forecasts are unavailable in this build or profile.'
+  if (forecastsMissing) { message.textContent = unavailable; return }
   const control = new AbortController()
   projectionRequest = control
   try {
     const response = await fetch('/api/v1/forecast', {
       headers: {Authorization:'Bearer ' + token}, cache:'no-store', redirect:'error', signal:control.signal})
+    if (control.signal.aborted) return
+    if (response.status === 404) {
+      forecastsMissing = true
+      message.textContent = unavailable
+      return
+    }
+    if (response.status === 401) { denied(); return }
     if (!response.ok) throw Error()
     const {meters} = await response.json()
     if (control.signal.aborted || !card.isConnected) return
@@ -179,7 +189,7 @@ async function projections() {
         current + ' · ' + pace + ' · Sustainable ' + sustainable + ' points / hour · Single-window estimate')
     }
   } catch {
-    if (!control.signal.aborted) message.textContent = 'Forecasts unavailable. Check whether private quota history is enabled.'
+    if (!control.signal.aborted) message.textContent = 'Forecast request failed. Retrying at the next refresh.'
   }
 }
 function renderLive() {
@@ -258,6 +268,10 @@ function lock() {
   $('login').hidden = false
   $('secret').focus()
 }
+function denied() {
+  lock()
+  $('status').textContent = 'Access denied. Check your token.'
+}
 async function refresh() {
   if (!token || request) return
   const control = new AbortController()
@@ -266,9 +280,11 @@ async function refresh() {
   try {
     const result = await fetch(live ? '/metrics' : '/api/v1/usage/daily', {
       headers: {Authorization:'Bearer ' + token}, cache:'no-store', redirect:'error', signal:control.signal})
+    if (control.signal.aborted) throw Error()
+    if (result.status === 401) { denied(); return }
     if (!result.ok) throw Error()
     const raw = await result.text()
-    if (control.signal.aborted) return
+    if (control.signal.aborted) throw Error()
     const fresh = live ? parseScrape(raw) : JSON.parse(raw)
     if (!live && !Number.isSafeInteger(fresh.total.tokens)) {
       lock()
@@ -287,7 +303,11 @@ async function refresh() {
     $('workspace').hidden = $('lock').hidden = false
     render()
   } catch {
-    if (token) { lock(); $('status').textContent = 'Cannot read data. Check the token and local service.' }
+    if (token) {
+      $('status').textContent = data ? 'Refresh failed. Last data may be stale. Select Refresh to retry.' :
+        'Service temporarily unavailable. Try again.'
+      $('lock').hidden = false
+    }
   } finally { clearTimeout(timer); request = null }
 }
 $('mode').textContent = $('title').textContent = live ? 'Live activity' : 'Usage history'
@@ -298,7 +318,13 @@ for (const name of views) {
   b.onclick = () => { active = name; render() }
   $('views').append(b)
 }
-$('login').onsubmit = e => { e.preventDefault(); token = $('secret').value; $('secret').value = ''; refresh() }
+$('login').onsubmit = e => {
+  e.preventDefault()
+  if (request) return
+  token = $('secret').value
+  $('secret').value = ''
+  refresh()
+}
 $('lock').onclick = lock
 $('refresh').onclick = refresh
 $('reset').onclick = () => { reset(); render() }

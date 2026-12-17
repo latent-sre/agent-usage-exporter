@@ -59,9 +59,16 @@ async fn private_configuration_diagnostics_and_scrape() {
     let auth = credentials.join("auth");
     fs::write(&auth, &token).unwrap();
     fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+    let rejected = run(
+        dir.path(),
+        &["serve", "--dashboard", "--claude", "profile/PRIVATE.jsonl"],
+    );
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("private scrape token"));
     let settings = format!(
         "scrape_token_file='credentials/auth'\n{}",
         original
+            .replace("dashboard = false", "dashboard = true")
             .replace("port = 9108", "port = 0")
             .replace("poll_ms = 1000", "poll_ms = 50")
     );
@@ -86,6 +93,16 @@ async fn private_configuration_diagnostics_and_scrape() {
     let url = url.trim();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let status = |route: &str| client.get(url.replace("metrics", route));
+    let page = status("").send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    assert!(
+        page.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'")
+    );
+    let html = page.text().await.unwrap();
+    assert!(html.contains("autocomplete=\"one-time-code\"") && !html.contains(&token));
     assert_eq!(status("healthz").send().await.unwrap().status(), 200);
     assert_eq!(status("metrics").send().await.unwrap().status(), 401);
     assert_eq!(
@@ -243,6 +260,11 @@ async fn fixed_scope_report_api_rejects_overrides_and_writes() {
         "2026-03-08",
     ];
     assert!(!run(root, &base).status.success());
+    assert!(
+        !run(root, &["report", "--workloads", "--format", "csv"])
+            .status
+            .success()
+    );
     let db = root.join("history/ledger.sqlite");
     let before = fs::read(&db).unwrap();
     let mut server = Process(
