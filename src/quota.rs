@@ -4,6 +4,8 @@ pub mod agy;
 pub mod claude;
 pub mod opencode;
 pub mod status;
+
+pub mod forecast;
 use crate::{now, provider::Agent};
 use opentelemetry::{KeyValue, metrics::Meter};
 use serde::{Deserialize, Serialize};
@@ -12,6 +14,15 @@ use std::{
     sync::{Arc, Mutex},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+const CODEX_WINDOWS: [(u32, &str); 4] = [
+    (60, "hourly"),
+    (300, "five_hour"),
+    (1440, "daily"),
+    (10080, "weekly"),
+];
+const CODEX_BUCKETS: [&str; 2] = ["primary", "secondary"];
+const SPARK_BUCKETS: [&str; 2] = ["spark_primary", "spark_secondary"];
 
 #[derive(Deserialize)]
 struct Window {
@@ -95,8 +106,8 @@ pub fn decode(row: &[u8]) -> Result<Vec<Reading>, &'static str> {
     let event: Envelope = serde_json::from_slice(row).map_err(|_| "schema")?;
     let limits = event.payload.rate_limits;
     let buckets = match limits.limit_id.as_deref() {
-        Some("codex") => ["primary", "secondary"],
-        Some("codex_spark" | "codex-spark") => ["spark_primary", "spark_secondary"],
+        Some("codex") => CODEX_BUCKETS,
+        Some("codex_spark" | "codex-spark") => SPARK_BUCKETS,
         _ => return Err("unknown_bucket"),
     };
     let timestamp = event.timestamp.ok_or("timestamp")?;
@@ -110,13 +121,10 @@ pub fn decode(row: &[u8]) -> Result<Vec<Reading>, &'static str> {
     let mut result = Vec::new();
     for (slot, window) in buckets.into_iter().zip([limits.primary, limits.secondary]) {
         let Some(w) = window else { continue };
-        let name = match w.window_minutes {
-            60 => "hourly",
-            300 => "five_hour",
-            1440 => "daily",
-            10080 => "weekly",
-            _ => return Err("unsupported_window"),
-        };
+        let (_, name) = CODEX_WINDOWS
+            .into_iter()
+            .find(|(minutes, _)| *minutes == w.window_minutes)
+            .ok_or("unsupported_window")?;
         if !w.used_percent.is_finite()
             || w.used_percent < 0.0
             || w.resets_at <= seconds

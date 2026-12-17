@@ -308,7 +308,9 @@ otelcol.exporter.otlp "input_grpc" {{
     prices.touch(mode=0o600)
     prices.write_text((HERE / "prices.toml").read_text())
     agy_source = 'agy_headless = "agy"' if args.headless else 'agy = "agy"\nconversation = "demo"'
+    forecast_settings = 'forecast_dir = "trend"' if args.forecast else ""
     config.write_text(f"""version = 1
+{forecast_settings}
 state_dir = "state"
 prices = "prices.toml"
 codex_quota = true
@@ -380,6 +382,9 @@ codex = "codex"
 
         def raw():
             lines = read(metrics, token=scrape_token).splitlines()
+            if not dimensions:
+                return [line for line in lines if line.startswith(prom_name + " ")] == [
+                    f"{prom_name} {expected[()]}"]
             actual = {line for line in lines if line.startswith(prom_name + "{")}
             samples = set()
             for key, n in expected.items():
@@ -404,7 +409,7 @@ codex = "codex"
         def collector(transport):
             lines = (work / (transport + ".jsonl")).read_text().splitlines()
             batch = json.loads(lines[-1])
-            return {labels({a["key"]: a["value"]["stringValue"] for a in p["attributes"]}):
+            return {labels({a["key"]: a["value"]["stringValue"] for a in p.get("attributes", [])}):
                     float(p.get("asInt", p.get("asDouble", 0)))
                     for r in batch["resourceMetrics"] for s in r["scopeMetrics"]
                     for m in s["metrics"] if m["name"] == family
@@ -679,6 +684,21 @@ codex = "codex"
           dimensions, gauge=True)
     check(None, "ai_quota_window_duration_seconds",
           {k: 18000 if k[-1] == "five_hour" else 604800 for k in available}, dimensions, gauge=True)
+    if args.forecast:
+        check(34, "ai_forecast_recorder_up", {(): 1}, (), gauge=True)
+        # A full recorder must preserve working quota collection.
+        log = work / "trend/observations.jsonl"
+        with log.open("ab") as out:
+            out.truncate(4 * 1024 * 1024)
+        status["rate_limits"]["five_hour"]["used_percentage"] = 55
+        subprocess.run([initial, "claude-quota", "--directory", work / "quota"],
+                       input=json.dumps(status).encode(), check=True, cwd=work)
+        check(34, "ai_forecast_recorder_up", {(): 0}, (), gauge=True)
+        remaining[("claude", "five_hour", "local", "five_hour")] = 0.45
+        check(8, "ai_quota_remaining_ratio", remaining, dimensions, gauge=True)
+        assert log.stat().st_size == 4 * 1024 * 1024
+        print("Forecast recorder 1 → 0 at capacity. Fresh Claude quota 45%.", flush=True)
+
     def by_agent(panel):
         return {f["schema"]["fields"][-1]["labels"]["agent"]: f["data"]["values"][-1][-1]
                 for f in frames(queries[panel]) if f["data"]["values"] and f["data"]["values"][-1]}
@@ -847,6 +867,8 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, default=HERE.parent / "target/release/agent-usage-exporter")
     parser.add_argument("--grafana-home", type=Path, required=True)
     parser.add_argument("--alloy", action="store_true")
+    parser.add_argument("--forecast", action="store_true",
+                        help="verify forecast recorder health before and after reaching the file cap")
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--native", nargs="?", const="claude", choices=["claude", "codex"])
     parser.add_argument("--hold", action="store_true")
@@ -861,6 +883,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.opencode and (args.native or args.headless or args.hold):
         parser.error("--opencode requires the automated OpenCode and Codex file test")
+    if args.forecast and (args.opencode or args.recovery or args.hold or args.native or args.headless):
+        parser.error("--forecast requires the automated three-agent file test")
     if args.upgrade_from and not args.recovery:
         parser.error("--upgrade-from requires --recovery")
     if args.recovery and (args.native or args.headless or args.hold):

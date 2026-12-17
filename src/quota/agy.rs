@@ -31,7 +31,7 @@ pub struct Window {
     disabled: Option<bool>,
 }
 
-const SLOTS: [(&str, &str, u64); 4] = [
+pub(super) const SLOTS: [(&str, &str, u64); 4] = [
     ("gemini-5h", "five_hour", 18000),
     ("gemini-weekly", "weekly", 604800),
     ("3p-5h", "five_hour", 18000),

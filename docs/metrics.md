@@ -156,6 +156,14 @@ The [status line helper](preview.md#antigravity-cli-quota) reads the top-level [
 - Prefer RFC 3339 `reset_time`. When only `reset_in_seconds` is present, anchor the countdown to local capture time. A zero countdown without an absolute reset or an elapsed absolute reset expires only that bucket. Keep the first known deadline across positive countdown repaints at an unchanged balance. An explicit new absolute deadline or changed balance can refresh the window. A countdown-only rollover at an identical balance may remain stale until the next change. A reported balance with neither reset field clears a previous deadline and uses TTL alone, even at an unchanged balance. Identical repeats without a reset retain that observation time. Omitting the entire bucket leaves it unchanged.
 - Observations expire at the earlier of reset and TTL. Keep enabled and disabled status distinct from freshness. File failures affect quota feature health independently of token health. Use one trusted status feed per account because the CLI supplies no cross-session ordering timestamp.
 
+#### Forecast recording
+
+| Example | Kind | Source and meaning |
+| --- | --- | --- |
+| `ai_forecast_recorder_up 1` | G | Exporter [forecast recorder](forecast.md) accepts writes. A write failure or the 4 MiB cap changes it to 0 until restart. Omit when recording is off |
+
+The raw scrape above corresponds to OTLP `ai_forecast_recorder_up`, Gauge, unit `1`, integer value 1 and no point attributes. The [stack exercise](../examples/README.md) checks both states on Grafana panel 34, Prometheus and decoded OTLP HTTP and gRPC. This reports writer health only. Check observation timestamps for freshness. If recording stops, check disk space, stop the exporter, archive the protected observations and restart. Token and quota measurement continue independently.
+
 ### Agent activity, versions and capabilities
 
 | Example | Kind | Source and meaning |

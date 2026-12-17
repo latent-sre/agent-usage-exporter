@@ -130,6 +130,8 @@ enum Command {
         #[arg(long)]
         directory: PathBuf,
     },
+    /// Estimate exhaustion from a private local quota observation history.
+    Forecast(quota::forecast::Forecast),
     /// Read Antigravity CLI status line JSON from stdin. Save only known quota buckets.
     AgyQuota {
         /// Dedicated private directory shared with serve --agy-quota-dir.
@@ -172,6 +174,7 @@ async fn main() -> ExitCode {
 }
 async fn run(command: Command) -> std::result::Result<(), &'static str> {
     let mut args = match command {
+        Command::Forecast(args) => return args.run().map_err(|_| "Check private forecast history and observation fields."),
         Command::Correct(args) => {
             return args.run().await.map_err(|_| {
                 "Check event reference, current revision and correction."
@@ -408,6 +411,30 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 ))
             }),
         );
+    let mut recorder = args
+        .forecast_dir
+        .as_deref()
+        .map(|dir| {
+            quota::forecast::Recorder::open(
+                dir,
+                args.quota_ttl,
+                args.forecast_profile.as_deref(),
+                &state.secret,
+            )
+        })
+        .transpose()
+        .map_err(|_| "Check the dedicated forecast directory, permissions and profile binding.")?;
+    let recording = meter
+        .u64_gauge("ai_forecast_recorder_up")
+        .with_unit("1")
+        .build();
+    if recorder.is_some() {
+        recording.record(1, &[]);
+    }
+    let app = match (args.forecast_dir, access.scrape) {
+        (Some(dir), Some(auth)) => quota::forecast::route(app, dir, auth, args.quota_ttl),
+        _ => app,
+    };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| "Cannot handle shutdown.")?;
     servers.spawn(async move {
@@ -427,6 +454,15 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             }
             for dir in &mut directories {
                 dir.healthy = dir.refresh(&mut state).await.is_ok();
+            }
+            if let (Some(out), Some(quota)) = (&mut recorder, &metrics.quota)
+                && tokio::task::block_in_place(|| out.record(quota)).is_err()
+            {
+                eprintln!(
+                    "Quota history stopped. Check permissions, free space and the 4 MiB limit."
+                );
+                recording.record(0, &[]);
+                recorder = None;
             }
             next_discovery =
                 std::time::Instant::now() + Duration::from_millis(args.poll_ms.max(1000));

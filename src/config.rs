@@ -117,6 +117,12 @@ pub struct Serve {
     #[arg(long, default_value_t = 300)]
     #[schemars(range(min = 1, max = 86400))]
     pub quota_ttl: u64,
+    /// Save normalized readings for one private local profile.
+    #[arg(long)]
+    pub forecast_dir: Option<PathBuf>,
+    /// Opaque alias for this account set. Use a new directory when changing the alias.
+    #[arg(long, requires = "forecast_dir")]
+    pub forecast_profile: Option<String>,
     /// Select one token writer. Other native instruments are rejected.
     #[arg(long, value_enum)]
     pub native_mapping: Option<crate::mapping::Mapping>,
@@ -145,6 +151,8 @@ impl Default for Serve {
             poll_ms: 1000,
             export_ms: 5000,
             queue_points: 1024,
+            forecast_dir: None,
+            forecast_profile: None,
             codex_quota: false,
             claude_quota_dir: None,
             agy_quota_dir: None,
@@ -234,6 +242,7 @@ fn resolve(path: &Path, contents: &str) -> Check<Serve> {
         .chain(&mut s.agy_quota_dir)
         .chain(&mut s.opencode_quota_dir)
         .chain(&mut s.opencode_db)
+        .chain(&mut s.forecast_dir)
         .chain(&mut s.prices)
         .chain(&mut s.receiver_token_file)
         .chain(&mut s.scrape_token_file)
@@ -244,10 +253,52 @@ fn resolve(path: &Path, contents: &str) -> Check<Serve> {
     Ok(s)
 }
 
+// The writer may need to create these directories. Compare absolute path
+// components without requiring them to exist or following symlinks. The
+// private directory walker also rejects parent traversal.
+fn writer_path(path: &Path) -> Check<PathBuf> {
+    if path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err("Use directory paths without parent traversal.");
+    }
+    std::path::absolute(path).map_err(|_| "Check configured directory paths.")
+}
+
 impl Serve {
     pub fn validate(&self) -> Check<Access> {
         if self.codex_quota && self.inputs.codex.is_none() && self.watch.codex_root.is_none() {
             return Err("Select a Codex file or root before enabling local quota.");
+        }
+        if let Some(dir) = &self.forecast_dir {
+            let mut feeds = crate::quota::status::sources(self).peekable();
+            if !self.codex_quota && feeds.peek().is_none() {
+                return Err("Select a quota feed before enabling forecasts.");
+            }
+            let forecast = writer_path(dir)?;
+            let check_separate = |path: &Path| -> Check<()> {
+                let other = writer_path(path)?;
+                if forecast.starts_with(&other) || other.starts_with(&forecast) {
+                    return Err("Use separate forecast, state and provider quota directories.");
+                }
+                Ok(())
+            };
+            check_separate(&self.state_dir)?;
+            for feed in feeds {
+                check_separate(&feed.dir)?;
+            }
+        }
+        if let Some(profile) = &self.forecast_profile
+            && (self.forecast_dir.is_none()
+                || !(1..=32).contains(&profile.len())
+                || !profile
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)))
+        {
+            return Err(
+                "Use an opaque forecast profile of 1–32 letters, digits, hyphens or underscores with a dedicated directory.",
+            );
         }
         if self.version != 1
             || !(1..=86400).contains(&self.quota_ttl)
