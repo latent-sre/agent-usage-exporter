@@ -227,7 +227,7 @@
     {
       "id": 33,
       "type": "stat",
-      "title": "OpenCode tokens by provider",
+      "title": "Classified tokens by provider",
       "description": "These tokens are already included in live usage. The service name cannot identify the payer or account.",
       "gridPos": {"x": 0, "y": 45, "w": 24, "h": 6},
       "datasource": {"type": "prometheus", "uid": "agent-prom"},

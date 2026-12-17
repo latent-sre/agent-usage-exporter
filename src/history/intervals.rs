@@ -171,18 +171,54 @@ fn outside_reservation(span: &Span, prior: &Span, first: bool, last: bool) -> bo
         .any(|((lo, hi), (start, end))| first && exceeds(start, lo) || last && exceeds(hi, end))
 }
 
-// Only a retry of the very same contribution can supply extra evidence.
-// Keep both one-sided readings if a later copy fills in the missing side.
-pub(super) fn merge_replay(known: &Fact, incoming: &Fact) -> Option<Fact> {
-    let (Some(a), Some(b)) = (&known.span, &incoming.span) else {
-        return None;
-    };
+// Equal revisions may supplement service evidence. Only an original
+// observation can also supply missing endpoints of the same token span.
+pub(super) fn merge_replay(known: &Fact, incoming: &Fact, revision: i64) -> Option<Fact> {
     let mut merged = incoming.clone();
-    merged.span.clone_from(&known.span);
+    // Route evidence is independent of quantity. An older copy may lack
+    // the field. Contradictory routes stay unknown across future retries.
+    let route = crate::provider::Service::merge(known.provider, incoming.provider);
+    merged.provider = known.provider;
+    // Only a matching OpenCode step may fill older whole-second precision.
+    // Two distinct exact starts are separate incarnations of the same ID.
+    let mut created = known.opencode_created_ms;
+    if known.agent == crate::provider::Agent::Opencode {
+        if let (Some(a), Some(b)) = (created, incoming.opencode_created_ms)
+            && a != b
+        {
+            return None;
+        }
+        if known.interval_start == incoming.interval_start {
+            created = created.or(incoming.opencode_created_ms);
+        } else if known.interval_start.is_some() && incoming.interval_start.is_some() {
+            return None;
+        } else {
+            created = None;
+        }
+        merged.opencode_created_ms = known.opencode_created_ms;
+    }
+    // A compatible copy can widen the possible Codex time interval after
+    // a correction. Its corrected quantities and guards must still agree.
+    if revision == 1 {
+        merged.span.clone_from(&known.span);
+    }
+    if revision == 1 || known.agent == crate::provider::Agent::Codex {
+        merged.interval_start = known.interval_start;
+    }
     if &merged != known {
         return None;
     }
-    merged.span = Some(merge_span(a, b)?);
+    merged.provider = route;
+    merged.opencode_created_ms = created;
+    merged.interval_start = known.interval_start.min(incoming.interval_start);
+    if revision > 1 {
+        return Some(merged);
+    }
+    merged.span = match (&known.span, &incoming.span) {
+        (Some(a), Some(b)) => Some(merge_span(a, b)?),
+        (None, None) if known.agent == crate::provider::Agent::Opencode => None,
+        _ => return None,
+    };
     Some(merged)
 }
 
@@ -334,5 +370,26 @@ pub(super) async fn coverage(
             return Ok(Coverage::Reserved);
         }
         cursor = end;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_opencode_replay_can_fill_creation_precision_once() {
+    let old: Fact = serde_json::from_value(serde_json::json!({
+        "agent":"opencode","model":"Gpt5","provider":"openai",
+        "at":3,"interval_start":2,"tokens":{"output":50},
+        "parser":1,"deleted":false
+    }))
+    .unwrap();
+    let mut newer = old.clone();
+    newer.opencode_created_ms = Some(2123);
+    for revision in [1, 2] {
+        let merged = merge_replay(&old, &newer, revision).unwrap();
+        assert!(merged == newer);
+        assert!(merge_replay(&newer, &old, revision).as_ref() == Some(&newer));
+        let mut other = newer.clone();
+        other.opencode_created_ms = Some(2222);
+        assert!(merge_replay(&newer, &other, revision).is_none());
     }
 }

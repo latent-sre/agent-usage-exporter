@@ -200,15 +200,22 @@ async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<M
                 ).bind(scope).bind(&row.0).bind(selected).bind(&winner)
                     .fetch_one(&mut *tx).await?;
                 let selected_fact: Fact = serde_json::from_str(&payload)?;
-                let span = selected_fact
-                    .span
-                    .as_ref()
-                    .ok_or("missing selected interval")?;
-                let check = intervals::Check::Verification;
-                if revision != 1
-                    || intervals::merge_replay(&fact, &selected_fact).as_ref()
-                        != Some(&selected_fact)
-                    || intervals::conflicts(tx, scope, &row.0, span, check).await?
+                let neighbor_conflict = match &selected_fact.span {
+                    Some(span) => {
+                        intervals::conflicts(
+                            tx,
+                            scope,
+                            &row.0,
+                            span,
+                            intervals::Check::Verification,
+                        )
+                        .await?
+                    }
+                    None => selected_fact.agent != Agent::Opencode,
+                };
+                if intervals::merge_replay(&fact, &selected_fact, revision).as_ref()
+                    != Some(&selected_fact)
+                    || neighbor_conflict
                 {
                     return Err("unresolved revision conflict".into());
                 }
@@ -604,6 +611,7 @@ pub(super) async fn covered(
 pub(super) struct Evidence {
     pub(super) spans: Vec<Span>,
     latest: i64,
+    pub(super) latest_provider: Option<crate::provider::Service>,
     usage: bool,
     project: Option<String>,
     compaction: bool,
@@ -642,7 +650,14 @@ pub(super) async fn evidence(
             let row = (id.to_owned(), revision, digest, payload);
             let fact = check_fact(secret, &row)?;
             cursor = (revision, row.2);
-            result.latest = revision;
+            // Rows are ordered by revision. Fold every competing copy
+            // at the current revision, keeping rejected older copies out.
+            if result.latest != revision {
+                result.latest = revision;
+                result.latest_provider = None;
+            }
+            result.latest_provider =
+                crate::provider::Service::merge(result.latest_provider, fact.provider);
             if !fact.deleted && !result.usage {
                 result.usage = true;
                 result.project = fact.project;

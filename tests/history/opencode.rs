@@ -231,3 +231,385 @@ async fn multiple_pages_window_and_changed_evidence() {
         0
     );
 }
+
+use super::codex::fixture as codex;
+
+#[tokio::test]
+async fn routes_and_reassignment_keep_one_global_total() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut db = database(&root.join("PRIVATE.db")).await;
+    for provider in ["openai", "openrouter"] {
+        row_in(&mut db, provider, "other", 2000, provider, Some(3000)).await;
+    }
+    let [mut header, usage] = codex::first_turn("PRIVATE", START);
+    let write = |header: &Value, name: &str| {
+        fs::write(root.join(name),format!("{header}\n{{\"type\":\"turn_context\",\"payload\":{{\"model\":\"gpt-5\"}}}}\n{usage}\n")).unwrap();
+    };
+    header["payload"]["model_provider"] = json!("openai");
+    write(&header, "codex");
+    run(root, &["--codex", "codex"], IMPORT);
+    let report = run(root, &[], &["explain"]);
+    assert_eq!(report["by_provider"]["openai"], 1160);
+    assert_eq!(report["by_provider"]["openrouter"], 1080);
+    assert_eq!(report["by_model"]["gpt-5"], 2240);
+    let reference = report["sample"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["agent"] == "codex")
+        .unwrap()["event"]
+        .as_str()
+        .unwrap();
+    let before = run(root, &[], &["verify"]);
+    for alias in ["first", "second"] {
+        private(
+            root,
+            "mapping.toml",
+            &format!("[events.{reference}]\naccount='{alias}'\nbilling='subscription'\n"),
+        );
+        let grouped = run(root, &[], &["report", "--assignments", "mapping.toml"]);
+        assert_eq!(grouped["by_account"][alias], 80);
+        assert_eq!(grouped["by_account"]["unknown"], 2160);
+        assert_eq!(grouped["by_billing"]["subscription"], 80);
+        assert_eq!(grouped["by_provider"], report["by_provider"]);
+        assert_eq!(grouped["by_model"], report["by_model"]);
+        assert_eq!(grouped["groups"], report["groups"]);
+        assert_eq!(grouped["total"]["tokens"], 2240);
+        assert_eq!(run(root, &[], &["verify"]), before);
+    }
+    // Equal usage from a conflicting copy loses route certainty only.
+    header["payload"]["model_provider"] = json!("openrouter");
+    write(&header, "second");
+    run(root, &[], &["import", "--codex", "second"]);
+    let disputed = run(root, &[], &["report"]);
+    assert_eq!(disputed["by_provider"]["unknown"], 80);
+    sqlx::query("UPDATE session_message SET data=json_set(data,'$.model.providerID','PRIVATE') WHERE id='openai'").execute(&mut db).await.unwrap();
+    run(root, &[], IMPORT);
+    let unknown = run(root, &[], &["report"]);
+    assert_eq!(unknown["by_provider"]["unknown"], 1160);
+    assert_eq!(unknown["conflicts"], 0);
+    assert_eq!(run(root, &[], &["verify"])["tokens"], 2240);
+}
+
+#[test]
+fn missing_route_has_its_own_group_and_invalid_assignments_are_private() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("source"), row("test", START, 80)).unwrap();
+    run(root, &[], &["import", "--claude", "source"]);
+    private(root, "mapping.toml", "[events.bad]\naccount=PRIVATE\n");
+    assert!(
+        !command(root, &[], &["report", "--assignments", "mapping.toml"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        run(root, &[], &["report"])["by_provider"],
+        json!({"missing":1080})
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn corrected_replicas_disagree_only_about_service() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let mut db = database(&root.join("PRIVATE.db")).await;
+    row_in(&mut db, "same", "other", 2000, "openai", Some(3000)).await;
+    let shared = [
+        "--postgres-file",
+        &uri,
+        "--account",
+        "mixed",
+        "--key-file",
+        "key",
+    ];
+    for name in ["a", "b"] {
+        let mut store = shared.to_vec();
+        store.extend(["--installation", name, "--history-dir", name, "--hybrid"]);
+        run(root, &store, IMPORT);
+        let report = run(root, &store, &["explain"]);
+        let id = report["sample"][0]["event"].as_str().unwrap();
+        if name == "b" {
+            // B only observed the original. A corrected the quantity first.
+            assert_eq!(run(root, &store, &["sync"])["acknowledged"], 1);
+            let fleet = run(root, &store, &["report", "--fleet"]);
+            assert_eq!(fleet["by_provider"], json!({"unknown":1090}));
+            assert_eq!(fleet["conflicts"], 0);
+        }
+        run(
+            root,
+            &store,
+            &[
+                "correct",
+                "--event",
+                id,
+                "--revision",
+                "1",
+                "--output",
+                "60",
+                "--apply",
+            ],
+        );
+        assert_eq!(
+            run(root, &store, &["sync"])["acknowledged"],
+            if name == "a" { 2 } else { 1 }
+        );
+        sqlx::query(
+            "UPDATE session_message SET data=json_set(data,'$.model.providerID','openrouter')",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+    }
+    let mut fleet = shared.to_vec();
+    fleet.extend(["--installation", "a"]);
+    assert_eq!(run(root, &fleet, &["verify"])["tokens"], 1090);
+    assert_eq!(
+        run(root, &fleet, &["report"])["by_provider"],
+        json!({"unknown":1090})
+    );
+}
+
+#[tokio::test]
+async fn absent_opencode_service_is_missing_and_conflicting_assignments_cannot_claim_it() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let mut db = database(&root.join("PRIVATE.db")).await;
+    row_in(&mut db, "anon", "other", 2000, "openai", Some(3000)).await;
+    sqlx::query("UPDATE session_message SET data=json_remove(data,'$.model.providerID')")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    for scope in [&[][..], &["--account", "account_a"][..]] {
+        run(root, scope, IMPORT);
+        let original = run(root, scope, &["explain"]);
+        assert_eq!(original["by_provider"], json!({"missing":1080}));
+        let id = original["sample"][0]["event"].as_str().unwrap();
+        private(
+            root,
+            "old",
+            &format!("[events.{id}]\naccount='account_a'\nbilling='api'\n"),
+        );
+        private(
+            root,
+            "new",
+            &format!(
+                "[events.{id}]\naccount='account_b'\nbilling='credits'\nevidence='observed'\nfrom=3\nuntil=4\n[events.{}]\naccount='typo'\n",
+                "a".repeat(64)
+            ),
+        );
+        let result = run(
+            root,
+            scope,
+            &[
+                "report",
+                "--assignments",
+                "old",
+                "--preview-assignments",
+                "new",
+            ],
+        );
+        let preview = &result["assignment_preview"];
+        assert_eq!(preview["unmatched"], 1);
+        if scope.is_empty() {
+            assert_eq!(
+                preview["account_delta"],
+                json!({"account_a":-1080,"account_b":1080})
+            );
+            assert_eq!(
+                preview["billing_delta"],
+                json!({"api":-1080,"credits":1080})
+            );
+            assert_eq!(preview["assigned"], 1);
+        } else {
+            assert_eq!(preview["conflicts"], 1);
+            assert_eq!(preview["assigned"], 0);
+            assert_eq!(preview["account_delta"]["unknown"], 1080);
+        }
+        assert_eq!(result["by_model"], original["by_model"]);
+        assert_eq!(result["by_provider"], original["by_provider"]);
+        assert_eq!(result["groups"], original["groups"]);
+        private(
+            root,
+            "expired",
+            &format!("[events.{id}]\naccount='old'\nfrom=1\nuntil=3\n"),
+        );
+        let expired = run(root, scope, &["report", "--assignments", "expired"]);
+        assert_eq!(expired["assigned_events"], 0);
+        assert_eq!(expired["assignment_issues"]["outside_interval"], 1);
+    }
+}
+
+#[tokio::test]
+async fn correcting_a_disputed_quantity_does_not_choose_a_provider() {
+    for (first, second, expected) in [
+        (("openai", 50), ("openrouter", 51), "unknown"),
+        (("openrouter", 51), ("openai", 50), "unknown"),
+        (("openai", 50), ("openai", 51), "openai"),
+    ] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let mut db = database(&root.join("PRIVATE.db")).await;
+        row_in(&mut db, "same", "other", 2000, first.0, Some(3000)).await;
+        for (provider, output) in [first, second] {
+            sqlx::query("UPDATE session_message SET data=json_set(data,'$.model.providerID',?,'$.tokens.output',?)")
+                .bind(provider).bind(output).execute(&mut db).await.unwrap();
+            run(root, &[], IMPORT);
+        }
+        let disputed = run(root, &[], &["explain"]);
+        assert_eq!(disputed["conflicts"], 1);
+        let id = disputed["sample"][0]["event"].as_str().unwrap();
+        run(
+            root,
+            &[],
+            &[
+                "correct",
+                "--event",
+                id,
+                "--revision",
+                "1",
+                "--output",
+                "60",
+                "--apply",
+            ],
+        );
+        run(root, &[], IMPORT);
+        let report = run(root, &[], &["report"]);
+        assert_eq!(report["by_provider"], json!({(expected):1090}));
+        assert_eq!(report["conflicts"], 0);
+        assert_eq!(run(root, &[], &["verify"])["tokens"], 1090);
+    }
+}
+
+#[tokio::test]
+async fn late_service_evidence_preserves_the_quantity_correction() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    for late in [true, false] {
+        let scope = ["--account", if late { "after" } else { "before" }];
+        let path = root.join(if late { "after.db" } else { "before.db" });
+        let mut db = database(&path).await;
+        row_in(&mut db, "event", "other", 2000, "openai", Some(3000)).await;
+        let import = ["import", "--opencode-db", path.to_str().unwrap()];
+        run(root, &scope, &import);
+        let report = run(root, &scope, &["explain"]);
+        let id = report["sample"][0]["event"].as_str().unwrap();
+        let correct = || {
+            run(
+                root,
+                &scope,
+                &[
+                    "correct",
+                    "--event",
+                    id,
+                    "--revision",
+                    "1",
+                    "--output",
+                    "60",
+                    "--apply",
+                ],
+            );
+        };
+        if late {
+            correct();
+            sqlx::query("UPDATE session_message SET data=json_set(data,'$.model.providerID','openrouter','$.tokens.output',51)").execute(&mut db).await.unwrap();
+            run(root, &scope, &import);
+            run(root, &scope, &import);
+            // A mismatched quantity cannot supply or corroborate a route.
+            assert_eq!(
+                run(root, &scope, &["report"])["by_provider"],
+                json!({"openai":1090})
+            );
+        }
+        sqlx::query("UPDATE session_message SET data=json_set(data,'$.model.providerID','openrouter','$.tokens.output',50)").execute(&mut db).await.unwrap();
+        run(root, &scope, &import);
+        if !late {
+            correct();
+        }
+        let final_view = run(root, &scope, &["explain"]);
+        assert_eq!(final_view["by_provider"], json!({"unknown":1090}));
+        assert_eq!(final_view["sample"][0]["revision"], 2);
+        assert_eq!(final_view["conflicts"], 0);
+        let check = run(root, &scope, &["verify"]);
+        run(root, &scope, &import);
+        assert_eq!(run(root, &scope, &["verify"]), check);
+        run(
+            root,
+            &scope,
+            &[
+                "correct",
+                "--event",
+                id,
+                "--revision",
+                "2",
+                "--delete",
+                "--apply",
+            ],
+        );
+        let suppressed = run(root, &scope, &["verify"]);
+        run(root, &scope, &import);
+        assert_eq!(run(root, &scope, &["verify"]), suppressed);
+        assert_eq!(suppressed["tokens"], 0);
+    }
+}
+
+#[tokio::test]
+async fn late_provider_fills_a_missing_original_once() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut db = database(&root.join("PRIVATE.db")).await;
+    row_in(&mut db, "same", "other", 2000, "openai", Some(3000)).await;
+    sqlx::query("UPDATE session_message SET data=json_remove(data,'$.model.providerID')")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    run(root, &[], IMPORT);
+    let report = run(root, &[], &["explain"]);
+    let id = report["sample"][0]["event"].as_str().unwrap();
+    run(
+        root,
+        &[],
+        &[
+            "correct",
+            "--event",
+            id,
+            "--revision",
+            "1",
+            "--output",
+            "60",
+            "--apply",
+        ],
+    );
+    // A mismatched late copy must never become an accepted original,
+    // including when its provider arrives separately.
+    sqlx::query("UPDATE session_message SET data=json_set(data,'$.tokens.output',51)")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    run(root, &[], IMPORT);
+    sqlx::query("UPDATE session_message SET data=json_set(data,'$.model.providerID','openai')")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    run(root, &[], IMPORT);
+    assert_eq!(
+        run(root, &[], &["report"])["by_provider"],
+        json!({"missing":1090})
+    );
+    sqlx::query("UPDATE session_message SET data=json_set(data,'$.tokens.output',50,'$.model.providerID','openai')")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    run(root, &[], IMPORT);
+    assert_eq!(
+        run(root, &[], &["report"])["by_provider"],
+        json!({"openai":1090})
+    );
+    let check = run(root, &[], &["verify"]);
+    run(root, &[], IMPORT);
+    assert_eq!(run(root, &[], &["verify"]), check);
+}

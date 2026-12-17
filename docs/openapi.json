@@ -42,6 +42,11 @@
           "scope": {"enum": ["local","shared"]},
           "unit": {"const": "token"},
           "total": {"$ref": "#/components/schemas/Usage"},
+          "by_provider": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+          "by_model": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+          "by_account": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+          "by_billing": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+          "assigned_events": {"type": "integer", "minimum": 0},
           "groups": {"type": "array", "items": {
             "type": "object", "required": ["date","agent","model","usage"],
             "properties": {

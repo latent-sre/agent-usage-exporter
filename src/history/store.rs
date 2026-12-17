@@ -472,13 +472,45 @@ async fn reserve(db: &mut AnyConnection, scope: &str, id: &str, span: &Span) -> 
     Ok(true)
 }
 
+// An authenticated older revision is not necessarily the accepted one.
+// A correction pins exactly the selected original. Never use a later,
+// rejected quantity to supply a service for that correction.
+async fn matches_original(
+    db: &mut AnyConnection,
+    scope: &str,
+    secret: &Key,
+    id: &str,
+    current: &Fact,
+    incoming: &Fact,
+) -> Result<bool> {
+    let Some(digest) = current.route_basis.as_deref() else {
+        return Ok(false);
+    };
+    let payload:Option<String>=sqlx::query_scalar(
+        "SELECT payload FROM aue_revisions WHERE scope=$1 AND event_id=$2 AND revision=1 AND digest=$3",
+    ).bind(scope).bind(id).bind(digest).fetch_optional(db).await?;
+    let Some(payload) = payload else {
+        return Ok(false);
+    };
+    if fingerprint(secret, id, 1, &payload) != digest {
+        return Err("invalid original fingerprint".into());
+    }
+    let original: Fact = serde_json::from_str(&payload)?;
+    Ok(intervals::merge_replay(&original, incoming, 1).is_some())
+}
+
 impl Writer<'_> {
     pub(super) async fn commit(self) -> Result<()> {
         self.tx.commit().await?;
         *self.available = self.remaining;
         Ok(())
     }
-    pub(super) async fn apply(&mut self, id: &str, revision: i64, fact: &Fact) -> Result<Applied> {
+    pub(super) async fn apply(
+        &mut self,
+        id: &str,
+        mut revision: i64,
+        fact: &Fact,
+    ) -> Result<Applied> {
         // Legacy outboxes could contain an increment with no representable
         // interval. Never acknowledge it as safe to credit on another peer.
         if fact.agent == Agent::Codex && !fact.deleted && fact.span.is_none() {
@@ -486,6 +518,10 @@ impl Writer<'_> {
         }
         let mut payload = serde_json::to_string(fact)?;
         let mut digest = fingerprint(self.secret, id, revision, &payload);
+        enum Enrichment {
+            Route,
+            Interval(Box<Span>),
+        }
         let mut enrichment = None;
         let now = crate::now() as i64;
         let db = &mut *self.tx;
@@ -554,11 +590,64 @@ impl Writer<'_> {
                     let mut canonical = fact.clone();
                     canonical.project.clone_from(&prior.project);
                     canonical.task.clone_from(&prior.task);
-                    if revision > rev && deleted == 0 && canonical.span.is_some() {
-                        // Bind the peer's existing reservations to a correction.
-                        // Never infer a reservation from a rejected observation.
+                    if revision == 1
+                        && rev > 1
+                        && deleted == 0
+                        && conflicted == 0
+                        && (canonical.provider.is_some()
+                            || (canonical.agent == Agent::Codex
+                                && canonical.interval_start < prior.interval_start))
+                        && matches_original(db, self.scope, self.secret, id, &prior, &canonical)
+                            .await?
+                    {
+                        // Keep the correction and its reservations. Propagate
+                        // only the route and a wider possible Codex interval.
+                        let provider = canonical.provider;
+                        let start = canonical.interval_start;
+                        canonical = prior.clone();
+                        canonical.provider = provider;
+                        if canonical.agent == Agent::Codex {
+                            canonical.interval_start = prior.interval_start.min(start);
+                        }
+                        revision = rev;
+                    }
+                    if revision > 1 && !canonical.deleted && deleted == 0 {
+                        // A peer may have corrected from a narrower baseline.
+                        if revision > rev && canonical.agent == Agent::Codex && conflicted == 0 {
+                            canonical.interval_start =
+                                prior.interval_start.min(canonical.interval_start);
+                        }
+                        // Preserve the receiver's own selected original across
+                        // independent corrections and retries. A disputed
+                        // initial quantity is not a trustworthy route basis.
+                        if matches!(canonical.agent, Agent::Codex | Agent::Opencode) {
+                            canonical.route_basis = if rev == 1 {
+                                (conflicted == 0).then_some(prior_digest)
+                            } else {
+                                prior.route_basis.clone()
+                            };
+                        }
+                        // A quantity correction cannot settle a route dispute.
+                        canonical.provider =
+                            crate::provider::Service::merge(prior.provider, canonical.provider);
+                    }
+                    if revision > rev
+                        && deleted == 0
+                        && (conflicted != 0 || canonical.span.is_some())
+                    {
                         let history = recovery::evidence(db, self.scope, self.secret, id).await?;
-                        bind_guards(&mut canonical, history.spans)?;
+                        if conflicted != 0 {
+                            // The selected payload alone cannot establish
+                            // a route when the quantities also disagree.
+                            canonical.provider = crate::provider::Service::merge(
+                                history.latest_provider,
+                                canonical.provider,
+                            );
+                        }
+                        if canonical.span.is_some() {
+                            // Bind only established reservations to a correction.
+                            bind_guards(&mut canonical, history.spans)?;
+                        }
                     } else if revision == rev
                         && canonical.retained.iter().flatten().all(|s| {
                             prior
@@ -574,13 +663,15 @@ impl Writer<'_> {
                     // Never turn a retry into a new user correction. Keep
                     // weaker receipts immutable and deliver a stronger
                     // observation once, under the original revision.
-                    if revision == 1
-                        && rev == 1
+                    if revision == rev
                         && conflicted == 0
-                        && let Some(merged) = intervals::merge_replay(&prior, &canonical)
+                        && let Some(merged) = intervals::merge_replay(&prior, &canonical, revision)
                     {
                         canonical = merged;
-                        enrichment = canonical.span.clone();
+                        enrichment = Some(match canonical.span.clone() {
+                            Some(span) => Enrichment::Interval(Box::new(span)),
+                            None => Enrichment::Route,
+                        });
                     } else if revision == rev
                         && rev > 1
                         && let (Some(old), Some(new)) = (&prior.span, &mut canonical.span)
@@ -629,7 +720,12 @@ impl Writer<'_> {
         let mut result = if let Some(span) = &enrichment {
             // The insert above retained the new evidence without replacing
             // the existing revision. Check both neighbors before selecting it.
-            let conflict = intervals::conflicts(db, self.scope, id, span, Check::Admission).await?;
+            let conflict = match span {
+                Enrichment::Interval(span) => {
+                    intervals::conflicts(db, self.scope, id, span, Check::Admission).await?
+                }
+                Enrichment::Route => false,
+            };
             sqlx::query("UPDATE aue_events SET digest=$1,payload=$2,conflicted=$3 WHERE scope=$4 AND event_id=$5")
                 .bind(&digest).bind(&payload).bind(i64::from(conflict))
                 .bind(self.scope).bind(id).execute(&mut *db).await?;

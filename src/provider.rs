@@ -110,6 +110,8 @@ pub fn key(secret: &Key, parts: &[&[u8]]) -> Key {
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Context {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<Service>,
     model: Model,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_at: Option<(i64, u32)>,
@@ -151,6 +153,15 @@ pub enum Service {
     Unknown,
 }
 impl Service {
+    // Missing metadata can be filled in. Explicit incompatible evidence is sticky.
+    pub fn merge(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (None, p) | (p, None) => p,
+            (a, b) if a == b => a,
+            _ => Some(Self::Unknown),
+        }
+    }
+
     pub fn parse(value: Option<&str>) -> Self {
         match value {
             Some("openai") => Self::Openai,
@@ -472,6 +483,7 @@ impl Context {
             parent_thread_id: Option<serde::de::IgnoredAny>,
             subagent_history_start_ordinal: Option<u64>,
             attached_thread: Option<bool>,
+            model_provider: Option<serde_json::Value>,
             history_mode: Option<String>,
             history_base: Option<HistoryBase>,
             forked_from_ordinal_exclusive: Option<u64>,
@@ -541,10 +553,12 @@ impl Context {
                     }
                     _ => None,
                 };
+                let provider = p.model_provider.map(|v| Service::parse(v.as_str()));
                 let unresolved = fork_evidence && child_after.is_none();
                 if self.session != Some(session) {
                     *self = Self {
                         session: Some(session),
+                        provider,
                         root_started: observed
                             .filter(|_| root)
                             .map(|t| (t.unix_timestamp(), t.nanosecond())),
@@ -560,6 +574,7 @@ impl Context {
                         start: (!fork_evidence).then(|| key(secret, &[b"session-start", &session])),
                     });
                 }
+                self.provider = Service::merge(self.provider, provider);
                 self.fork |= unresolved
                     || self.child_after != child_after
                     || self.subagent_start != p.subagent_history_start_ordinal;
@@ -693,7 +708,7 @@ impl Context {
             return Ok(Record::Ignore);
         }
         Ok(Record::Usage(Usage {
-            provider: None,
+            provider: self.provider,
             span,
             interval_start,
             workload: self.child_after.map(|_| Workload::Fork),

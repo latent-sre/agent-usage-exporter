@@ -371,7 +371,7 @@ fn split_copy_cannot_assign_more_reasoning_than_the_entire_interval() {
 }
 
 #[path = "../common/codex.rs"]
-mod fixture;
+pub(super) mod fixture;
 
 #[test]
 fn first_response_needs_a_proven_root_and_matching_complete_counts() {

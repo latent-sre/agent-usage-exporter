@@ -80,7 +80,26 @@ agent-usage-exporter correct --event "$EVENT" --revision 1 --output 90
 agent-usage-exporter correct --event "$EVENT" --revision 1 --output 90 --apply
 ```
 
-For this example the original time bucket now holds 1,090. A stale revision cannot replace the correction. The output field means the recorded output class, preserving a separate reasoning component if present. A `--delete` revision permanently suppresses the event on replay. Earlier normalized evidence remains in the private revision log. This is logical suppression. It does not securely erase history or backups.
+For this example the original time bucket now holds 1,090. A stale revision cannot replace the correction. A compatible copy can widen the possible Codex usage interval without replacing a corrected quantity. For OpenCode, distinct creation milliseconds prevent a restarted step from supplying the previous step’s provider. Correcting a quantity keeps the provider when the competing copies agree and reports `unknown` when their routes disagree, regardless of import order. The output field means the recorded output class, preserving a separate reasoning component if present. A `--delete` revision permanently suppresses the event on replay. Earlier normalized evidence remains in the private revision log. This is logical suppression. It does not securely erase history or backups.
+
+## Report-time assignments
+
+JSON reports group the same tokens by model, [service](metrics.md#token-consumption), billing method and account. Absent route evidence appears under `by_provider.missing`. For accounts and billing, missing evidence stays unknown. A scoped account is labeled configured. Use a 64-character reference from a private `explain` sample to assign one event in an owner-only TOML file.
+
+~~~toml
+[events.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef]
+account = "work"
+billing = "subscription"
+evidence = "observed"
+from = 1772323200
+until = 1775001600
+~~~
+
+Use an opaque 1–32 character account alias with ASCII letters, digits, underscores or hyphens. Select `subscription`, `api`, `credits` or `local` only with independent billing evidence. Files are limited to 64 KiB. [Evidence classes](accounting.md#account-attribution) are operator declarations. Configured is the default. Verified and configured apply to the referenced event across revisions unless restricted to a time range. Observed requires both Unix second bounds. The event timestamp must fall at or after the start and strictly before the end. Inferred evidence and disagreement with the configured account remain unresolved. No mapping changes the storage scope or identity of a request.
+
+Run `report --assignments current.toml --preview-assignments candidate.toml`. The main groups use the current file. The preview gives signed token changes by account and billing method. Check unmatched references, conflicts and outside-interval entries in both the preview and `assignment_issues`. Unmatched includes references outside the selected report. Keep the desired file for future runs. CSV and the API reject both flags. The 50-sample explanation limit still applies.
+
+[Upgrade history](#upgrading-history) before writing provider evidence. A quantity correction retains a keyed reference to the accepted original. Only compatible replays of that observation can update the corrected service. Earlier corrections without this evidence retain their recorded route. Since arbitrary route names are discarded, a later allowlist addition requires replaying originals in a separate store to recover the service.
 
 ## Shared durability
 

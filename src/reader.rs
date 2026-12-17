@@ -117,6 +117,8 @@ pub(crate) struct Batch {
     pub(crate) exclusions: std::collections::BTreeMap<Exclusion, u64>,
     pub(crate) duplicates: u64,
     pub(crate) usage: Vec<(Usage, Credit)>,
+    // A reused OpenCode message ID can refer to a different step.
+    pub(crate) completed_steps: std::collections::BTreeMap<Key, i64>,
     pub(crate) new_session: bool,
     pub(crate) activity: Vec<(Activity, Key, bool)>,
     pub(crate) version: Option<String>,

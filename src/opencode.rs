@@ -31,7 +31,7 @@ WITH fresh AS (
   WHERE rowid > ? AND rowid <= ? AND type='assistant'
   ORDER BY rowid LIMIT ?
 )
-SELECT m.rowid AS rid,
+SELECT m.rowid AS rid, m.time_created AS created,
        CASE WHEN typeof(m.id)='text' AND length(CAST(m.id AS blob)) BETWEEN 1 AND 512 THEN m.id END AS id,
        CASE
          WHEN s.id IS NULL OR typeof(m.time_created)!='integer' OR typeof(s.time_created)!='integer' THEN NULL
@@ -444,7 +444,16 @@ fn decode(row: &SqliteRow, secret: &Key, batch: &mut Batch) -> Result<Option<Eve
         }
         _ => {}
     }
-    type Fields = (i64, Option<String>, Option<String>, u32, u32, u32, u32, u32);
+    type Fields = (
+        i64,
+        Option<serde_json::Value>,
+        Option<String>,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+    );
     let Some((id, (done, provider, model, input, output, reasoning, read, write))) =
         id.zip(data.and_then(|s| serde_json::from_str::<Fields>(s).ok()))
     else {
@@ -465,11 +474,11 @@ fn decode(row: &SqliteRow, secret: &Key, batch: &mut Batch) -> Result<Option<Eve
         evidence,
         done,
         usage: Usage {
-            provider: Some(Service::parse(provider.as_deref())),
+            provider: provider.map(|v| Service::parse(v.as_str())),
             id: key(secret, &[b"opencode-message", id.as_bytes()]),
             model: Model::parse(model.as_deref()),
             time: Some(done / 1000),
-            interval_start: None,
+            interval_start: Some(row.try_get::<i64, _>("created")?.div_euclid(1000)),
             workload: None,
             span: None,
             tokens: Tokens {
@@ -533,6 +542,14 @@ impl History {
                 Some("pending") => batch.unfinished += 1,
                 _ => {
                     if let Some(event) = decode(&row, secret, &mut batch)? {
+                        let created: i64 = row.try_get("created")?;
+                        // A stale completion left on a restarted step cannot
+                        // settle it, even within the same whole second.
+                        if event.done < created {
+                            batch.invalid += 1;
+                            continue;
+                        }
+                        batch.completed_steps.insert(event.usage.id, created);
                         batch.usage.push((event.usage, Credit::Baseline));
                     }
                 }

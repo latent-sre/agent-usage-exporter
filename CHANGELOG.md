@@ -2,6 +2,7 @@
 
 ## Unreleased — v0.2
 
+- Include explicit Codex routes in `ai_provider_tokens_total` and the renamed Grafana panel 33. Add JSON breakdowns by provider, model, billing method and account with [private assignment previews](docs/history.md#report-time-assignments).
 - Add opt-in [OpenCode live collection](docs/preview.md#opencode-live-input) for one local SQLite database. Track completed assistant usage, exclude inherited fork messages and separate restart recovery from live activity.
 - Preserve the existing token labels and show the [provider breakdown](docs/metrics.md#token-consumption) in its own Grafana panel. OpenCode 2.5.1 verification used synthetic records. Check quota and prices independently.
 - [Upgrade history](docs/history.md#upgrading-history) to schema and protocol 2 before importing with v0.2. Back up all stores first. The v0.1 candidate refuses upgraded stores and rollback requires restoring those backups.
