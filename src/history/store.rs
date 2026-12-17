@@ -486,6 +486,10 @@ impl Writer<'_> {
         }
         let mut payload = serde_json::to_string(fact)?;
         let mut digest = fingerprint(self.secret, id, revision, &payload);
+        enum Enrichment {
+            Route,
+            Interval(Box<Span>),
+        }
         let mut enrichment = None;
         let now = crate::now() as i64;
         let db = &mut *self.tx;
@@ -584,7 +588,10 @@ impl Writer<'_> {
                         && let Some(merged) = intervals::merge_replay(&prior, &canonical, revision)
                     {
                         canonical = merged;
-                        enrichment = Some(canonical.span.clone());
+                        enrichment = Some(match canonical.span.clone() {
+                            Some(span) => Enrichment::Interval(Box::new(span)),
+                            None => Enrichment::Route,
+                        });
                     } else if revision == rev
                         && rev > 1
                         && let (Some(old), Some(new)) = (&prior.span, &mut canonical.span)
@@ -634,10 +641,10 @@ impl Writer<'_> {
             // The insert above retained the new evidence without replacing
             // the existing revision. Check both neighbors before selecting it.
             let conflict = match span {
-                Some(span) => {
+                Enrichment::Interval(span) => {
                     intervals::conflicts(db, self.scope, id, span, Check::Admission).await?
                 }
-                None => false,
+                Enrichment::Route => false,
             };
             sqlx::query("UPDATE aue_events SET digest=$1,payload=$2,conflicted=$3 WHERE scope=$4 AND event_id=$5")
                 .bind(&digest).bind(&payload).bind(i64::from(conflict))

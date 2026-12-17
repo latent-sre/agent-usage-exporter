@@ -14,6 +14,9 @@ pub struct Report {
     /// Private per-event account and billing assignments for JSON reports.
     #[arg(long)]
     assignments: Option<PathBuf>,
+    /// Show signed token deltas for a candidate assignment file without applying it.
+    #[arg(long, requires = "assignments")]
+    preview_assignments: Option<PathBuf>,
     /// Optional private offline price file.
     #[arg(long)]
     prices: Option<PathBuf>,
@@ -84,8 +87,11 @@ impl Report {
         if self.assignments.is_some() && !matches!(self.format, Format::Json) {
             return Err("use JSON for assignments".into());
         }
-        let assignments = attribution::Assignments::load(self.assignments.as_deref())?;
-        let mut breakdown = attribution::Breakdown::default();
+        let mut breakdown = attribution::Breakdown::new(
+            self.storage.account.as_deref(),
+            self.assignments.as_deref(),
+            self.preview_assignments.as_deref(),
+        )?;
         let prices = crate::prices::Book::load(self.prices.as_deref())?;
         let zone = TimeZone::get(&self.zone)?;
         let today = Timestamp::now().to_zoned_datetime(zone.clone()).date();
@@ -169,7 +175,7 @@ impl Report {
                     .or_default()
                     .add(&fact, rate)?;
                 total.add(&fact, rate)?;
-                breakdown.add(&after, &fact, &assignments, self.storage.account.is_some())?;
+                breakdown.add(&after, &fact)?;
             }
         }
         let coverage:(i64,i64,i64,i64,i64,i64)=sqlx::query_as(
@@ -219,9 +225,6 @@ impl Report {
                     "groups":rows,
                     "by_provider":breakdown.provider,
                     "by_model":breakdown.model,
-                    "by_billing":breakdown.billing,
-                    "by_account":breakdown.account,
-                    "assigned_events":breakdown.assigned,
                     "unknown_time":unknown_time,
                     "excluded_undated":bounded,
                     "conflicts":conflicts,
@@ -236,6 +239,7 @@ impl Report {
                     "provenance":"derived_from_observations",
                     "coverage":if conflicts>0||coverage.1>0||coverage.2>0||bounded&&unknown_time>0{"partial"}else{"selected_inputs"},
                 });
+                breakdown.write(&mut report);
                 if explain {
                     report["sample"] = serde_json::Value::Array(sample);
                 }

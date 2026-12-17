@@ -84,19 +84,22 @@ For this example the original time bucket now holds 1,090. A stale revision cann
 
 ## Report-time assignments
 
-JSON reports include separate token totals by model, provider, billing method and account. Each view partitions the same usage. Missing evidence appears under `unknown`. A selected account scope appears as `configured`. To associate an event with a private alias, take its 64-character reference from `explain` and create an owner-only TOML file. Replace the example reference.
+JSON reports group the same tokens by model, [service](metrics.md#token-consumption), billing method and account. Absent route evidence appears under `by_provider.missing`. For accounts and billing, missing evidence stays unknown. A scoped account is labeled configured. Use a 64-character reference from a private `explain` sample to assign one event in an owner-only TOML file.
 
-```toml
+~~~toml
 [events.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef]
 account = "work"
 billing = "subscription"
-```
+evidence = "observed"
+from = 1772323200
+until = 1775001600
+~~~
 
-Run `report --assignments current.toml` and preview a reassignment with `report --assignments candidate.toml` in the same scope. Compare `assigned_events`, `by_account`, `by_billing` and the global total. Keep the desired file to reproduce the view. The file limit is 64 KiB. Use an opaque 1–32 character alias with ASCII letters, digits, underscores and hyphens. Omit billing when unknown or select `subscription`, `api`, `credits` or `local` only with independent evidence for the event. Only active matching references in this report contribute. This changes the grouping for that event across revisions. It never changes its storage scope, sync destination or live measurements. The API and CSV reject private overrides. The 50-sample explanation limit still applies.
+Use an opaque 1–32 character account alias with ASCII letters, digits, underscores or hyphens. Select `subscription`, `api`, `credits` or `local` only with independent billing evidence. Files are limited to 64 KiB. [Evidence classes](accounting.md#account-attribution) are operator declarations. Configured is the default. Verified and configured apply to the referenced event across revisions unless restricted to a time range. Observed requires both Unix second bounds. The event timestamp must fall at or after the start and strictly before the end. Inferred evidence and disagreement with the configured account remain unresolved. No mapping changes the storage scope or identity of a request.
 
-In JSON, `by_provider.missing` counts tokens without route evidence. Live collection omits these from its provider breakdown. An explicit unrecognized route or contradictory pair is `unknown`. Missing metadata can be filled by a repeated header or a copy. Quantity corrections cannot settle a conflicting service. Since arbitrary route names are discarded, a later allowlist addition requires fresh replay in a separate store to recover the service.
+Run `report --assignments current.toml --preview-assignments candidate.toml`. The main groups use the current file. The preview gives signed token changes by account and billing method. Check unmatched references, conflicts and outside-interval entries in both the preview and `assignment_issues`. Unmatched includes references outside the selected report. Keep the desired file for future runs. CSV and the API reject both flags. The 50-sample explanation limit still applies.
 
-Upgrade peers before writing provider evidence. Earlier Codex checkpoints can lack session metadata. Reassess original sessions in a separate empty ledger. Replaying copies that differ only by service leaves valid usage intact and groups contradictory evidence under unknown. Keep the old ledger and key for rollback.
+[Upgrade history](#upgrading-history) before writing provider evidence. Since arbitrary route names are discarded, a later allowlist addition requires replaying originals in a separate store to recover the service.
 
 ## Shared durability
 

@@ -211,6 +211,29 @@ async fn idle_wal_reopens_for_new_work_without_creating_sidecars() {
 }
 
 #[tokio::test]
+async fn explicit_unknown_and_absent_services_have_separate_coverage() {
+    let dir = tempdir().unwrap();
+    let mut db = database(&dir.path().join(SOURCE)).await;
+    let server = Server::start(dir.path(), &["--opencode-db", SOURCE]);
+    server.expect(&[UP_OC]).await;
+    let mut tx = db.begin().await.unwrap();
+    for id in ["none", "custom"] {
+        row_in(&mut tx, id, "other", 2000, "PRIVATE", Some(millis())).await;
+    }
+    sqlx::query(
+        "UPDATE session_message SET data=json_remove(data,'$.model.providerID') WHERE id='none'",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let body = server
+        .expect(&[r#"ai_tokens_total{agent="opencode",model="gpt-5",type="output"} 100"#])
+        .await;
+    assert!(body.contains(&sample("unknown", "output", 50)));
+}
+
+#[tokio::test]
 async fn no_symlinks_and_no_partial_credit_for_invalid_breakdowns() {
     let dir = tempdir().unwrap();
     let file = dir.path().join(SOURCE);

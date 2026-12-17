@@ -171,8 +171,8 @@ fn outside_reservation(span: &Span, prior: &Span, first: bool, last: bool) -> bo
         .any(|((lo, hi), (start, end))| first && exceeds(start, lo) || last && exceeds(hi, end))
 }
 
-// Only a retry of the very same contribution can supply extra evidence.
-// Keep both one-sided readings if a later copy fills in the missing side.
+// Equal revisions may supplement service evidence. Only an original
+// observation can also supply missing endpoints of the same token span.
 pub(super) fn merge_replay(known: &Fact, incoming: &Fact, revision: i64) -> Option<Fact> {
     let mut merged = incoming.clone();
     // Route evidence is independent of quantity. An older copy may lack
