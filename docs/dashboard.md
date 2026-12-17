@@ -32,7 +32,7 @@ On a fresh demo, Subscriptions should show the Codex weekly meter at 35% remaini
 
 ### Optional integrations
 
-[Forecasts (PR #28)](https://github.com/latent-sre/agent-usage-exporter/pull/28) and [statement totals (PR #29)](https://github.com/latent-sre/agent-usage-exporter/pull/29) are separate proposed features. This dashboard alone supplies neither. When available, Subscriptions renders the server's scenarios, assumptions, observation count and number of supporting windows. The observed window count includes periods outside the prediction sample. A missing forecast route is checked once per page load. For a configured statement, Costs separates full-scope cash flows from filtered estimates.
+[Forecasts (PR #28)](https://github.com/latent-sre/agent-usage-exporter/pull/28) and [statement totals (PR #29)](https://github.com/latent-sre/agent-usage-exporter/pull/29) are separate proposed features. This dashboard alone supplies neither. When available, Subscriptions renders the server's scenarios, assumptions, observation count and number of supporting windows. The observed window count includes periods outside the prediction sample. A missing forecast route is checked once per page load. For a configured statement, Costs separates full-scope cash flows from filtered estimates. The unfiltered API estimate follows the report total, including an explicit $0.00 for a covered empty period. Filtered views show Unknown when no matching group supplies an estimate.
 
 Counters reset at startup. Never add the history and activity totals together. Remove the optional settings and restart to disable the UI.
 

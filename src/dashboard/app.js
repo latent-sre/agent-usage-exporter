@@ -66,12 +66,17 @@ function render() {
   if (live) return renderLive()
   const detail = active === 'workloads' && Array.isArray(data.detail) && !data.detail_truncated
   $('workloadFilter').hidden = $('projectFilter').hidden = !detail
-  const rows = detail
-    ? data.detail.filter(r => selected(r, ['agent', 'model', 'workload', 'project']))
-    : data.groups.filter(r => selected(r, ['agent', 'model']))
+  const fields = detail ? ['agent', 'model', 'workload', 'project'] : ['agent', 'model']
+  const rows = (detail ? data.detail : data.groups).filter(r => selected(r, fields))
+  const fullScope = $('from').value === data.since && $('through').value === nextDay(data.until, -1) &&
+    fields.every(key => !$(key).value)
   const usage = rows.map(r => r.usage)
   const tokens = sum(usage, 'tokens'), events = sum(usage, 'events')
-  const estimates = usage.filter(u => u.estimated_nano_usd != null)
+  // A fully covered empty interval can have a known zero with no groups.
+  // A filter cannot inherit that evidence from the full statement.
+  const priced = usage.filter(u => u.estimated_nano_usd != null)
+  const estimate = fullScope ? data.total.estimated_nano_usd :
+    priced.length ? sum(priced, 'estimated_nano_usd') : null
   const unpriced = sum(usage, 'unpriced_tokens')
   if (active === 'system') {
     stats([['Coverage', data.coverage], ['Pending deliveries', number(data.pending)],
@@ -84,7 +89,7 @@ function render() {
     return
   }
   stats([['Tokens', number(tokens)], ['Events', number(events)], ['Unpriced tokens', number(unpriced)],
-         ['API estimate', estimates.length ? usd(sum(estimates, 'estimated_nano_usd')) : 'Unknown']])
+         ['API estimate', usd(estimate)]])
   if (active === 'workloads' && !detail) return section('Details unavailable',
     data.detail_truncated ? 'Detail limit exceeded. Select a shorter reporting interval at startup.' :
       'Enable --workloads on the historical API to include private groups.')

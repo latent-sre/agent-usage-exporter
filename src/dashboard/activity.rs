@@ -94,6 +94,9 @@ pub(super) fn snapshot(registry: &Registry) -> Option<String> {
                 }
                 "ai_unclassified_tokens_total" => add(&mut unclassified, integer(n)?)?,
                 "ai_collector_up" => readers.entry(agent).or_default().up = Some(n == 1.),
+                // A configured quota feed has its own health check. A stale
+                // balance alone does not imply its reader failed.
+                "ai_collector_feature_up" if label("feature") == Some("quota") => gaps |= n == 0.,
                 "ai_collector_last_success_timestamp_seconds" => {
                     readers.entry(agent).or_default().last_success = integer(n)
                 }

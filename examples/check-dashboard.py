@@ -101,6 +101,7 @@ def verify(page, binary, root, live):
             page.locator("#model").select_option("gpt-5")
             page.locator("#agent").select_option("claude")
             page.get_by_text("No matching usage").wait_for()
+            assert page.locator(".stat b").last.text_content() == "Unknown"
             page.locator("#reset").click()
             page.get_by_role("button", name="Workloads").click()
             assert "Model" in page.locator("th").all_text_contents()
@@ -144,6 +145,25 @@ def verify_calendar(page, binary, root):
     with opened(page, binary, root, command):
         page.get_by_text("No recorded usage", exact=True).wait_for()
         assert page.locator(".stat b").all_text_contents() == ["0", "0", "0", "Unknown"]
+    # The optional statement reader can confirm a zero across a fully
+    # scanned empty period. This branch can exercise that API contract
+    # without depending on statement support in the binary under test.
+    period = [*command[:-1], "2026-03-10"]
+    empty = json.loads(subprocess.check_output([binary, "report", "--daily", *period[3:]], cwd=root))
+    assert empty["groups"] == []
+    empty["total"]["estimated_nano_usd"] = 0
+    empty["financial"] = {"net_nano_usd": 20_000_000_000, "estimate_minus_net_nano_usd": -20_000_000_000}
+    page.route("**/api/v1/usage/daily", lambda route: route.fulfill(json=empty), times=1)
+    with opened(page, binary, root, period):
+        page.get_by_role("button", name="Costs").click()
+        estimate = page.locator(".stat b").last
+        assert estimate.text_content() == "$0.00", estimate.text_content()
+        assert "-20.00" in page.locator("#content").text_content()
+        page.locator("#through").fill("2026-03-08")
+        page.locator("#through").dispatch_event("change")
+        assert estimate.text_content() == "Unknown"
+        page.locator("#reset").click()
+        assert estimate.text_content() == "$0.00"
     observations = [("2026-03-08T05:59:59Z", 100), ("2026-03-08T06:00:00Z", 10),
                     ("2026-03-09T04:59:59Z", 20), ("2026-03-09T05:00:00Z", 200)]
     with source.open("a") as out:

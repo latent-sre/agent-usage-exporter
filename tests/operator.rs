@@ -26,6 +26,23 @@ impl Drop for Process {
     }
 }
 
+fn listener(root: &Path, args: &[&str]) -> (Process, String) {
+    let mut server = Process(
+        Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
+            .current_dir(root)
+            .args(args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut url = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut url)
+        .unwrap();
+    assert!(url.starts_with("http://127.0.0.1:"));
+    (server, url)
+}
+
 #[tokio::test]
 async fn private_configuration_diagnostics_and_scrape() {
     let dir = tempfile::tempdir().unwrap();
@@ -78,18 +95,7 @@ async fn private_configuration_diagnostics_and_scrape() {
     let result = run(dir.path(), &doctor);
     fs::set_permissions(&credentials, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(result.status.success());
-    let mut server = Process(
-        Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
-            .current_dir(dir.path())
-            .args(["serve", config[0], config[1]])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut url = String::new();
-    BufReader::new(server.0.stdout.take().unwrap())
-        .read_line(&mut url)
-        .unwrap();
+    let (_server, url) = listener(dir.path(), &["serve", config[0], config[1]]);
     let url = url.trim();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let status = |route: &str| client.get(url.replace("metrics", route));
@@ -310,21 +316,15 @@ async fn fixed_scope_report_api_rejects_overrides_and_writes() {
     );
     let db = root.join("history/ledger.sqlite");
     let before = fs::read(&db).unwrap();
-    let mut server = Process(
-        Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
-            .current_dir(root)
-            .args(base)
-            .args(["--until", "2026-03-09", "--dashboard", "--workloads"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
+    let (_server, url) = listener(
+        root,
+        &[
+            base.as_slice(),
+            &["--until", "2026-03-09", "--dashboard", "--workloads"],
+        ]
+        .concat(),
     );
-    let mut url = String::new();
-    BufReader::new(server.0.stdout.take().unwrap())
-        .read_line(&mut url)
-        .unwrap();
     let url = url.trim();
-    assert!(url.starts_with("http://127.0.0.1:"));
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let home = url.strip_suffix("/api/v1/usage/daily").unwrap();
     for asset in ["/", "/app.js", "/app.css"] {
@@ -699,4 +699,84 @@ fn private_workload_ordinals_corrections_and_truncation() {
     assert_eq!(oversized["detail"], json!([]));
     assert_eq!(oversized["corrected_events"], 1);
     assert_eq!(oversized["total"]["tokens"], 257 * 80 + 10);
+}
+
+#[tokio::test]
+async fn activity_distinguishes_failed_quota_reader_from_expired_balance() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("transcript"), "").unwrap();
+    let token = blake3::hash(&getrandom::u64().unwrap().to_le_bytes())
+        .to_hex()
+        .to_string();
+    let auth = root.join("auth");
+    fs::write(&auth, &token).unwrap();
+    fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+    let (_server, url) = listener(
+        root,
+        &[
+            "serve",
+            "--dashboard",
+            "--scrape-token-file",
+            "auth",
+            "--port",
+            "0",
+            "--claude",
+            "transcript",
+            "--claude-quota-dir",
+            "quota",
+            "--quota-ttl",
+            "60",
+        ],
+    );
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = |route: &str| {
+        client
+            .get(url.trim().replace("metrics", route))
+            .bearer_auth(&token)
+    };
+    for (quota_up, quality) in [(0, "partial"), (1, "readers_up")] {
+        if quota_up == 1 {
+            // The file is valid and its reset is in the future. Only the
+            // observation time is older than the configured sixty-second TTL.
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            let stale = serde_json::json!({"five_hour":{"observed_ns":(now-120)*1_000_000_000,
+                "used_percentage":65,"resets_at":now+3600}});
+            let quota = root.join("quota");
+            fs::create_dir(&quota).unwrap();
+            fs::set_permissions(&quota, fs::Permissions::from_mode(0o700)).unwrap();
+            let file = quota.join("claude-quota.json");
+            fs::write(&file, stale.to_string()).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let expected =
+            format!(r#"ai_collector_feature_up{{agent="claude",feature="quota"}} {quota_up}"#);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let scrape = get("metrics").send().await.unwrap().text().await.unwrap();
+                if scrape.contains(r#"ai_collector_up{agent="claude"} 1"#)
+                    && scrape.contains(&expected)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let raw = get("api/v1/activity")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let data: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(data["readers"]["claude"]["up"], true);
+        assert_eq!(data["quality"], quality);
+        if quota_up == 1 {
+            assert_eq!(data["meters"][0]["available"], false);
+            assert!(data["meters"][0]["ratio"].is_null());
+        }
+    }
 }
