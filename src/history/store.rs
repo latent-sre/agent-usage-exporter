@@ -472,13 +472,57 @@ async fn reserve(db: &mut AnyConnection, scope: &str, id: &str, span: &Span) -> 
     Ok(true)
 }
 
+// A correction changes the measured quantities. An older copy can only
+// supplement the current route if it matches an authenticated entry at its
+// own revision. Never compare its quantities with the corrected values.
+async fn matches_original(
+    db: &mut AnyConnection,
+    scope: &str,
+    secret: &Key,
+    id: &str,
+    revision: i64,
+    current: &Fact,
+    incoming: &Fact,
+) -> Result<bool> {
+    use tokio_stream::StreamExt;
+    let mut rows = sqlx::query_as::<_, (String, String)>(
+        "SELECT digest,payload FROM aue_revisions WHERE scope=$1 AND event_id=$2 AND revision=$3",
+    )
+    .bind(scope)
+    .bind(id)
+    .bind(revision)
+    .fetch(db);
+    while let Some(row) = rows.next().await {
+        let (digest, payload) = row?;
+        if fingerprint(secret, id, revision, &payload) != digest {
+            return Err("invalid earlier fingerprint".into());
+        }
+        let original: Fact = serde_json::from_str(&payload)?;
+        // A conflicting quantity stored as older evidence cannot validate
+        // its own route on the next replay.
+        if (original.provider == current.provider
+            || original.provider.is_none()
+            || current.provider == Some(crate::provider::Service::Unknown))
+            && intervals::merge_replay(&original, incoming, revision).is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Writer<'_> {
     pub(super) async fn commit(self) -> Result<()> {
         self.tx.commit().await?;
         *self.available = self.remaining;
         Ok(())
     }
-    pub(super) async fn apply(&mut self, id: &str, revision: i64, fact: &Fact) -> Result<Applied> {
+    pub(super) async fn apply(
+        &mut self,
+        id: &str,
+        mut revision: i64,
+        fact: &Fact,
+    ) -> Result<Applied> {
         // Legacy outboxes could contain an increment with no representable
         // interval. Never acknowledge it as safe to credit on another peer.
         if fact.agent == Agent::Codex && !fact.deleted && fact.span.is_none() {
@@ -558,6 +602,29 @@ impl Writer<'_> {
                     let mut canonical = fact.clone();
                     canonical.project.clone_from(&prior.project);
                     canonical.task.clone_from(&prior.task);
+                    if revision < rev
+                        && deleted == 0
+                        && conflicted == 0
+                        && canonical.provider.is_some()
+                        && matches_original(
+                            db,
+                            self.scope,
+                            self.secret,
+                            id,
+                            revision,
+                            &prior,
+                            &canonical,
+                        )
+                        .await?
+                    {
+                        // Project only the new service evidence. The existing
+                        // correction keeps its revision, times and reservations.
+                        // Its enriched digest also goes through the hybrid queue.
+                        let provider = canonical.provider;
+                        canonical = prior.clone();
+                        canonical.provider = provider;
+                        revision = rev;
+                    }
                     if revision > 1 && !canonical.deleted && deleted == 0 {
                         // A quantity correction cannot settle a route dispute.
                         canonical.provider =
