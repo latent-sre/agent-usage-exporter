@@ -550,10 +550,9 @@ impl Writer<'_> {
                     // Never turn a retry into a new user correction. Keep
                     // weaker receipts immutable and deliver a stronger
                     // observation once, under the original revision.
-                    if revision == 1
-                        && rev == 1
+                    if revision == rev
                         && conflicted == 0
-                        && let Some(merged) = intervals::merge_replay(&prior, &canonical)
+                        && let Some(merged) = intervals::merge_replay(&prior, &canonical, revision)
                     {
                         canonical = merged;
                         enrichment = Some(canonical.span.clone());

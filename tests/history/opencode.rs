@@ -242,3 +242,57 @@ fn missing_route_has_its_own_group_and_invalid_assignments_are_private() {
         json!({"missing":1080})
     );
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn corrected_replicas_disagree_only_about_service() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let mut db = database(&root.join("PRIVATE.db")).await;
+    row_in(&mut db, "same", "other", 2000, "openai", Some(3000)).await;
+    let shared = [
+        "--postgres-file",
+        &uri,
+        "--account",
+        "mixed",
+        "--key-file",
+        "key",
+    ];
+    for name in ["a", "b"] {
+        let mut store = shared.to_vec();
+        store.extend(["--installation", name, "--history-dir", name, "--hybrid"]);
+        run(root, &store, IMPORT);
+        let report = run(root, &store, &["explain"]);
+        let id = report["sample"][0]["event"].as_str().unwrap();
+        run(
+            root,
+            &store,
+            &[
+                "correct",
+                "--event",
+                id,
+                "--revision",
+                "1",
+                "--output",
+                "60",
+                "--apply",
+            ],
+        );
+        assert_eq!(run(root, &store, &["sync"])["acknowledged"], 2);
+        sqlx::query(
+            "UPDATE session_message SET data=json_set(data,'$.model.providerID','openrouter')",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+    }
+    let mut fleet = shared.to_vec();
+    fleet.extend(["--installation", "a"]);
+    assert_eq!(run(root, &fleet, &["verify"])["tokens"], 1090);
+    assert_eq!(
+        run(root, &fleet, &["report"])["by_provider"],
+        json!({"unknown":1090})
+    );
+}

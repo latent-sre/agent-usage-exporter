@@ -213,9 +213,8 @@ async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<M
                     }
                     None => selected_fact.agent != Agent::Opencode,
                 };
-                if revision != 1
-                    || intervals::merge_replay(&fact, &selected_fact).as_ref()
-                        != Some(&selected_fact)
+                if intervals::merge_replay(&fact, &selected_fact, revision).as_ref()
+                    != Some(&selected_fact)
                     || neighbor_conflict
                 {
                     return Err("unresolved revision conflict".into());
