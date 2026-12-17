@@ -10,6 +10,8 @@ use tempfile::tempdir;
 
 #[path = "history/codex.rs"]
 mod codex;
+#[path = "history/opencode.rs"]
+mod opencode;
 
 fn command(root: &Path, store: &[&str], args: &[&str]) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
@@ -485,7 +487,7 @@ async fn scratch_restore_and_corruption_detection() {
         .await
         .unwrap();
     assert!(!command(root, &scratch, &["verify"]).status.success());
-    sqlx::query("UPDATE aue_schema SET version=2")
+    sqlx::query("UPDATE aue_schema SET version=777")
         .execute(&mut db)
         .await
         .unwrap();
@@ -498,7 +500,7 @@ async fn scratch_restore_and_corruption_detection() {
         .fetch_one(&mut db)
         .await
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 777);
     assert_eq!(run(root, &[], &["verify"]), check);
 }
 
@@ -1698,4 +1700,47 @@ fn fractional_attribution_bounds_fail_before_opening_history() {
         ],
     );
     assert_eq!(result["accepted"], 1);
+}
+
+#[tokio::test]
+async fn upgrade_requires_matching_versions_and_explicit_consent() {
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    run(root, &[], &["import", "--claude", "outside"]);
+    let before = run(root, &[], &["verify"]);
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(root.join("history/ledger.sqlite")),
+    )
+    .await
+    .unwrap();
+    sqlx::raw_sql("UPDATE aue_schema SET version=1; UPDATE aue_protocol SET version=1;")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert!(!command(root, &[], &["verify"]).status.success());
+    assert!(
+        !command(root, &[], &["import", "--claude", "outside"])
+            .status
+            .success()
+    );
+    assert_eq!(run(root, &[], &["upgrade-history"])["current"], 1);
+    assert!(!command(root, &[], &["verify"]).status.success());
+    run(root, &[], &["upgrade-history", "--apply"]);
+    assert_eq!(run(root, &[], &["verify"]), before);
+    assert_eq!(
+        run(root, &[], &["upgrade-history", "--apply"])["current"],
+        2
+    );
+    sqlx::query("UPDATE aue_protocol SET version=1")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert!(
+        !command(root, &[], &["upgrade-history", "--apply"])
+            .status
+            .success()
+    );
+    assert!(!command(root, &[], &["verify"]).status.success());
 }

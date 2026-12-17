@@ -132,6 +132,7 @@ conversation = "example"
             since: None,
             until: None,
             inputs,
+            opencode_db: None,
             storage: storage(name),
             claude_root: vec![],
             codex_root: vec![],

@@ -187,6 +187,7 @@ impl Receiver {
                 self.0.metrics.usage(
                     agent,
                     &Usage {
+                        provider: None,
                         workload: None,
                         span: None,
                         interval_start: None,

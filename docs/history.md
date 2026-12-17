@@ -36,6 +36,35 @@ Existing ledgers remain readable. Earlier records lack some boundary evidence an
 
 For replicas using different fields, the ledger compares the other increasing cumulative fields observed at both endpoints. An overlapping interval or a pair without comparable evidence is quarantined. Disjoint increments on a common field can still contribute. Snapshots exceeding the signed 64-bit range for input, output or combined counts cannot be reserved and are excluded. Replaying an older copy without the extra fields alone does not create a conflict. Previously skipped rows in an existing checkpoint aren't rescanned automatically.
 
+## Upgrading history
+
+History schema and delivery protocol 2 cover provider and interval evidence. A new store starts at 2. Version 1 readers refuse it on open. Version 2 also refuses older or mixed markers until an explicit upgrade.
+
+1. Stop imports, drain hybrid queues, stop all peers and verify backups with the old binary. Retain the keys and a PostgreSQL snapshot separately.
+2. Run `agent-usage-exporter upgrade-history` with the usual storage arguments to preview the **whole database**, including every account. Add `--apply` to advance both markers atomically. No event, digest, receipt or cursor is rewritten.
+3. Repeat for every local ledger (including hybrid) and once for the shared database with the direct PostgreSQL options, omitting `--hybrid`. Run `verify` on each scope with v0.2 before restarting peers together.
+4. To roll back, stop all peers, preserve new writes for reconciliation and restore the pre-upgrade backups as a set. Flipping version numbers back can expose incompatible payloads. Restoring alone loses later imports.
+
+## OpenCode snapshots
+
+Use a v0.2 build with one [selected local database](preview.md#opencode-live-input) and a separate history directory. For example, run these commands on synthetic data.
+
+```sh
+agent-usage-exporter scan --opencode-db usage.db
+agent-usage-exporter import --opencode-db usage.db
+agent-usage-exporter import --opencode-db usage.db
+agent-usage-exporter explain --daily
+agent-usage-exporter verify
+```
+
+Each invocation reads one [committed snapshot](https://www.sqlite.org/isolation.html) using the [live page size](preview.md#opencode-live-input). This deliberately revisits earlier assistant rows because a message can finish in place without advancing its update time. A long import can delay WAL cleanup. Use a consistent SQLite backup for large busy databases. Changes after the snapshot wait for the next import. Rerun after a failed page. Previously committed pages are safe to repeat.
+
+Scan counts candidates without writing. Import uses the same completion and [fork rules](metrics.md#implemented-coverage-with-synthetic-fixtures) as live collection. The keyed message ID survives a database copy within one scope. The date and account bounds use completion time, rounded down to seconds. Upstream statistics can group by creation time instead. Look for `inherited`, `unfinished`, `invalid` and `outside_window` in the summary. An unchanged replay returns zero accepted events and repeats each eligible row. Lifetime diagnostics count examinations, including repeated exclusions. Use per-run accepted counts or report totals to measure usage. An equal-revision quantity disagreement excludes the event pending [review](#scope-and-corrections). Missing source rows never authorize deletion.
+
+OpenCode 2.5.1 can [restart an existing assistant ID and replace its tokens on step end](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/session/message-updater.ts#L220-L284). Completion is not an immutability guarantee. The frequency of such rewrites in real sessions is unknown. A single snapshot avoids mixing steps from different commits during one pass.
+
+Private explanations include a bounded route. Custom providers become `unknown`. No price or quota follows from a route. [Upgrade all peers](#upgrading-history) before importing. Live checkpoints are independent. See the [mixed replay test](../examples/README.md#opencode-and-codex).
+
 ## Scope and corrections
 
 `--history-dir` defaults to `history`. Keep this owner-only directory separate from the service's state. Preserve its key and database together. Unknown payer history is local to `--profile`. Select `--account` only for an explicitly isolated set of sources. Use private opaque aliases for the account, profile, installation, project and task. Never put a provider credential or raw account identifier on the command line. An unbounded account claim applies to the entire selected input. A changed login cannot prove earlier ownership.
@@ -61,7 +90,7 @@ Direct mode takes `--postgres-file` with an owner-only PostgreSQL URL file, `--k
 
 Hybrid adds `--hybrid` and a dedicated local history directory per installation. Share the correlation key and account alias only across replicas of the same account. Keep each installation alias unique and stable. Explicitly select this mode on every command. Import and local reports work offline. Use `sync` with the same options to send normalized revisions in bounded batches of 128 by default. Inspect the local pending count. The default 100,000 pending revisions per scope can be changed with `--max-pending`. Hitting the ceiling rolls back the batch and cursor. Drain the queue or increase the limit before retrying. The limit counts revisions, so also monitor free disk space.
 
-The v1 receipt binds account, delivery identity, sequence and a keyed digest covering the event, revision and normalized payload. The delivery identity initially derives from the installation. A migration into SQLite generates a new private delivery identity for future receipts, leaving the installation and source identity unchanged. A retry after a lost acknowledgment cannot add a second credit. The local queue clears only after remote commit. A deletion must protect the intervals it carries. If an interval would overwrite another event's credit, the batch rolls back and stays pending. Check the two ledgers and reconcile overlapping observations before retrying. Do not delete queued rows to unblock delivery. `report --fleet` queries the shared projection. Local and shared totals overlap. History synchronization is explicit and does not include quota, source files or raw provider identities. Pending data is durable across process restarts. A remote restore can lose previously acknowledged data.
+The delivery receipt binds account, delivery identity, sequence and a keyed digest covering the event, revision and normalized payload. The delivery identity initially derives from the installation. A migration into SQLite generates a new private delivery identity for future receipts, leaving the installation and source identity unchanged. A retry after a lost acknowledgment cannot add a second credit. The local queue clears only after remote commit. A deletion must protect the intervals it carries. If an interval would overwrite another event's credit, the batch rolls back and stays pending. Check the two ledgers and reconcile overlapping observations before retrying. Do not delete queued rows to unblock delivery. `report --fleet` queries the shared projection. Local and shared totals overlap. History synchronization is explicit and does not include quota, source files or raw provider identities. Pending data is durable across process restarts. A remote restore can lose previously acknowledged data.
 
 ## Compatibility
 

@@ -41,6 +41,100 @@ pub struct Storage {
     pub installation: Option<String>,
 }
 
+#[derive(clap::Args)]
+pub struct Upgrade {
+    #[command(flatten)]
+    storage: Storage,
+    /// Require a stopped, backed up store. Without this flag only preview the change.
+    #[arg(long)]
+    apply: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Versions {
+    schema: i64,
+    protocol: i64,
+}
+const LEGACY: Versions = Versions {
+    schema: 1,
+    protocol: 1,
+};
+const CURRENT: Versions = Versions {
+    schema: 2,
+    protocol: changes::DELIVERY_PROTOCOL,
+};
+async fn versions(db: &mut AnyConnection) -> Result<Versions> {
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT s.version,p.version FROM aue_schema s CROSS JOIN aue_protocol p LIMIT 2",
+    )
+    .fetch_all(db)
+    .await?;
+    match rows.as_slice() {
+        [(schema, protocol)] => Ok(Versions {
+            schema: *schema,
+            protocol: *protocol,
+        }),
+        _ => Err("invalid store markers".into()),
+    }
+}
+impl Upgrade {
+    pub async fn run(self) -> Result<()> {
+        sqlx::any::install_default_drivers();
+        let store = self.storage;
+        let (mut db, _lock) = match store.postgres_file.as_deref() {
+            Some(file) if !store.hybrid => (remote(file).await?, None),
+            _ => {
+                if !store.history_dir.join("ledger.sqlite").is_file() {
+                    return Err("history not initialized".into());
+                }
+                let (db, lock) = local(&store.history_dir, self.apply).await?;
+                (db, Some(lock))
+            }
+        };
+        let mut tx = db.begin().await?;
+        let current = versions(&mut tx).await?;
+        if current != CURRENT && current != LEGACY {
+            return Err("incompatible store".into());
+        }
+        let changed = self.apply && current != CURRENT;
+        if changed {
+            // Existing payloads, digests and receipts remain byte-identical.
+            for (sql, old, new) in [
+                (
+                    "UPDATE aue_schema SET version=$1 WHERE version=$2",
+                    LEGACY.schema,
+                    CURRENT.schema,
+                ),
+                (
+                    "UPDATE aue_protocol SET version=$1 WHERE version=$2",
+                    LEGACY.protocol,
+                    CURRENT.protocol,
+                ),
+            ] {
+                if sqlx::query(sql)
+                    .bind(new)
+                    .bind(old)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected()
+                    != 1
+                {
+                    return Err("store changed during upgrade".into());
+                }
+            }
+            if versions(&mut tx).await? != CURRENT {
+                return Err("unexpected versions".into());
+            }
+        }
+        tx.commit().await?;
+        println!(
+            "{}",
+            serde_json::json!({"current":current.schema, "target":CURRENT.schema, "changed":changed})
+        );
+        Ok(())
+    }
+}
+
 pub struct Store {
     pub db: AnyConnection,
     pub scope: String,
@@ -188,6 +282,15 @@ impl Storage {
                 .fetch_one(&mut *tx)
                 .await?;
                 initialize = exists == 0;
+            } else if sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name LIKE 'aue_%'",
+            )
+            .fetch_one(&mut *tx)
+            .await?
+                > 0
+                && versions(&mut tx).await? != CURRENT
+            {
+                return Err("incompatible store".into());
             }
             if initialize {
                 sqlx::raw_sql(include_str!("schema.sql"))
@@ -195,10 +298,7 @@ impl Storage {
                     .await?;
             }
         }
-        let versions: Vec<i64> = sqlx::query_scalar("SELECT version FROM aue_schema")
-            .fetch_all(&mut *tx)
-            .await?;
-        if versions != [1] {
+        if versions(&mut tx).await? != CURRENT {
             return Err("incompatible store".into());
         }
         if write {

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{AnyConnection, Connection};
 use std::path::PathBuf;
 use store::Applied;
-pub use store::Storage;
+pub use store::{Storage, Upgrade};
 
 fn hex(k: Key) -> String {
     blake3::Hash::from_bytes(k).to_hex().to_string()
@@ -31,6 +31,8 @@ fn hex(k: Key) -> String {
 struct Fact {
     agent: Agent,
     model: Model,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<crate::provider::Service>,
     at: Option<i64>,
     tokens: Tokens,
     parser: u16,
@@ -74,6 +76,7 @@ impl Fact {
         self.project = None;
         self.task = None;
         self.model = Model::Unknown;
+        self.provider = None;
     }
 }
 
@@ -83,6 +86,9 @@ pub struct Import {
     storage: Storage,
     #[command(flatten)]
     inputs: Inputs,
+    /// Read a snapshot of the selected OpenCode session database.
+    #[arg(long)]
+    opencode_db: Option<PathBuf>,
     /// Attribute observations from this UTC date or whole-second RFC 3339 instant.
     #[arg(long)]
     since: Option<String>,
@@ -108,6 +114,10 @@ use crate::watch::{Paths, walk};
 // are still readable and previous rows are marked as lacking detail.
 #[derive(Clone, Copy, Serialize, Deserialize, Default)]
 struct Exclusions {
+    #[serde(default)]
+    inherited: u64,
+    #[serde(default)]
+    unfinished: u64,
     invalid_schema: u64,
     oversize: u64,
     ambiguous_identity_or_total: u64,
@@ -120,6 +130,8 @@ struct Exclusions {
 }
 impl Exclusions {
     fn add(&mut self, other: &Self) {
+        self.inherited += other.inherited;
+        self.unfinished += other.unfinished;
         self.invalid_schema += other.invalid_schema;
         self.oversize += other.oversize;
         self.ambiguous_identity_or_total += other.ambiguous_identity_or_total;
@@ -131,7 +143,9 @@ impl Exclusions {
         self.accepted += other.accepted;
     }
     fn rows(&self) -> u64 {
-        self.invalid_schema
+        self.inherited
+            + self.unfinished
+            + self.invalid_schema
             + self.oversize
             + self.ambiguous_identity_or_total
             + self.outside_attribution_window
@@ -152,6 +166,8 @@ struct Checkpoint {
 
 #[derive(Serialize, Default)]
 struct Summary {
+    inherited: u64,
+    unfinished: u64,
     files: u64,
     rows: u64,
     accepted: u64,
@@ -162,6 +178,37 @@ struct Summary {
     ambiguous: u64,
     ignored: u64,
     outside_window: u64,
+}
+
+enum InputReader {
+    Messages(crate::opencode::History, Key),
+    Lines(Box<Source>),
+}
+impl InputReader {
+    fn id(&self) -> Key {
+        match self {
+            Self::Messages(_, id) => *id,
+            Self::Lines(source) => source.id(),
+        }
+    }
+    fn resume(&mut self, cursor: reader::Cursor) {
+        if let Self::Lines(source) = self {
+            source.resume(cursor);
+        }
+    }
+    async fn page(&mut self, secret: &Key) -> Result<(reader::Cursor, reader::Batch, bool)> {
+        match self {
+            Self::Messages(database, _) => {
+                let (batch, done) = database.page(secret).await?;
+                // Keep the legacy flattened checkpoint shape. A snapshot
+                // has no durable offset and always reopens from row one.
+                Ok((reader::Cursor::default(), batch, done))
+            }
+            Self::Lines(source) => Ok(tokio::task::block_in_place(|| {
+                source.read(secret, reader::ReadMode::History)
+            })?),
+        }
+    }
 }
 
 impl Import {
@@ -175,6 +222,9 @@ impl Import {
             for root in roots {
                 walk(agent, root, 0, &mut paths, &mut remaining)?
             }
+        }
+        if let Some(path) = &self.opencode_db {
+            paths.push((Agent::Opencode, path.clone(), String::new()));
         }
         if paths.is_empty() {
             return Err("no source".into());
@@ -236,7 +286,12 @@ impl Import {
         let project = alias(b"project", &self.project);
         let task = alias(b"task", &self.task);
         for (agent, path, scope) in paths {
-            let mut source = Source::new(agent, path, &scope, &secret);
+            let mut source = if agent == Agent::Opencode {
+                let (_, id) = reader::source_keys(agent, &path, &scope, &secret);
+                InputReader::Messages(crate::opencode::History::open(&path).await?, id)
+            } else {
+                InputReader::Lines(Box::new(Source::new(agent, path, &scope, &secret)))
+            };
             let host = store.as_ref().map_or("", |s| s.installation.as_str());
             let within = |id: Key| {
                 if bounded {
@@ -286,6 +341,7 @@ impl Import {
                     None => None,
                 };
                 if let Some(w) = &mut writer
+                    && let InputReader::Lines(source) = &mut source
                     && let Some(session) = source.context().session
                 {
                     let saved: Option<String> = sqlx::query_scalar(
@@ -301,9 +357,7 @@ impl Import {
                             .resume_history(serde_json::from_str(&saved)?);
                     }
                 }
-                let (cursor, mut batch, done) = tokio::task::block_in_place(|| {
-                    source.read(&secret, reader::ReadMode::History)
-                })?;
+                let (cursor, mut batch, done) = source.page(&secret).await?;
                 let invalid = batch.invalid + batch.huge;
                 let mut ambiguous: u64 = batch.exclusions.values().sum();
                 let baselines = batch.baselines;
@@ -315,8 +369,16 @@ impl Import {
                 let ignored = batch.rows.saturating_sub(
                     batch.usage.len() as u64 + ambiguous + invalid + baselines + batch.duplicates,
                 );
-                summary.ignored += ignored;
-                counts.non_usage += ignored;
+                let non_usage = ignored
+                    .checked_sub(batch.inherited)
+                    .and_then(|n| n.checked_sub(batch.unfinished))
+                    .ok_or("inconsistent exclusion counts")?;
+                summary.ignored += non_usage;
+                summary.inherited += batch.inherited;
+                summary.unfinished += batch.unfinished;
+                counts.inherited += batch.inherited;
+                counts.unfinished += batch.unfinished;
+                counts.non_usage += non_usage;
                 counts.invalid_schema += batch.invalid;
                 counts.oversize += batch.huge;
                 counts.ambiguous_identity_or_total += ambiguous;
@@ -376,6 +438,7 @@ impl Import {
                         let fact = Fact {
                             agent,
                             model: u.model,
+                            provider: u.provider,
                             at: u.time,
                             tokens: u.tokens,
                             parser: 1,
