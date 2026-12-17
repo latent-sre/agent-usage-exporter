@@ -322,6 +322,53 @@ fn codex_copy(root: &Path, store: &[&str], name: &str, at: &str, base: Value, en
     run(root, store, &["import", "--codex", name]);
 }
 
+#[test]
+fn one_unchanged_counter_cannot_prove_zero_usage() {
+    for (base, end, known_zero) in [
+        (
+            json!({"total_tokens":0,"input_tokens":0}),
+            json!({"input_tokens":0,"output_tokens":10}),
+            false,
+        ),
+        (
+            json!({"total_tokens":0,"output_tokens":0}),
+            json!({"input_tokens":40,"output_tokens":0}),
+            false,
+        ),
+        (
+            json!({"input_tokens":0,"output_tokens":0}),
+            json!({"input_tokens":0,"total_tokens":10}),
+            false,
+        ),
+        (
+            json!({"total_tokens":0}),
+            json!({"input_tokens":0,"output_tokens":0}),
+            true,
+        ),
+        (
+            json!({"input_tokens":0,"output_tokens":0}),
+            json!({"input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0}),
+            true,
+        ),
+    ] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let store = comparison_store(root, None);
+        codex_copy(root, &store, "sparse", "2026-03-01T00:01:00Z", base, end);
+        let r = run(root, &[&store[..], PERIOD].concat(), &["report"]);
+        assert_eq!(
+            r["financial"]["unresolved_baselines"],
+            u64::from(!known_zero)
+        );
+        let difference = &r["financial"]["estimate_minus_net_nano_usd"];
+        if known_zero {
+            assert_eq!(difference, -20_000_000_000_i64);
+        } else {
+            assert!(difference.is_null());
+        }
+    }
+}
+
 fn sparse_comparison(uri: Option<&str>) {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

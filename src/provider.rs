@@ -705,12 +705,15 @@ impl Context {
         if tokens.classified().iter().all(|(_, n)| n.unwrap_or(0) == 0)
             && tokens.reported.unwrap_or(0) == 0
         {
-            // A changed sparse snapshot with no common parent counters
-            // establishes a new baseline, never a measured zero increment.
+            // One unchanged field cannot prove a zero increment. Require
+            // a comparable total, a known zero endpoint, or both measured
+            // parents when the cumulative total is absent.
             if live_cutoff.is_none()
                 && tokens.reported.is_none()
-                && tokens.classified().iter().all(|(_, n)| n.is_none())
-                && total.initial_total() != Some(0)
+                && match total.initial_total() {
+                    Some(n) => n != 0,
+                    None => !tokens.has_codex_parents(),
+                }
             {
                 return Ok(Record::Baseline);
             }
