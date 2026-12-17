@@ -103,6 +103,18 @@ async fn private_configuration_diagnostics_and_scrape() {
     );
     let html = page.text().await.unwrap();
     assert!(html.contains("autocomplete=\"one-time-code\"") && !html.contains(&token));
+    assert!(html.contains("data-mode=\"live\""));
+    let activity = || status("api/v1/activity");
+    assert_eq!(activity().send().await.unwrap().status(), 401);
+    assert_eq!(
+        status("api/v1/activity?scope=other")
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
     assert_eq!(status("healthz").send().await.unwrap().status(), 200);
     assert_eq!(status("metrics").send().await.unwrap().status(), 401);
     assert_eq!(
@@ -125,6 +137,29 @@ async fn private_configuration_diagnostics_and_scrape() {
         })
         .await
         .unwrap();
+        let live = activity()
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(live.headers()["cache-control"], "no-store");
+        let body = live.text().await.unwrap();
+        assert!(!body.contains("PRIVATE") && !body.contains(&token));
+        let snapshot: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(snapshot["scope"], "process");
+        assert_eq!(
+            snapshot["quality"],
+            if expected == 200 {
+                "readers_up"
+            } else {
+                "partial"
+            }
+        );
+        assert!(snapshot["observed_at"].as_u64().unwrap() > 0);
+        assert_eq!(snapshot["classified_tokens"], serde_json::Value::Null);
+        assert_eq!(snapshot["unclassified_tokens"], serde_json::Value::Null);
         let data = status("metrics")
             .bearer_auth(&token)
             .send()
@@ -233,6 +268,14 @@ async fn fixed_scope_report_api_rejects_overrides_and_writes() {
         doc["paths"]["/api/v1/usage/daily"]["get"]["operationId"],
         "dailyUsage"
     );
+    assert_eq!(
+        doc["paths"]["/api/v1/activity"]["get"]["security"][0]["scrapeToken"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        doc["components"]["schemas"]["Report"]["properties"]["detail"]["maxItems"],
+        256
+    );
     for (scope, amount) in [("a", 80), ("b", 900)] {
         let row = serde_json::json!({"type":"assistant","requestId":"PRIVATE","timestamp":"2026-03-08T09:00:00Z","message":{"id":"PRIVATE","model":"demo","usage":{"output_tokens":amount}}});
         fs::write(root.join(scope), format!("{row}\n")).unwrap();
@@ -271,7 +314,7 @@ async fn fixed_scope_report_api_rejects_overrides_and_writes() {
         Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
             .current_dir(root)
             .args(base)
-            .args(["--until", "2026-03-09", "--dashboard"])
+            .args(["--until", "2026-03-09", "--dashboard", "--workloads"])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -295,6 +338,9 @@ async fn fixed_scope_report_api_rejects_overrides_and_writes() {
         );
         let text = page.text().await.unwrap();
         assert!(!text.contains(&token) && !text.contains("PRIVATE"));
+        if asset == "/" {
+            assert!(text.contains(r#"data-mode="history""#));
+        }
     }
     assert_eq!(client.get(url).send().await.unwrap().status(), 401);
     assert_eq!(
@@ -340,6 +386,10 @@ async fn fixed_scope_report_api_rejects_overrides_and_writes() {
     assert!(!raw.contains("PRIVATE") && !raw.contains(&token));
     let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(report["total"]["tokens"], 80);
+    assert_eq!(report["detail"][0]["usage"]["tokens"], 80);
+    assert_eq!(report["detail_truncated"], false);
+    assert_eq!(report["corrected_events"], 0);
+    assert!(report["oldest_pending_seconds"].is_null());
     assert!(report.get("sample").is_none());
     assert_eq!(fs::read(db).unwrap(), before);
 }
@@ -536,4 +586,117 @@ fn multi_agent_setup_respects_overrides_and_the_live_selection_rules() {
     assert!(doctor.contains("claude root readable=true files=1"));
     assert!(doctor.contains("agy root readable=true files=1"));
     assert!(!doctor.contains("codex"));
+}
+
+#[path = "common/codex.rs"]
+mod codex;
+
+#[test]
+fn private_workload_ordinals_corrections_and_truncation() {
+    use serde_json::{Value, json};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let key = root.join("key");
+    fs::write(
+        &key,
+        blake3::hash(&getrandom::u64().unwrap().to_le_bytes())
+            .to_hex()
+            .as_bytes(),
+    )
+    .unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let read = |args: &[&str]| -> Value {
+        let result = run(
+            root,
+            &[
+                args,
+                &[
+                    "--hybrid",
+                    "--key-file",
+                    "key",
+                    "--account",
+                    "test",
+                    "--postgres-file",
+                    "offline",
+                    "--installation",
+                    "test",
+                ],
+            ]
+            .concat(),
+        );
+        assert!(result.status.success(), "{}", args[0]);
+        serde_json::from_slice(&result.stdout).unwrap()
+    };
+    fs::create_dir(root.join("sessions")).unwrap();
+    let add = |i| {
+        let [header, usage] = codex::first_turn(&format!("PRIVATE-{i}"), "2026-03-08T06:00:00Z");
+        fs::write(
+            root.join(format!("sessions/{i}.jsonl")),
+            format!("{header}\n{usage}\n"),
+        )
+        .unwrap()
+    };
+    let import =
+        |project: &str| read(&["import", "--codex-root", "sessions", "--project", project]);
+    let report = || read(&["report", "--daily", "--workloads"]);
+    add(0);
+    import("PRIVATE-project");
+    let initial = read(&["explain"]);
+    assert!(initial.get("detail").is_none());
+    let id = initial["sample"][0]["event"].as_str().unwrap();
+    read(&[
+        "correct",
+        "--event",
+        id,
+        "--revision",
+        "1",
+        "--output",
+        "17",
+        "--apply",
+    ]);
+    for i in 1..256 {
+        add(i);
+    }
+    import("PRIVATE-other");
+    let full = report();
+    assert_eq!(full["detail_truncated"], false);
+    assert_eq!(full["total"]["tokens"], 256 * 80 + 10);
+    let rows = full["detail"].as_array().unwrap();
+    assert_eq!(rows.len(), 256);
+    let mut sessions = rows
+        .iter()
+        .map(|r| r["session"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    sessions.sort_unstable();
+    assert_eq!(sessions, (1..=256).collect::<Vec<_>>());
+    let fixed = rows.iter().find(|r| r["corrected"] == 1).unwrap();
+    assert_eq!(fixed["usage"]["tokens"], 90);
+    let other = if fixed["project"] == 1 {
+        json!(2)
+    } else {
+        assert_eq!(fixed["project"], 2);
+        json!(1)
+    };
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r["project"] == other && r["corrected"] == 0)
+            .count(),
+        255
+    );
+    assert_eq!(full["corrected_events"], 1);
+    assert_eq!(full["pending"], 257);
+    assert!(full["oldest_pending_seconds"].is_u64());
+    add(256);
+    read(&[
+        "import",
+        "--codex",
+        "sessions/256.jsonl",
+        "--project",
+        "PRIVATE-other",
+    ]);
+    let oversized = report();
+    assert_eq!(oversized["detail_truncated"], true);
+    assert_eq!(oversized["detail"], json!([]));
+    assert_eq!(oversized["corrected_events"], 1);
+    assert_eq!(oversized["total"]["tokens"], 257 * 80 + 10);
 }

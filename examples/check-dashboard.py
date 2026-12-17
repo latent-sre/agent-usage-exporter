@@ -1,4 +1,5 @@
-"""Optional Playwright / Chromium test against disposable loopback data only."""
+"""Optional Playwright check against disposable loopback data only."""
+from contextlib import contextmanager
 import datetime
 import json
 from pathlib import Path
@@ -11,23 +12,12 @@ from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright
 
 
-def verify(page, binary, root, live):
+@contextmanager
+def opened(page, binary, root, command):
     token = secrets.token_hex(32)
     auth = root / "auth"
     auth.touch(mode=0o600)
     auth.write_text(token)
-    source = root / "input"
-    source.write_text("")
-    if live:
-        command = ["serve", "--claude", "input", "--scrape-token-file", "auth"]
-    else:
-        day = datetime.datetime.now(datetime.timezone.utc).date()
-        period = ["--since", str(day - datetime.timedelta(days=30)),
-                  "--until", str(day + datetime.timedelta(days=1)),
-                  "--workloads", "--account", "demo", "--key-file", "demo.key", "--prices", "prices.toml"]
-        command = ["api", "--token-file", "auth", *period]
-        expected = json.loads(subprocess.check_output([binary, "report", "--daily", *period], cwd=root))
-        assert expected["total"]["tokens"] == 33511
     with subprocess.Popen([binary, *command, "--dashboard", "--port", "0"], cwd=root,
                           stdout=subprocess.PIPE, text=True) as server:
         try:
@@ -39,66 +29,149 @@ def verify(page, binary, root, live):
             page.locator("#workspace").wait_for()
             assert page.locator("#secret").get_attribute("autocomplete") == "one-time-code"
             assert not page.locator("#secret").input_value()
-            if live:
-                row = {"type": "assistant", "requestId": "PRIVATE", "message": {
-                    "id": "PRIVATE", "model": "demo", "usage": {"output_tokens": 80}}}
-                with source.open("a") as out:
-                    print(json.dumps(row), file=out)
-                page.locator("td").filter(has_text="80").first.wait_for(timeout=12000)
-            else:
-                endpoint = "**/api/v1/usage/daily"
-                for status in (429, 503):
-                    page.route(endpoint, lambda route: route.fulfill(status=status), times=1)
-                    page.locator("#refresh").click()
-                    page.get_by_text("Last data may be stale.", exact=False).wait_for(timeout=3000)
-                    assert page.locator("#workspace").is_visible()
-                    with page.expect_response(endpoint) as response:
-                        page.locator("#refresh").click()
-                    assert response.value.status == 200
-                    page.locator("#status").wait_for(state="hidden")
-                assert page.locator(".stat b").first.text_content() == "33,511"
-                for width in [360, 1280]:
-                    page.set_viewport_size({"width": width, "height": 820})
-                    page.locator("#theme").click()
-                    for view in ["Usage", "Workloads", "Models", "Costs", "System", "Overview"]:
-                        page.get_by_role("button", name=view, exact=True).click()
-                        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-                page.locator(".chart button").last.focus()
-                page.keyboard.press("Enter")
-                assert page.locator("#from").input_value() == str(day)
-                page.locator("#reset").click()
-                with page.expect_download() as event:
-                    page.locator("#download").click()
-                assert json.loads(event.value.path().read_text()) == expected
-            if not live:
-                page.locator("#model").select_option("gpt-5")
-                page.locator("#agent").select_option("claude")
-                page.get_by_text("No matching usage").wait_for()
-                page.locator("#reset").click()
-                page.get_by_role("button", name="Workloads").click()
-                assert "Model" in page.locator("th").all_text_contents()
-                assert "Unknown" in page.locator("#content").text_content()
-                page.locator("#agent").select_option("claude")
-                model = "claude-sonnet-4-6"
-                event = {"type": "assistant", "requestId": "new", "timestamp": str(day) + "T00:00:00Z",
-                         "message": {"id": "new", "model": model, "usage": {"output_tokens": 42}}}
-                (root / "extra").write_text(json.dumps(event) + "\n")
-                subprocess.run([binary, "import", "--account", "demo", "--key-file", "demo.key",
-                                "--claude", "extra"], cwd=root, check=True, stdout=subprocess.DEVNULL)
-                with page.expect_response("**/api/v1/usage/daily"):
-                    page.locator("#refresh").click()
-                page.get_by_text("32,442", exact=True).wait_for(timeout=3000)
-                assert page.locator("#agent").input_value() == "claude"
-                assert model in page.locator("#model option").all_text_contents()
-                page.locator("#model").select_option(model)
-                assert page.locator(".stat b").first.text_content() == "42"
-            page.locator("#lock").click()
-            assert not page.locator("#workspace").is_visible()
-            assert not page.locator("#content").text_content()
-            assert not page.evaluate("localStorage.length + sessionStorage.length")
+            yield
         finally:
             server.terminate()
             server.wait(timeout=5)
+
+
+def verify(page, binary, root, live):
+    source = root / "input"
+    source.write_text("")
+    if live:
+        command = ["serve", "--claude", "input", "--scrape-token-file", "auth"]
+    else:
+        day = datetime.datetime.now(datetime.timezone.utc).date()
+        period = ["--since", str(day - datetime.timedelta(days=30)),
+                  "--until", str(day + datetime.timedelta(days=1)),
+                  "--workloads", "--account", "demo", "--key-file", "demo.key", "--prices", "prices.toml"]
+        command = ["api", "--token-file", "auth", *period]
+        cli = json.loads(subprocess.check_output([binary, "report", "--daily", *period], cwd=root))
+    with opened(page, binary, root, command):
+        if live:
+            assert page.locator(".stat b").all_text_contents()[:2] == ["Unknown", "Unknown"]
+            assert "process counters" in page.locator("#scope").text_content()
+            row = {"type": "assistant", "requestId": "PRIVATE", "message": {
+                "id": "PRIVATE", "model": "demo", "usage": {"output_tokens": 80}}}
+            with source.open("a") as out:
+                print(json.dumps(row), file=out)
+            page.locator("td").filter(has_text="80").first.wait_for(timeout=12000)
+            assert page.locator(".stat b").first.text_content() == "80"
+            assert "readers up" in page.locator("#scope").text_content()
+            with page.expect_download() as event:
+                page.locator("#download").click()
+            scrape = event.value.path().read_text()
+            assert 'ai_tokens_total{agent="claude",model="demo",type="output"} 80' in scrape
+            assert "PRIVATE" not in scrape
+        else:
+            endpoint = "**/api/v1/usage/daily"
+            for status in (429, 503):
+                page.route(endpoint, lambda route: route.fulfill(status=status), times=1)
+                page.locator("#refresh").click()
+                page.get_by_text("Last data may be stale.", exact=False).wait_for(timeout=3000)
+                assert page.locator("#workspace").is_visible()
+                with page.expect_response(endpoint) as response:
+                    page.locator("#refresh").click()
+                assert response.value.status == 200
+                page.locator("#status").wait_for(state="hidden")
+            assert page.locator(".stat b").first.text_content() == "33,511"
+            for width in [360, 1280]:
+                page.set_viewport_size({"width": width, "height": 820})
+                page.locator("#theme").click()
+                for view in ["Usage", "Workloads", "Models", "Costs", "System", "Overview"]:
+                    page.get_by_role("button", name=view, exact=True).click()
+                    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            assert page.locator(".chart button").count() == 31
+            page.locator(".chart button").last.focus()
+            page.keyboard.press("Enter")
+            assert page.locator("#from").input_value() == str(day)
+            page.locator("#reset").click()
+            with page.expect_download() as event:
+                page.locator("#download").click()
+            snapshot = json.loads(event.value.path().read_text())
+            assert snapshot == cli
+            # Derive expected totals directly from demo inputs. Thirty Claude
+            # events, one Codex increment and one interactive agy response.
+            assert snapshot["total"]["events"] == 30 + 1 + 1
+            assert snapshot["total"]["tokens"] == 30 * (400 + 600 + 80) + (1000 + 80) + 31
+            assert snapshot["total"]["unpriced_tokens"] == 1080 + 31
+            assert snapshot["total"]["estimated_nano_usd"] == 30 * (400 * 2500 + 600 * 250 + 80 * 12500)
+            assert snapshot["corrected_events"] == 0 and snapshot["oldest_pending_seconds"] is None
+        if not live:
+            page.locator("#model").select_option("gpt-5")
+            page.locator("#agent").select_option("claude")
+            page.get_by_text("No matching usage").wait_for()
+            page.locator("#reset").click()
+            page.get_by_role("button", name="Workloads").click()
+            assert "Model" in page.locator("th").all_text_contents()
+            assert "Unknown" in page.locator("#content").text_content()
+            page.locator("#workload").select_option("interactive")
+            assert page.locator(".stat b").first.text_content() == "31"
+            assert page.locator("tbody tr").count() == 1
+            page.locator("#workload").select_option("")
+            page.locator("#agent").select_option("claude")
+            model = "claude-sonnet-4-6"
+            event = {"type": "assistant", "requestId": "new", "timestamp": str(day) + "T00:00:00Z",
+                     "message": {"id": "new", "model": model, "usage": {"output_tokens": 42}}}
+            (root / "extra").write_text(json.dumps(event) + "\n")
+            subprocess.run([binary, "import", "--account", "demo", "--key-file", "demo.key",
+                            "--claude", "extra", "--project", "PRIVATE-project"], cwd=root, check=True, stdout=subprocess.DEVNULL)
+            with page.expect_response("**/api/v1/usage/daily"):
+                page.locator("#refresh").click()
+            page.get_by_text("32,442", exact=True).wait_for(timeout=3000)
+            assert page.locator("#agent").input_value() == "claude"
+            assert model in page.locator("#model option").all_text_contents()
+            page.locator("#project").select_option("1")
+            assert page.locator(".stat b").first.text_content() == "42"
+            assert "PRIVATE" not in page.locator("#content").text_content()
+            page.locator("#model").select_option(model)
+            assert page.locator(".stat b").first.text_content() == "42"
+        page.locator("#lock").click()
+        assert not page.locator("#workspace").is_visible()
+        assert not page.locator("#content").text_content()
+        assert not page.evaluate("localStorage.length + sessionStorage.length")
+
+
+def verify_calendar(page, binary, root):
+    # March 8 in Chicago was 23 hours long. Both the opening instant and
+    # final second count. Neither adjacent second belongs to this report.
+    command = ["api", "--token-file", "auth", "--zone", "America/Chicago",
+               "--since", "2026-03-08", "--until", "2026-03-09"]
+    source = root / "source"
+    source.write_text("")
+    ingest = [binary, "import", "--claude", "source"]
+    subprocess.run(ingest, cwd=root, check=True, stdout=subprocess.DEVNULL)
+    with opened(page, binary, root, command):
+        page.get_by_text("No recorded usage", exact=True).wait_for()
+        assert page.locator(".stat b").all_text_contents() == ["0", "0", "0", "Unknown"]
+    observations = [("2026-03-08T05:59:59Z", 100), ("2026-03-08T06:00:00Z", 10),
+                    ("2026-03-09T04:59:59Z", 20), ("2026-03-09T05:00:00Z", 200)]
+    with source.open("a") as out:
+        for stamp, value in observations:
+            row = {"type": "assistant", "requestId": stamp, "timestamp": stamp,
+                   "message": {"id": stamp, "usage": {"output_tokens": value}}}
+            print(json.dumps(row), file=out)
+    subprocess.run(ingest, cwd=root, check=True, stdout=subprocess.DEVNULL)
+    with opened(page, binary, root, command):
+        assert "America/Chicago" in page.locator("#scope").text_content()
+        assert page.locator(".chart button").all_text_contents() == [""]
+        assert page.locator(".chart button").get_attribute("title") == "2026-03-08 · 30 tokens"
+        assert page.locator(".stat b").all_text_contents() == ["30", "2", "30", "Unknown"]
+        page.get_by_role("button", name="Workloads").click()
+        page.get_by_text("Details unavailable", exact=True).wait_for()
+        page.get_by_role("button", name="Costs").click()
+        page.get_by_text("Payments unavailable", exact=True).wait_for()
+
+
+def verify_quota(page, binary, root):
+    command = ["serve", "--codex", "codex.jsonl", "--codex-quota", "--scrape-token-file", "auth"]
+    with opened(page, binary, root, command):
+        page.get_by_role("button", name="Subscriptions").click()
+        page.get_by_text("35%", exact=True).wait_for(timeout=12000)
+        meter = page.locator("tbody tr").first.locator("td").all_text_contents()
+        assert meter[:5] == ["local", "codex", "primary", "weekly", "35%"]
+        assert all(v != "Unknown" for v in meter[5:])
+        page.get_by_text("Forecasts are unavailable in this build or profile.", exact=True).wait_for()
 
 
 if __name__ == "__main__":
@@ -113,6 +186,10 @@ if __name__ == "__main__":
         tab.on("request", lambda r: errors.append("external") if urlsplit(r.url).hostname != "127.0.0.1" else None)
         for mode in [False, True]:
             verify(tab, executable, work, mode)
+        verify_quota(tab, executable, work)
+        calendar = Path(tmp) / "calendar"
+        calendar.mkdir(mode=0o700)
+        verify_calendar(tab, executable, calendar)
         browser.close()
         assert not errors, errors
-        print("Dashboard matched CLI history, downloaded report and fresh live activity.")
+        print("Dashboard matched demo totals, workload filters, live activity, 35% quota, empty history and Chicago DST.")

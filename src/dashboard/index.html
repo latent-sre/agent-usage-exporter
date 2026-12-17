@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-mode="history">
+<html lang="en" data-mode="{{mode}}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -31,6 +31,8 @@
       <label>From<input id="from" type="date"></label><label>Through<input id="through" type="date"></label>
       <label>Agent<select id="agent"></select></label>
       <label>Model<select id="model"></select></label>
+      <label hidden id="workloadFilter">Workload<select id="workload"></select></label>
+      <label hidden id="projectFilter">Project<select id="project"></select></label>
       <button id="reset">Reset</button>
     </div>
     <div id="content"></div>
