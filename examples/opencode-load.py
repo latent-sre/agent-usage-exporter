@@ -67,7 +67,7 @@ def trial(binary, root):
             start = time.monotonic()
             time.sleep(5)
             after = resource()
-            print("Idle % of one core", round(100 * (after[0] - before[0]) / os.sysconf("SC_CLK_TCK")
+            print("Idle ticks", after[0] - before[0], "percent of one core", round(100 * (after[0] - before[0]) / os.sysconf("SC_CLK_TCK")
                                                / (time.monotonic() - start), 3),
                   "idle read characters", after[1] - before[1])
             # More than the 512-entry pending set. The fallback must revisit
@@ -92,9 +92,15 @@ def trial(binary, root):
             wait(output + "30050")
             print("Outage recovered once. Peak KiB", resource()[2])
         finally:
-            proc.terminate()
-            proc.wait(timeout=5)
-            db.close()
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":

@@ -452,7 +452,10 @@ codex = "codex"
 
             def complete(mid):
                 at = time.time_ns() // 1_000_000
-                event = dict(data, model=dict(id="gpt-5", providerID="openai"),
+                event = dict(model=dict(id="gpt-5", providerID="openai"),
+                             content=[dict(text="PRIVATE")],
+                             tokens=dict(input=400, output=50, reasoning=30,
+                                         cache=dict(read=600, write=0)),
                              time=dict(created=at, completed=at))
                 db.execute("INSERT INTO session_message VALUES (?,?, 'assistant',1,?,?,?)",
                            (mid, "other", at, at, json.dumps(event)))
@@ -478,6 +481,11 @@ codex = "codex"
             check(31, "ai_recovered_tokens", {("opencode",): 1080, ("codex",): 0}, ("agent",))
             print("OpenCode recovered 1080 with zero live, then added one fresh 1080.", flush=True)
         db.close()
+        logs = ["http.jsonl", "grpc.jsonl", "exporter.log"]
+        if args.recovery:
+            logs.append("resumed.log")
+        for name in logs:
+            assert b"PRIVATE" not in (work / name).read_bytes(), name
         print("Verified OpenCode +1080 per route and independent Codex +80.", flush=True)
         return
 
@@ -806,7 +814,7 @@ if __name__ == "__main__":
             run(Path(directory), processes, args)
         except Exception:
             for log in Path(directory).glob("*.log"):
-                print(log.name, log.read_text()[-600:] if not args.native else "private log omitted")
+                print(log.name, "log content omitted", log.stat().st_size, "bytes")
             raise
         finally:
             for process in reversed(processes):

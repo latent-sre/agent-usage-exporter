@@ -197,7 +197,7 @@ On 2026-12-16 UTC the Linux amd64 release build of `61ccd6d` with Rust 1.100.1 r
 | Test | One warm-cache run |
 | --- | --- |
 | Start with 4,096 settled rows, about 2 KiB of text each | Reader up and zero live credit after 273 ms |
-| Five idle seconds with 50 ms exporter polling and a 500 ms database minimum | 0.2% of one core, zero additional Linux read characters |
+| Five idle seconds with 50 ms exporter polling and a 500 ms database minimum | ≤1 CPU tick (0.2% of one core resolution at 100 Hz). Linux `rchar` increased by zero bytes for reads such as `read` and `pread`. Memory-mapped access such as SQLite shared memory is outside this count |
 | Complete 600 unfinished rows in place, exceeding the 512-row tracking limit | 30,000 output tokens visible in 560 ms from commit |
 | Remove and restore the closed database, then append one step | Reader down then up. Output held at 30,000 and advanced to 30,050. Sampled peak RSS 16,128 KiB |
 
