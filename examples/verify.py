@@ -441,6 +441,29 @@ codex = "codex"
         check(1, "ai_tokens", expected)
         check(33, "ai_provider_tokens", routes, ("agent", "model", "provider", "type"))
         assert sum(expected.values()) == 2240 and sum(routes.values()) == 2160
+        # Import the same active WAL twice, then force fresh observations at
+        # every sink. A new step would expose any history added to live usage.
+        def history(*command):
+            return json.loads(subprocess.check_output([initial, *command], cwd=work))
+        if args.shared_history:
+            from shared_history import replay
+            replay(work, history)
+        for accepted in (3, 0):
+            summary = history("import", "--opencode-db", "PRIVATE.db", "--codex", "codex")
+            assert summary["accepted"] == accepted
+            assert summary["inherited"] == 1
+            assert history("verify")["tokens"] == 2240
+        db.execute("INSERT INTO session_message VALUES ('new','other','assistant',2,?,?,?)",
+                   (now, now, json.dumps(dict(data, time=dict(completed=time.time_ns() // 1_000_000)))))
+        db.commit()
+        for kind, count in counts.items():
+            expected[("opencode", "gpt-5", kind)] += count
+            routes[("opencode", "gpt-5", "openrouter", kind)] += count
+        check(1, "ai_tokens", expected)
+        check(33, "ai_provider_tokens", routes, ("agent", "model", "provider", "type"))
+        assert history("import", "--opencode-db", "PRIVATE.db")["accepted"] == 1
+        assert history("verify")["tokens"] == 3320
+        print("History replay added zero live tokens. One new completion added 1080.", flush=True)
         for name in ("http", "grpc"):
             assert b"PRIVATE" not in (work / (name + ".jsonl")).read_bytes()
         db.close()
@@ -753,6 +776,8 @@ if __name__ == "__main__":
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--native", nargs="?", const="claude", choices=["claude", "codex"])
     parser.add_argument("--hold", action="store_true")
+    parser.add_argument("--shared-history", action="store_true",
+                        help="also replay the OpenCode fixture into disposable PostgreSQL and hybrid stores")
     parser.add_argument("--opencode", action="store_true",
                         help="exercise two OpenCode providers with the same model alongside Codex")
     parser.add_argument("--recovery", action="store_true",
@@ -766,6 +791,8 @@ if __name__ == "__main__":
         parser.error("--upgrade-from requires --recovery")
     if args.recovery and (args.native or args.headless or args.hold):
         parser.error("--recovery requires the automated file test")
+    if args.shared_history and not args.opencode:
+        parser.error("--shared-history requires --opencode")
     with tempfile.TemporaryDirectory() as directory:
         processes = []
         try:

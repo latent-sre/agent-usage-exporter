@@ -133,7 +133,7 @@ impl Report {
                     continue;
                 }
                 if explain && sample.len() < 50 {
-                    sample.push(serde_json::json!({"event":after,"revision":rev,"at":fact.at,"conflict":conflict!=0,"parser":fact.parser,"project":fact.project,"task":fact.task,"workload":fact.workload}));
+                    sample.push(serde_json::json!({"event":after,"revision":rev,"at":fact.at,"conflict":conflict!=0,"parser":fact.parser,"project":fact.project,"task":fact.task,"workload":fact.workload,"provider":fact.provider}));
                 }
                 if conflict != 0 {
                     conflicts += 1;

@@ -274,15 +274,7 @@ impl Metrics {
         }
     }
     pub fn usage(&self, agent: Agent, u: &Usage, live: bool) {
-        self.attributed_usage(agent, u, live, None)
-    }
-    pub fn attributed_usage(
-        &self,
-        agent: Agent,
-        u: &Usage,
-        live: bool,
-        provider: Option<&'static str>,
-    ) {
+        let provider = u.provider.map(|p| p.name());
         let label = KeyValue::new("agent", agent.name());
         // Once an input class is missing, the cumulative denominator stays
         // incomplete until these counters reset, even if later rows are complete.

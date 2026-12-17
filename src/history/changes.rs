@@ -71,9 +71,9 @@ impl Correct {
     }
 }
 
-// Protocol v1. The receipt's composite key binds the identity of a delivery.
+// Protocol v2. The receipt's composite key binds the identity of a delivery.
 // The keyed digest covers operation, event, revision and the normalized body.
-const CONTRACT: i64 = 1;
+pub(super) const DELIVERY_PROTOCOL: i64 = 2;
 #[derive(clap::Args)]
 pub struct Sync {
     #[command(flatten)]
@@ -119,7 +119,7 @@ pub(super) async fn deliver(
         let version: Vec<i64> = sqlx::query_scalar("SELECT version FROM aue_protocol")
             .fetch_all(&mut *w.tx)
             .await?;
-        if version != [CONTRACT] {
+        if version != [DELIVERY_PROTOCOL] {
             return Err("unsupported peer".into());
         }
         for (seq, id, revision, digest, payload) in &batch {
@@ -185,6 +185,6 @@ pub(super) async fn deliver(
         return Err("undeliverable rows".into());
     }
     Ok(
-        serde_json::json!({"protocol":CONTRACT,"acknowledged":count,"duplicate_receipts":duplicates}),
+        serde_json::json!({"protocol":DELIVERY_PROTOCOL,"acknowledged":count,"duplicate_receipts":duplicates}),
     )
 }
