@@ -35,7 +35,7 @@ These are candidate sources for version-specific tests. Publish verified support
 | `claude` | Recursive usage records and native OTLP | Optional status line snapshots | Native active time, code changes, commits, pull requests and permission decisions |
 | `codex` | Current and archived sessions, turn deltas and native OTLP | Rate-limit snapshots and supported app-server interfaces | Request and turn durations, retries, errors and model changes |
 | `agy` | Interactive step records or headless usage for the same run | Quota command and optional status line snapshots | Agent state and subagent observations |
-| `opencode` | Completed assistant messages from one SQLite file | Unknown | Validate quota independently of sign-in and cost |
+| `opencode` | Completed assistant messages from one SQLite file | [Go usage response](#opencode-go) | Other plans and context remain unverified |
 | `generic` | Versioned OTel mappings with declared units | Only explicit mapped readings | Approved structured instruments |
 
 Select one live writer per measure as described in [telemetry](telemetry.md). All agent families below apply only to verified inputs in this matrix. The exporter supplies its own health, delivery and storage measurements. Keep a specific capability disabled when the source lacks the needed evidence.
@@ -135,6 +135,12 @@ Every series uses the same identity. `scope` is a configured non-identifying ali
 | `ai_quota_limit_units{agent="generic",scope="local",bucket="pool_b",window="weekly",unit="credits"} 200` | G | Confirmed ceiling in the same bounded unit |
 
 Keep reset time out of labels. Expire readings on the earlier of the reset boundary and the configured freshness deadline. Compute a ratio from absolute units only with a known positive matching denominator. Keep independent model, shared and purchased pools separate. Test four buckets across two window values, including a weekly primary, stale data, a temporary dip and a subsequent reset.
+
+#### OpenCode Go
+
+The optional [capture helper](preview.md#opencode-go-quota) accepts a [Go response](https://opencode.ai/docs/console/go/#usage). Rolling, weekly and monthly used percentages must be whole numbers in 0–100. Require `ok` below 100 and `rate-limited` at 100. Validate each reset and status independently. A partial response updates valid meters atomically, retains any prior reading for rejected meters and exits nonzero. Only percentages, reset seconds and observation times enter the private file. A newer trusted response time renews even an identical exhausted meter. Capture requires the response time. An expired response cannot restore availability. The five-hour and weekly durations follow the [Go limit definitions](https://opencode.ai/docs/console/go/#usage). The reader assumes reset deadlines at most one window ahead, allowing a minute for clock skew and at most 31 days for monthly. A ChatGPT sign-in supplies no Go evidence. With no explicit feed, quota is unknown and the quota feature is disabled for the database reader.
+
+For example, 30% used gives `ai_quota_remaining_ratio{agent="opencode",bucket="go_rolling",scope="local",window="five_hour"} 0.7` and an OTLP gauge of the same name and attributes with unit `1`. The other buckets are `go_weekly` / `weekly` and `go_monthly` / `monthly`. The duration gauge supplies 18,000 and 604,800 seconds for the first two. Omit monthly duration because the billing cycle start is unknown. Each meter expires at its reset or TTL, whichever comes first. No cost, token count or database route determines the reading.
 
 #### Antigravity quota
 

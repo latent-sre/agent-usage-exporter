@@ -130,7 +130,7 @@ poll_ms = 1000
 claude = ["session.jsonl"]
 ```
 
-`doctor` performs a read-only source and state permission check and probes configured loopback destinations over TCP. Only delivery metrics verify a collector acknowledgment. `/healthz` checks HTTP liveness and `/readyz` returns 503 while a selected file is unavailable or behind. Both endpoints omit source details. Set `scrape_token_file` or `--scrape-token-file` for Bearer authentication on `/metrics`. Configure Alloy with a matching `bearer_token_file`. Apply the receiver token file rules below and use separate credentials. The [stack test](../examples/README.md) creates disposable credentials for every run.
+`doctor` performs a read-only source and state permission check and probes configured loopback destinations over TCP. Only delivery metrics verify a collector acknowledgment. `/healthz` checks HTTP liveness and `/readyz` returns 503 while a selected file is unavailable or behind, or a configured quota snapshot is missing or invalid. A readable snapshot with an expired balance remains healthy. Both endpoints omit source details. Set `scrape_token_file` or `--scrape-token-file` for Bearer authentication on `/metrics`. Configure Alloy with a matching `bearer_token_file`. Apply the receiver token file rules below and use separate credentials. The [stack test](../examples/README.md) creates disposable credentials for every run.
 
 ## Follow new sessions
 
@@ -302,3 +302,22 @@ To add a standard session directory instead of a file, substitute `configure cla
 Source paths are relative to the config directory. Claude appends one selection, Codex replaces the selected file and interactive agy also needs `--conversation`. A native writer for the same provider blocks passive selection. Preview is the default. Application rewrites the typed TOML, which reformats it and removes comments. Keep the private `.rollback` file for one pending change. It preserves the exact original bytes. Rollback refuses to replace any subsequent edit. To keep a verified change, archive the rollback file privately before another change. Restart the service to pick up new settings.
 
 Trace and log processing stay disabled. The only exposed OTLP service is MetricsService. There is no receiver, persistence or forwarding path for either signal. A future opt-in implementation would require independent enablement and credentials, an allowlist for typed measurements with content excluded before queuing, coverage and rejection counters per signal, and a privacy replay against both transports. A metrics mapping cannot authorize either signal.
+
+## OpenCode Go quota
+
+OpenCode's [Go usage endpoint](https://opencode.ai/docs/console/go/#usage) reports three separate meters for one subscription. The exporter makes **no request**. An operator who already obtains a fresh successful response can pipe its JSON directly to `agent-usage-exporter opencode-quota --directory go --observed-at "$response_date"`. Keep the requesting tool, access key and provider response outside exporter configuration and logs. Check the request status before capture. Never pipe an authentication file. Use one ordered feed per private directory.
+
+Pass `--observed-at` with the original HTTP Date header or a trusted RFC 3339 observation time. A newer time refreshes unchanged readings. Future and older times are refused. The helper rejects undated input. Never substitute a replay time. A failed meter leaves its prior reading to expire while valid siblings update. Check the exit status.
+
+For a synthetic trial use `serve --opencode-quota-dir go` alone or set `opencode_quota_dir = "go"` at the top of a profile. The database is optional. From that directory on Linux run the following commands.
+
+```sh
+observed=$(date -u +%FT%TZ)
+reset=$(date -u -d '+1 hour' +%FT%TZ)
+printf '{"usage":{"rolling":{"status":"ok","percent":30,"resetsAt":"%s"},"weekly":{"status":"rate-limited","percent":100,"resetsAt":"%s"},"monthly":{"status":"ok","percent":50,"resetsAt":"%s"}}}\n' "$reset" "$reset" "$reset" |
+  agent-usage-exporter opencode-quota --directory go --observed-at "$observed"
+agent-usage-exporter doctor
+agent-usage-exporter serve --config exporter.toml
+```
+
+The [quota gauges](metrics.md#opencode-go) should show 70%, 0% and 50% remaining. The [stack exercise](../examples/README.md#opencode-and-codex) uses this shape. Authentication, account entitlement and actual reset transitions remain untested. A ChatGPT sign-in has different limits. Go can also fall back to a separate balance, so an exhausted window cannot establish that a request failed. To roll back, remove the quota setting and stop the feed. Retire its dedicated directory when changing accounts.
