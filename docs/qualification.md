@@ -4,6 +4,17 @@ The synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM re
 
 ## v0.2 combined rehearsal
 
+### Earlier runs, superseded
+
+The next two runs after the initial table below used the same Linux amd64 and emulated arm64 workflow. Each passed 138 regular tests, 22 PostgreSQL tests and 138 musl tests, including replay, both package comparisons, disposable signature verification and rejection of a modified manifest. Both also passed the RC1 upgrade, disk-pressure, Grafana, OTLP and Chromium checks.
+
+| Local tree | Financial head | amd64 bytes | arm64 bytes |
+| --- | --- | ---: | ---: |
+| `f1c3fb097d1bdd8bc3fc1282b0f3d0fb2dfe870a` | `91f5cfc` | 16,722,872 | 14,394,704 |
+| `5bb069c6e788324c8890cdd98ab6646de6967982` | `fbd843c` | 16,784,312 | 14,449,232 |
+
+#### Initial rehearsal
+
 On 2026-12-16 UTC a disposable Linux amd64 checkout combined the proposed history, attribution, quota, operating checks, dashboard, forecast, statement and version changes over `61ccd6d`. The tested feature heads were `75d3317`, `c81544f`, `e1d3cc6`, `6688dd8`, `29edfcf`, `b53aed4`, `d7293f5` and `dda6587`. The local source tree ID was `10b9075897ef79fae19d300cdba353b73ae6f858`. Overlapping edits to the report, quota configuration, command dispatch, examples and documentation were reconciled locally. The owner still needs to review and merge each PR. Repeat qualification on the resulting main revision before tagging.
 
 | Boundary | Synthetic evidence |
