@@ -110,17 +110,19 @@ async fn private_configuration_diagnostics_and_scrape() {
     let html = page.text().await.unwrap();
     assert!(html.contains("autocomplete=\"one-time-code\"") && !html.contains(&token));
     assert!(html.contains("data-mode=\"live\""));
-    let activity = || status("api/v1/activity");
-    assert_eq!(activity().send().await.unwrap().status(), 401);
-    assert_eq!(
-        status("api/v1/activity?scope=other")
-            .bearer_auth(&token)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        400
-    );
+    let routes = ["api/v1/usage/live", "api/v1/activity"];
+    for route in routes {
+        assert_eq!(status(route).send().await.unwrap().status(), 401);
+        assert_eq!(
+            status(&format!("{route}?scope=other"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
     assert_eq!(status("healthz").send().await.unwrap().status(), 200);
     assert_eq!(status("metrics").send().await.unwrap().status(), 401);
     assert_eq!(
@@ -143,29 +145,31 @@ async fn private_configuration_diagnostics_and_scrape() {
         })
         .await
         .unwrap();
-        let live = activity()
-            .bearer_auth(&token)
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
-        assert_eq!(live.headers()["cache-control"], "no-store");
-        let body = live.text().await.unwrap();
-        assert!(!body.contains("PRIVATE") && !body.contains(&token));
-        let snapshot: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(snapshot["scope"], "process");
-        assert_eq!(
-            snapshot["quality"],
-            if expected == 200 {
-                "readers_up"
-            } else {
-                "partial"
-            }
-        );
-        assert!(snapshot["observed_at"].as_u64().unwrap() > 0);
-        assert_eq!(snapshot["classified_tokens"], serde_json::Value::Null);
-        assert_eq!(snapshot["unclassified_tokens"], serde_json::Value::Null);
+        for route in routes {
+            let live = status(route)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert_eq!(live.headers()["cache-control"], "no-store");
+            let body = live.text().await.unwrap();
+            assert!(!body.contains("PRIVATE") && !body.contains(&token));
+            let snapshot: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(snapshot["scope"], "process");
+            assert_eq!(
+                snapshot["quality"],
+                if expected == 200 {
+                    "readers_up"
+                } else {
+                    "partial"
+                }
+            );
+            assert!(snapshot["observed_at"].as_u64().unwrap() > 0);
+            assert_eq!(snapshot["classified_tokens"], serde_json::Value::Null);
+            assert_eq!(snapshot["unclassified_tokens"], serde_json::Value::Null);
+        }
         let data = status("metrics")
             .bearer_auth(&token)
             .send()
@@ -274,10 +278,12 @@ async fn fixed_scope_report_api_rejects_overrides_and_writes() {
         doc["paths"]["/api/v1/usage/daily"]["get"]["operationId"],
         "dailyUsage"
     );
-    assert_eq!(
-        doc["paths"]["/api/v1/activity"]["get"]["security"][0]["scrapeToken"],
-        serde_json::json!([])
-    );
+    for route in ["/api/v1/usage/live", "/api/v1/activity"] {
+        assert_eq!(
+            doc["paths"][route]["get"]["security"][0]["scrapeToken"],
+            serde_json::json!([])
+        );
+    }
     assert_eq!(
         doc["components"]["schemas"]["Report"]["properties"]["detail"]["maxItems"],
         256

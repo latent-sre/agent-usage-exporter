@@ -3,7 +3,7 @@ const $ = id => document.getElementById(id)
 const root = document.documentElement
 const live = root.dataset.mode === 'live'
 const mode = live ? {
-  endpoint: '/api/v1/activity', title: 'Live activity', credential: 'Scrape token', download: 'Download fresh scrape',
+  endpoint: '/api/v1/usage/live', title: 'Live activity', credential: 'Scrape token', download: 'Download fresh scrape',
   views: {activity: 'Activity', subscriptions: 'Subscriptions', system: 'System'}
 } : {
   endpoint: '/api/v1/usage/daily', title: 'Usage history', credential: 'Report token', download: 'Full report · JSON',
@@ -75,7 +75,7 @@ function render() {
   $('filters').hidden = live || active === 'system'
   if (live) return renderLive()
   const detailAvailable = Array.isArray(data.detail) && !data.detail_truncated
-  const detail = active === 'workloads' && detailAvailable
+  const detail = (active === 'workloads' || active === 'models') && detailAvailable
   $('workloadFilter').hidden = $('projectFilter').hidden = !detail
   const fields = detail ? ['agent', 'model', 'workload', 'project'] : ['agent', 'model']
   const rows = (detail ? data.detail : data.groups).filter(r => selected(r, fields))
@@ -101,6 +101,16 @@ function render() {
   }
   stats([['Tokens', number(tokens)], ['Events', number(events)], ['Unpriced tokens', number(unpriced)],
          ['API estimate', usd(estimate)]])
+  const incomplete = usage.some(u => u.incomplete_events == null) ? null : sum(usage, 'incomplete_events')
+  if (incomplete !== 0 || data.coverage === 'partial' || data.pending > 0) {
+    const issues = []
+    if (incomplete == null) issues.push('Quantity coverage is unknown.')
+    else if (incomplete) issues.push('Missing token classes in ' + number(incomplete) + ' of ' + number(events) +
+      ' selected events. Totals include known quantities only.')
+    if (data.coverage === 'partial') issues.push('Report coverage is partial. See System for exclusions.')
+    if (data.pending > 0) issues.push('Pending deliveries in this report scope · ' + number(data.pending))
+    section('Coverage limits', issues.join(' '))
+  }
   if (!detailAvailable && (active === 'workloads' || active === 'models')) {
     section('Details unavailable', data.detail_truncated
       ? 'Detail limit exceeded. Select a shorter reporting interval at startup.'
@@ -170,21 +180,23 @@ function render() {
       const labels = [r.agent, r.model]
       if (byWorkload) labels.unshift(r.workload ?? 'Unknown')
       const key = labels.join(' / ')
-      const entry = models.get(key) || {labels, events: 0, tokens: 0}
+      const entry = models.get(key) || {labels, events: 0, tokens: 0, incomplete: 0}
+      entry.incomplete = entry.incomplete == null || r.usage.incomplete_events == null
+        ? null : entry.incomplete + r.usage.incomplete_events
       entry.events += r.usage.events
       entry.tokens += r.usage.tokens
       models.set(key, entry)
     }
-    const headers = ['Agent', 'Model', 'Events', 'Tokens', 'Tokens / event']
+    const headers = ['Agent', 'Model', 'Incomplete events', 'Events', 'Known tokens', 'Known tokens / event']
     if (byWorkload) headers.unshift('Workload')
     table(title, headers, [...models.values()].map(v =>
-      [...v.labels, number(v.events), number(v.tokens), number(v.events ? Math.round(v.tokens / v.events) : null)]),
+      [...v.labels, number(v.incomplete), number(v.events), number(v.tokens), number(v.events ? Math.round(v.tokens / v.events) : null)]),
       byWorkload ? 'Compare similar workloads only. Unknown groups lack a workload label. Version attribution is unavailable.' :
         'An event may cover several requests. Compare sample sizes before drawing conclusions.')
   }
   compare('Models', rows, false)
   if (detailAvailable) {
-    compare('Models by workload', data.detail.filter(r => selected(r, fields)), true)
+    compare('Models by workload', rows, true)
   }
 }
 function statement(bill, fullScope) {
@@ -244,6 +256,24 @@ function showBacktest(name, backtest) {
       number(score.false_warnings), number(score.missed_exhaustions), number(score.timed),
       score.timed ? number(score.absolute_error_seconds / score.timed) + ' s' : 'Unknown']), hint)
 }
+// Activity and the recorder are sampled separately. A refresh can straddle
+// a reset or a refill. Keep the scores but do not join conflicting evidence.
+function projectionGap(scope, meter) {
+  if (!meter.projection) return words(meter.withheld)
+  if (data.forecast_recorder_up === false) return 'recorder unavailable'
+  if (data.readers[meter.agent]?.quota_up === false) return 'quota feed unavailable'
+  const reading = data.meters.find(r => r.scope === scope && r.agent === meter.agent &&
+    r.bucket === meter.bucket && r.window === meter.window)
+  if (!reading) return null
+  if (!reading.available || reading.ambiguous) return 'live balance unavailable'
+  if (reading.reset !== meter.reset) return 'live and recorded windows differ'
+  // Forecast percentages are rounded to six decimal places. The recorder
+  // may skip a more recent receipt if its balance has not changed.
+  if (reading.ratio == null || meter.observed_remaining_percent == null ||
+      Math.abs(reading.ratio * 100 - meter.observed_remaining_percent) > 0.000001)
+    return 'live and recorded balances differ'
+  return null
+}
 async function projections() {
   const card = section('Forecasts', 'Recent rate held constant until reset. Rates use percentage points per hour.')
   const message = el('p', 'Checking for private forecast history…')
@@ -264,7 +294,7 @@ async function projections() {
     if (!response.ok) throw Error()
     const {meters, scope, invalid_rows, incomplete_tail} = await response.json()
     if (control.signal.aborted || !card.isConnected) return
-    message.remove()
+    message.hidden = true
     if (invalid_rows || incomplete_tail) card.append(el('p', 'History has gaps. Inspect the recorder.'))
     if (!meters.length) return card.append(el('p', 'Waiting for a first observation.'))
     for (const meter of meters) {
@@ -272,13 +302,15 @@ async function projections() {
       const projection = meter.projection
       const support = number(meter.independent_windows) + ' observed window(s)'
       const label = name + ' · ' + support
-      if (!projection) {
-        section(label, 'Withheld · ' + words(meter.withheld))
+      const gap = projectionGap(scope, meter)
+      if (gap) {
+        section(label, 'Withheld · ' + gap)
         showBacktest(name, meter.backtest)
         continue
       }
       const pace = projection.above_sustainable_rate ? 'Above sustainable pace' : 'Within sustainable pace'
-      const current = number(meter.observed_remaining_percent) + '% at ' + when(meter.observed_at)
+      const current = 'Recorded ' + number(meter.observed_remaining_percent) + '% at ' + when(meter.observed_at) +
+        ' · Reset ' + when(meter.reset)
       const scenarios = (projection.scenarios ?? []).map(scenario => [
         scenario.multiplier === 1 ? 'Recent' : number(scenario.multiplier) + ' × recent',
         formatRate(scenario.points_per_hour),
@@ -296,7 +328,9 @@ async function projections() {
       showBacktest(name, meter.backtest)
     }
   } catch {
-    if (!control.signal.aborted) message.textContent = 'Forecast request failed. Retrying at the next refresh.'
+    if (control.signal.aborted) return
+    message.hidden = false
+    message.textContent = 'Forecast request failed. Retrying at the next refresh.'
   }
 }
 function renderLive() {
@@ -311,6 +345,9 @@ function renderLive() {
          ['Unclassified', number(data.unclassified_tokens)],
          ...(checks.length ? checks : [['Reader checks', 'Unknown']]),
          ['Fresh meters', meters.length ? number(meters.filter(r => r.available).length) : 'Unknown']])
+  if (active !== 'system' && data.quality === 'partial') {
+    section('Partial coverage', 'Check System for reader health and excluded records before using these totals.')
+  }
   if (active === 'activity') {
     table('Since exporter start', ['Agent','Model','Class','Tokens'],
       data.tokens.map(r => [r.agent, r.model, r.kind, number(r.value)]),
@@ -321,7 +358,9 @@ function renderLive() {
     const events = health.filter(([,r]) => r.sessions_started != null || r.turns_completed != null || r.versions?.length)
     if (events.length) table('Session activity', ['Agent','Starts','Completed turns','Observed CLI versions'],
       events.map(([agent,r]) => [agent, number(r.sessions_started), number(r.turns_completed), r.versions?.join(', ') || 'Unknown']),
-      'Counts since startup. A session start cannot establish whether a session is still open.')
+      'Counts since startup. A session start cannot establish whether a session is still open.' +
+      (events.some(([,r]) => r.versions?.length > 1)
+        ? ' Multiple CLI versions were observed for one agent. Totals cannot be split by version.' : ''))
   } else if (active === 'subscriptions') {
     table('Subscription meters',['Scope','Agent','Bucket','Window','Remaining','Observed','Reset'],data.meters.map(r => {
       const balance = r.ambiguous ? 'Ambiguous' : !r.available ? 'Stale or unavailable' :
@@ -332,11 +371,15 @@ function renderLive() {
     projections()
   } else if (active === 'system') {
     const state = value => value == null ? 'Unknown' : value ? 'Up' : 'Down'
-    table('Readers', ['Agent','File reader','Native OTLP','Quota feed','Last file check','Last activity','Recovered tokens'],health.map(([agent,r]) =>
-      [agent, state(r.up), state(r.native_up), state(r.quota_up), when(r.last_success), when(r.last_event), number(r.recovered)]),
+    table('Readers', ['Agent','File reader','Token check','Native OTLP','Quota feed','Last file check','Last activity','Recovered tokens'],health.map(([agent,r]) =>
+      [agent, state(r.up), state(r.tokens_up), state(r.native_up), state(r.quota_up), when(r.last_success), when(r.last_event), number(r.recovered)]),
       'Unknown means no check was reported. An expired balance can have a healthy quota feed.')
     table('Collection gaps', ['Agent','Parse errors','Accounting discrepancies'], health.map(([agent,r]) =>
       [agent, number(r.parse_errors), number(r.discrepancies)]), 'Counts since startup. Check the source before relying on partial totals.')
+    const exclusions = health.flatMap(([agent,r]) =>
+      Object.entries(r.exclusions ?? {}).map(([reason,n]) => [agent, words(reason), number(n)]))
+    if (exclusions.length) table('Excluded records', ['Agent','Reason','Records'], exclusions,
+      'Breakdown of accounting discrepancies since startup. Excluded records can include metadata. Their counts cannot measure lost tokens.')
     if (data.forecast_recorder_up != null) section('Forecast recorder', data.forecast_recorder_up
       ? 'Up' : 'Down · History may be incomplete. Check directory permissions and the recording limit.')
   }
@@ -385,25 +428,40 @@ function denied() {
   lock()
   $('status').textContent = 'Access denied. Check your token.'
 }
+function refreshFailed(message, discard = false) {
+  if (discard || !data) lock()
+  $('status').textContent = (data ? 'Last data may be stale. ' : '') + message
+}
 async function refresh() {
   if (!token || request) return
   const control = new AbortController()
   request = control
+  let replacing = false
+  let failure = 'Could not reach the dashboard API. Check the connection and browser filters.'
   const timer = setTimeout(() => control.abort(), 8000)
   try {
     const result = await read(mode.endpoint, control)
     if (control.signal.aborted) throw Error()
     if (result.status === 401) { denied(); return }
-    if (!result.ok) throw Error()
+    if (!result.ok) {
+      const hint = result.status === 404 ? 'Check the dashboard address and server version.' :
+        result.status === 429 ? 'The service is busy. Try again.' : 'The service could not supply this view. Try again.'
+      refreshFailed('HTTP ' + result.status + '. ' + hint)
+      return
+    }
     const raw = await result.text()
     if (control.signal.aborted) throw Error()
+    failure = 'Invalid response. Check the dashboard address and server version.'
     const fresh = JSON.parse(raw)
+    if (live ? !Array.isArray(fresh.tokens) || !fresh.readers || !Array.isArray(fresh.meters) :
+      !Array.isArray(fresh.groups) || !fresh.total) throw Error()
     if (!live && !Number.isSafeInteger(fresh.total.tokens)) {
       lock()
       $('status').textContent = 'Token count exceeds browser precision. Use the CLI report.'
       return
     }
     const changed = !data || fresh.since !== data.since || fresh.until !== data.until
+    replacing = true
     data = fresh
     if (!live) reportText = raw
     if (changed) resetFilters()
@@ -412,15 +470,13 @@ async function refresh() {
       ? data.scope + ' counters · ' + words(data.quality) + ' · Observed ' + when(data.observed_at)
       : data.scope + ' · ' + data.zone + ' · ' + data.coverage + ' · Read ' + new Date().toLocaleTimeString()
     $('status').textContent = ''
+    render()
     $('login').hidden = true
     $('workspace').hidden = $('lock').hidden = false
-    render()
   } catch {
-    if (token) {
-      $('status').textContent = data ? 'Refresh failed. Last data may be stale. Select Refresh to retry.' :
-        'Service temporarily unavailable. Try again.'
-      $('lock').hidden = false
-    }
+    if (!token) return
+    if (control.signal.aborted) failure = 'The request timed out. Check the connection and retry.'
+    refreshFailed(failure, replacing)
   } finally { clearTimeout(timer); request = null }
 }
 $('mode').textContent = $('title').textContent = mode.title
@@ -437,6 +493,11 @@ $('login').onsubmit = e => {
   if (request) return
   token = $('secret').value
   $('secret').value = ''
+  if (!/^[!-~]{32,128}$/.test(token)) {
+    lock()
+    $('status').textContent = 'Use 32 to 128 visible ASCII characters without spaces.'
+    return
+  }
   refresh()
 }
 $('lock').onclick = lock

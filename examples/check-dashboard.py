@@ -13,7 +13,7 @@ from playwright.sync_api import sync_playwright
 
 
 @contextmanager
-def opened(page, binary, root, command):
+def opened(page, binary, root, command, *, check_login=False):
     token = secrets.token_hex(32)
     auth = root / "auth"
     auth.touch(mode=0o600)
@@ -24,6 +24,8 @@ def opened(page, binary, root, command):
             address = urlsplit(server.stdout.readline().strip())
             assert address.hostname == "127.0.0.1"
             page.goto("http://" + address.netloc + "/")
+            if check_login:
+                verify_login(page, token)
             page.locator("#secret").fill(token)
             page.keyboard.press("Enter")
             page.locator("#workspace").wait_for()
@@ -33,6 +35,36 @@ def opened(page, binary, root, command):
         finally:
             server.terminate()
             server.wait(timeout=5)
+
+
+def verify_login(page, token):
+    # EasyPrivacy 202612180456 blocks the old first-party XHR path.
+    # Keep that policy active while testing the new client.
+    page.route("**/api/v1/activity", lambda r: r.abort("blockedbyclient"))
+    endpoint = "**/api/v1/usage/live"
+
+    def attempt(value, message):
+        page.locator("#secret").fill(value)
+        page.keyboard.press("Enter")
+        page.locator("#status").filter(has_text=message).wait_for(timeout=3000)
+        assert not page.locator("#secret").input_value()
+        assert not page.locator("#workspace").is_visible()
+        assert not page.locator("#lock").is_visible()
+        assert token not in page.locator("body").text_content()
+
+    attempt("x" * 64, "Access denied")
+    attempt("x" * 32 + "\u200b", "visible ASCII")
+    page.route(endpoint, lambda r: r.abort("blockedbyclient"), times=1)
+    attempt(token, "Could not reach")
+    # Valid JSON with missing required fields also stays locked.
+    page.route(endpoint, lambda r: r.fulfill(json=dict(readers={}, meters=[], tokens=[])), times=1)
+    attempt(token, "Invalid response")
+    page.route(endpoint, lambda r: r.fulfill(status=503, body="PRIVATE"), times=1)
+    attempt(token, "HTTP 503")
+    assert "PRIVATE" not in page.locator("#status").text_content()
+    page.route(endpoint, lambda r: r.fulfill(status=200, body="<html>PRIVATE</html>"), times=1)
+    attempt(token, "Invalid response")
+    assert "PRIVATE" not in page.locator("#status").text_content()
 
 
 def verify(page, binary, root, live):
@@ -47,7 +79,7 @@ def verify(page, binary, root, live):
                   "--workloads", "--account", "demo", "--key-file", "demo.key", "--prices", "prices.toml"]
         command = ["api", "--token-file", "auth", *period]
         cli = json.loads(subprocess.check_output([binary, "report", "--daily", *period], cwd=root))
-    with opened(page, binary, root, command):
+    with opened(page, binary, root, command, check_login=live):
         if live:
             assert page.locator(".stat b").all_text_contents()[:2] == ["Unknown", "Unknown"]
             assert "process counters" in page.locator("#scope").text_content()
@@ -101,6 +133,13 @@ def verify(page, binary, root, live):
             page.get_by_role("button", name="Models", exact=True).click()
             comparison = page.get_by_role("table", name="Models by workload")
             assert "interactive" in comparison.text_content()
+            assert "31 of 32 selected events" in page.locator("#content").text_content()
+            assert "Version attribution is unavailable" in page.locator("#content").text_content()
+            page.locator("#workload").select_option("interactive")
+            assert comparison.locator("tbody tr").count() == 1
+            assert page.locator(".stat b").first.text_content() == "31"
+            assert "1 of 1 selected events" in page.locator("#content").text_content()
+            page.locator("#reset").click()
             page.locator("#agent").select_option("agy")
             assert comparison.locator("tbody tr").count() == 1
             assert comparison.locator("td").all_text_contents()[-3:] == ["1", "31", "31"]
@@ -187,9 +226,12 @@ def verify_calendar(page, binary, root):
 
 
 def verify_codex_activity(page, binary, root):
-    source = root / "session"
+    (root / "clients").mkdir()
+    source = root / "clients/session.jsonl"
     source.write_text("")
-    args = ["serve", "--scrape-token-file", "auth", "--codex", "session"]
+    other = root / "clients/other.jsonl"
+    other.write_text("")
+    args = ["serve", "--scrape-token-file", "auth", "--codex-root", "clients"]
     with opened(page, binary, root, args):
         page.locator("#scope").filter(has_text="readers up").wait_for(timeout=12000)
         stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -211,9 +253,23 @@ def verify_codex_activity(page, binary, root):
         assert route.locator("td").all_text_contents() == ["codex", "gpt-5", "openai", "output", "80"]
         events = page.get_by_role("table", name="Session activity")
         assert events.locator("td").all_text_contents() == ["codex", "1", "1", "0.177.3"]
+        assert "context occupancy" in page.locator("#content").text_content()
+        # A second version and an excluded counter must not erase the original observation.
+        with other.open("a") as out:
+            start = dict(type="session_meta", timestamp=stamp,
+                         payload=dict(id="PRIVATE2", cli_version="0.179.0"))
+            for row in [start, rows[1], rows[3], rows[2]]:
+                print(json.dumps(row), file=out)
+        page.locator("#scope").filter(has_text="partial").wait_for(timeout=12000)
+        versions = events.locator("td").last.text_content()
+        assert set(versions.split(", ")) == {"0.177.3", "0.179.0"}
+        assert "Multiple CLI versions" in page.locator("#content").text_content()
         page.get_by_role("button", name="System").click()
         gaps = page.get_by_role("table", name="Collection gaps")
-        assert gaps.locator("td").all_text_contents() == ["codex", "0", "0"]
+        assert gaps.locator("td").all_text_contents() == ["codex", "0", "1"]
+        reasons = page.get_by_role("table", name="Excluded records")
+        assert reasons.locator("td").all_text_contents() == ["codex", "counter regression", "1"]
+        assert "PRIVATE" not in page.locator("#content").text_content()
 
 
 def verify_reader_summary(page, binary, root):
@@ -221,8 +277,15 @@ def verify_reader_summary(page, binary, root):
     reset = (now + datetime.timedelta(hours=1)).isoformat()
     usage = {key: dict(status="ok", percent=30, resetsAt=reset)
              for key in ("rolling", "weekly", "monthly")}
-    subprocess.run([binary, "opencode-quota", "--directory", "go", "--observed-at", now.isoformat()],
-                   input=json.dumps({"usage": usage}), text=True, cwd=root, check=True)
+
+    def capture(at, used, deadline):
+        usage["rolling"].update(percent=used, resetsAt=deadline)
+        subprocess.run([binary, "opencode-quota", "--directory", "go", "--observed-at", at.isoformat()],
+                       input=json.dumps({"usage": usage}), text=True, cwd=root, check=True)
+
+    # The rolling deadline has elapsed. Other readings are still inside their TTL.
+    capture(now - datetime.timedelta(minutes=2), 95,
+            (now - datetime.timedelta(minutes=1)).isoformat())
     args = ["serve", "--scrape-token-file", "auth", "--opencode-quota-dir"]
 
     def summary():
@@ -236,6 +299,19 @@ def verify_reader_summary(page, binary, root):
         page.get_by_role("button", name="System").click()
         recorder = page.locator("article").filter(has_text="Forecast recorder")
         assert recorder.locator("p").text_content() == "Up"
+        page.get_by_role("button", name="Subscriptions").click()
+        meters = page.get_by_role("table", name="Subscription meters")
+        rolling = meters.locator("tbody tr").filter(has_text="go_rolling")
+        weekly = meters.locator("tbody tr").filter(has_text="go_weekly")
+        rolling.get_by_text("Stale or unavailable").wait_for(timeout=12000)
+        assert weekly.locator("td").nth(4).text_content() == "70%"
+        assert summary()["Quota feeds up"] == "1 / 1"
+        page.get_by_text("Withheld · stale", exact=False).first.wait_for(timeout=12000)
+        capture(now, 7, reset)
+        rolling.get_by_text("93%").wait_for(timeout=12000)
+        assert weekly.locator("td").nth(4).text_content() == "70%"
+        page.get_by_text("go_rolling / five_hour · 2 observed window(s)", exact=False).wait_for(timeout=12000)
+        assert not rolling.get_by_text("5%", exact=True).count()
     (root / "source").write_text("")
     with opened(page, binary, root, [*args, "absent", "--claude", "source"]):
         page.locator("#scope").filter(has_text="partial").wait_for(timeout=12000)
@@ -378,6 +454,24 @@ def verify_forecasts(page, binary, root):
             content = page.locator("#content").text_content()
             assert "balance increased · 1" in content
             assert ("Withheld · stale" if withheld else "Above sustainable pace") in content
+            if not withheld:
+                # Feed and forecast refresh independently. A new reset observed
+                # by the feed cannot be paired with the previous projection.
+                newer = dict(agent="codex", bucket="primary", scope="local", window="weekly",
+                             observed_at=now, available=True, ratio=.95)
+
+                def refresh(route):
+                    current = route.fetch().json()
+                    route.fulfill(json=dict(current, meters=[newer]))
+
+                for reason, deadline in [("windows", now + 604800), ("balances", now + 7200)]:
+                    newer["reset"] = deadline
+                    page.route("**/api/v1/usage/live", refresh, times=1)
+                    page.locator("#refresh").click()
+                    page.get_by_text("95%", exact=True).wait_for(timeout=3000)
+                    page.get_by_text(f"Withheld · live and recorded {reason} differ").wait_for(timeout=3000)
+                    assert "Above sustainable pace" not in page.locator("#content").text_content()
+                    assert score.is_visible()
 
 
 if __name__ == "__main__":

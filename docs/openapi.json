@@ -33,12 +33,26 @@
         }
       }
     },
+    "/api/v1/usage/live": {
+      "servers": [{"url": "http://127.0.0.1:9108"}],
+      "get": {
+        "operationId": "liveUsage",
+        "security": [{"scrapeToken": []}],
+        "description": "Only on the live dashboard listener. Selected process counters, reader health and quota from the local metrics registry. No query parameters.",
+        "responses": {
+          "200": {"description": "Current observations", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Activity"}}}},
+          "400": {"description": "Query parameter supplied"},
+          "401": {"description": "Missing or incorrect scrape token"},
+          "503": {"description": "Snapshot exceeds 512 KiB or cannot be represented safely"}
+        }
+      }
+    },
     "/api/v1/activity": {
       "servers": [{"url": "http://127.0.0.1:9108"}],
       "get": {
         "operationId": "liveActivity",
         "security": [{"scrapeToken": []}],
-        "description": "Only on the live dashboard listener. Selected process counters, reader health and quota from the local metrics registry. No query parameters.",
+        "description": "Compatibility alias for /api/v1/usage/live with the same authentication, bounds and response.",
         "responses": {
           "200": {"description": "Current observations", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Activity"}}}},
           "400": {"description": "Query parameter supplied"},
@@ -197,6 +211,8 @@
           "readers": {"type": "object", "description": "By agent", "additionalProperties": {
             "type": "object", "properties": {
               "up": {"type": ["boolean","null"], "description": "File or SQLite reader check"},
+              "tokens_up": {"type": ["boolean","null"], "description": "Token reader check, null when disabled or pending"},
+              "exclusions": {"type": "object", "description": "Observed accounting discrepancy counts by bounded reason since process start. Empty until observed.", "additionalProperties": {"type":"integer","minimum":0}},
               "native_up": {"type": ["boolean","null"], "description": "Both native OTLP and token checks passed, false if either failed, null before validation or when disabled"},
               "quota_up": {"type": ["boolean","null"]},
               "parse_errors": {"type": ["integer","null"], "minimum": 0},

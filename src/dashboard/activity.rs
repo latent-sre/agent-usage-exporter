@@ -7,12 +7,14 @@ use std::collections::BTreeMap;
 #[derive(Default, Serialize)]
 struct Reader {
     up: Option<bool>,
+    tokens_up: Option<bool>,
     native_up: Option<bool>,
     quota_up: Option<bool>,
     #[serde(skip)]
     checks: Checks,
     parse_errors: Option<u64>,
     discrepancies: Option<u64>,
+    exclusions: BTreeMap<String, u64>,
     sessions_started: Option<u64>,
     turns_completed: Option<u64>,
     versions: Vec<String>,
@@ -27,27 +29,30 @@ struct Checks {
     file_registered: bool,
     tokens_enabled: Option<bool>,
     native_enabled: Option<bool>,
-    tokens_up: Option<bool>,
     transport_up: Option<bool>,
 }
 
-impl Checks {
+impl Reader {
     fn native_status(&self) -> Option<bool> {
-        match (self.native_enabled, self.transport_up, self.tokens_up) {
+        match (
+            self.checks.native_enabled,
+            self.checks.transport_up,
+            self.tokens_up,
+        ) {
             (Some(true), Some(false), _) | (Some(true), _, Some(false)) => Some(false),
             (Some(true), Some(true), Some(true)) => Some(true),
             _ => None,
         }
     }
 
-    fn pending(&self, file_up: Option<bool>, quota_up: Option<bool>) -> bool {
-        if self.file_registered && file_up.is_none() {
+    fn pending(&self) -> bool {
+        if self.checks.file_registered && self.up.is_none() {
             return true;
         }
-        if self.native_enabled == Some(true) {
-            return self.native_status().is_none();
+        if self.checks.native_enabled == Some(true) {
+            return self.native_up.is_none();
         }
-        file_up.is_none() && !(self.tokens_enabled == Some(false) && quota_up.is_some())
+        self.up.is_none() && !(self.checks.tokens_enabled == Some(false) && self.quota_up.is_some())
     }
 }
 
@@ -172,9 +177,7 @@ pub(super) fn snapshot(registry: &Registry) -> Option<String> {
                         ("ai_collector_feature_enabled", Some("native_otlp")) => {
                             reader.checks.native_enabled = status
                         }
-                        ("ai_collector_feature_up", Some("tokens")) => {
-                            reader.checks.tokens_up = status
-                        }
+                        ("ai_collector_feature_up", Some("tokens")) => reader.tokens_up = status,
                         ("ai_collector_feature_up", Some("native_otlp")) => {
                             reader.checks.transport_up = status
                         }
@@ -209,6 +212,16 @@ pub(super) fn snapshot(registry: &Registry) -> Option<String> {
                         &mut readers.entry(agent).or_default().parse_errors,
                         integer(n)?,
                     )?;
+                    gaps |= n > 0.;
+                }
+                "ai_collector_accounting_exclusions_total" => {
+                    // The bounded reason counters break down discrepancies. Do
+                    // not add them to that total or infer missing token volume.
+                    readers
+                        .entry(agent)
+                        .or_default()
+                        .exclusions
+                        .insert(label("reason")?.to_owned(), integer(n)?);
                     gaps |= n > 0.;
                 }
                 "ai_collector_accounting_discrepancies_total" => {
@@ -270,9 +283,15 @@ pub(super) fn snapshot(registry: &Registry) -> Option<String> {
         .collect();
     let mut pending = readers.is_empty();
     for reader in readers.values_mut() {
-        reader.native_up = reader.checks.native_status();
-        pending |= reader.checks.pending(reader.up, reader.quota_up);
-        gaps |= [reader.up, reader.native_up, reader.quota_up].contains(&Some(false));
+        reader.native_up = reader.native_status();
+        pending |= reader.pending();
+        gaps |= [
+            reader.up,
+            reader.tokens_up,
+            reader.native_up,
+            reader.quota_up,
+        ]
+        .contains(&Some(false));
     }
     let quality = if gaps {
         "partial"
@@ -330,6 +349,26 @@ mod tests {
         assert_eq!(quality(), "readers_up");
         metrics.feature(agent, "tokens", false);
         assert_eq!(quality(), "partial");
+    }
+
+    #[test]
+    fn failed_token_check_is_visible_even_if_the_file_is_readable() {
+        let registry = Registry::new();
+        let up = GaugeVec::new(Opts::new("ai_collector_up", "test"), &["agent"]).unwrap();
+        up.with_label_values(&["claude"]).set(1.);
+        let check = GaugeVec::new(
+            Opts::new("ai_collector_feature_up", "test"),
+            &["agent", "feature"],
+        )
+        .unwrap();
+        check.with_label_values(&["claude", "tokens"]).set(0.);
+        registry.register(Box::new(up)).unwrap();
+        registry.register(Box::new(check)).unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(&snapshot(&registry).unwrap()).unwrap();
+        assert_eq!(result["quality"], "partial");
+        assert_eq!(result["readers"]["claude"]["up"], true);
+        assert_eq!(result["readers"]["claude"]["tokens_up"], false);
     }
 
     #[test]
