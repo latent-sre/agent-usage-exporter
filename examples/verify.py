@@ -362,21 +362,44 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
     origin = time.time_ns()
     if args.native:
         native(False)
-    with sources[1].open("a") as out:
-        print(json.dumps(dict(type="session_meta", timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                              payload=dict(id="demo", cli_version="0.177.3",
-                                           model_provider="openai" if args.opencode else None))), file=out)
-        print(json.dumps(dict(type="turn_context", payload=dict(model="gpt-5"))), file=out)
-        print(json.dumps(fixture(0, 120)[1]), file=out)
-        if args.check_activity:
-            completed = dict(type="event_msg", timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                             payload=dict(type="task_complete", turn_id="demo"))
-            for _ in range(2):
-                print(json.dumps(completed), file=out)
+    if args.codex_spawn:
+        # The copied parent has a different route, model and cumulative
+        # count. Only the child's first complete response earns 80 tokens.
+        stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        source = dict(subagent=dict(thread_spawn=dict(parent_thread_id="parent")))
+        own = dict(input_tokens=0, cached_input_tokens=0, cache_write_input_tokens=0,
+                   output_tokens=80, reasoning_output_tokens=0, total_tokens=80)
+        with sources[1].open("a") as out:
+            for n, (kind, payload) in enumerate([
+                ("session_meta", dict(id="child", session_id="parent", parent_thread_id="parent",
+                                      history_mode="paginated", model_provider="openai",
+                                      forked_from_id="parent", source=source, cli_version="0.179.0",
+                                      subagent_history_start_ordinal=4)),
+                ("session_meta", dict(id="parent", session_id="parent", history_mode="paginated",
+                                      model_provider="openrouter")),
+                ("turn_context", dict(model="PRIVATE-parent")),
+                ("event_msg", fixture(0, 120)[1]["payload"]),
+                ("turn_context", dict(model="gpt-5")),
+                ("event_msg", dict(type="token_count", info=dict(total_token_usage=own, last_token_usage=own))),
+                ("event_msg", dict(type="task_complete", turn_id="child-turn")),
+            ]):
+                print(json.dumps(dict(type=kind, timestamp=stamp, ordinal=n, payload=payload)), file=out)
+    else:
+        with sources[1].open("a") as out:
+            print(json.dumps(dict(type="session_meta", timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                                  payload=dict(id="demo", cli_version="0.177.3",
+                                               model_provider="openai" if args.opencode else None))), file=out)
+            print(json.dumps(dict(type="turn_context", payload=dict(model="gpt-5"))), file=out)
+            print(json.dumps(fixture(0, 120)[1]), file=out)
+            if args.check_activity:
+                completed = dict(type="event_msg", timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                                 payload=dict(type="task_complete", turn_id="demo"))
+                for _ in range(2):
+                    print(json.dumps(completed), file=out)
     # Warm up a previously absent Codex series, then measure the next 80.
-    if args.opencode:
+    if args.opencode and not args.codex_spawn:
         append(fixture(0, 200))
-    elif not codex_native:
+    elif not args.opencode and not codex_native:
         append(fixture(0, 121))
     dashboard = wait(lambda: json.loads(read(ui + "/api/dashboards/uid/agent-live"))["dashboard"],
                      "provisioned dashboard")
@@ -502,8 +525,8 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
             assert {(r["agent"], r["model"], r["provider"], r["kind"]): r["value"]
                     for r in view["provider_tokens"]} == routes
             assert view["readers"]["opencode"]["quota_up"] is True
-            assert "0.177.3" in view["readers"]["codex"]["versions"]
-            assert view["readers"]["codex"]["sessions_started"] == 1
+            assert ("0.179.0" if args.codex_spawn else "0.177.3") in view["readers"]["codex"]["versions"]
+            assert view["readers"]["codex"]["sessions_started"] == (0 if args.codex_spawn else 1)
             assert view["readers"]["codex"]["turns_completed"] == 1
             print("Authenticated dashboard matched the provider breakdown with 2240 classified.", flush=True)
         # Import the same active WAL twice, then force fresh observations at
@@ -910,6 +933,8 @@ if __name__ == "__main__":
                         help="also replay the OpenCode fixture into disposable PostgreSQL and hybrid stores")
     parser.add_argument("--opencode", action="store_true",
                         help="exercise two OpenCode providers with the same model alongside Codex")
+    parser.add_argument("--codex-spawn", action="store_true",
+                        help="test the materialized Codex subagent instead of a standalone session")
     parser.add_argument("--check-activity", action="store_true",
                         help="also require the post-RC1 OpenCode provider and reader dashboard fields")
     parser.add_argument("--recovery", action="store_true",
@@ -917,6 +942,8 @@ if __name__ == "__main__":
     parser.add_argument("--upgrade-from", type=Path,
                         help="start recovery test with a previous executable before switching to --binary")
     args = parser.parse_args()
+    if args.codex_spawn and (not args.opencode or args.upgrade_from):
+        parser.error("--codex-spawn requires --opencode and a single build with subagent support")
     if args.check_activity and (not args.opencode or args.upgrade_from):
         parser.error("--check-activity requires --opencode with a single post-RC1 build")
     if args.opencode and (args.native or args.headless or args.hold):

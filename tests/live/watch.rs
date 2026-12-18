@@ -488,3 +488,57 @@ async fn truncated_codex_header_withdraws_ownership_before_next_quota_and_restar
             .await,
     );
 }
+
+#[tokio::test]
+async fn materialized_subagent_ignores_parent_quota_and_counts_the_child_once() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("child");
+    let args = ["--codex", "child", "--codex-quota"];
+    let stamp = OffsetDateTime::now_utc();
+    let mut rows = codex::spawn(&stamp.format(&Rfc3339).unwrap());
+    let parent: serde_json::Value = serde_json::from_str(&limits(
+        stamp.unix_timestamp(),
+        "codex",
+        80,
+        90,
+        stamp.unix_timestamp() + 900,
+    ))
+    .unwrap();
+    rows[3]["payload"]["rate_limits"] = parent["payload"]["rate_limits"].clone();
+    fs::write(&file, format!("{}\n{}\n", rows[0], rows[1])).unwrap();
+    let server = Server::start(dir.path(), &args);
+    server
+        .expect(&[r#"ai_collector_records_processed_total{agent="codex"} 2"#])
+        .await;
+    drop(server);
+    let server = Server::start(dir.path(), &args);
+    server
+        .expect(&[r#"ai_collector_up{agent="codex"} 1"#])
+        .await;
+    let fresh = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+    for row in &mut rows[5..] {
+        row["timestamp"] = serde_json::json!(fresh);
+    }
+    for row in &rows[2..] {
+        append(&file, &format!("{row}\n"));
+    }
+    let total = r#"ai_reported_tokens_total{agent="codex",model="unknown"} 93"#;
+    let body = server
+        .expect(&[
+            total,
+            r#"ai_collector_accounting_discrepancies_total{agent="codex"} 0"#,
+        ])
+        .await;
+    assert!(!body.contains("ai_quota_remaining_ratio{"));
+    assert!(!body.contains("openrouter"));
+    let own = limits(
+        stamp.unix_timestamp(),
+        "codex",
+        25,
+        40,
+        stamp.unix_timestamp() + 900,
+    )
+    .replacen('{', r#"{"ordinal":7,"#, 1);
+    append(&file, &own);
+    server.expect(&[total,r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.75"#]).await;
+}

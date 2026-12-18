@@ -719,3 +719,196 @@ async fn shared_statement_boundaries() {
     reopened_step(uri).await;
     dated_exclusions(uri).await;
 }
+
+fn claude_fragment(stamp: &str, n: u32) -> String {
+    let mut event: Value = serde_json::from_str(&row("one-message", stamp, n)).unwrap();
+    event["message"]["usage"]["cache_creation_input_tokens"] = json!(0);
+    format!("{event}\n")
+}
+
+fn correct_fragment(root: &Path, store: &[&str]) -> Value {
+    let explanation = run(root, store, &["explain"]);
+    let id = explanation["sample"][0]["event"].as_str().unwrap();
+    run(
+        root,
+        store,
+        &[
+            "correct",
+            "--event",
+            id,
+            "--revision",
+            "1",
+            "--output",
+            "90",
+            "--apply",
+        ],
+    )
+}
+
+#[test]
+fn claude_fragments_count_once_and_preserve_both_sides_of_a_boundary() {
+    let before = "2026-02-28T23:59:59Z";
+    let after = "2026-03-01T00:00:03Z";
+    for stamps in [[before, after], [after, before]] {
+        for correct_first in [false, true] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path();
+            setup(root);
+            let ingest = |i: usize| {
+                let name = format!("fragment{i}");
+                fs::write(root.join(&name), claude_fragment(stamps[i], 80)).unwrap();
+                run(root, SCOPE, &["import", "--claude", &name])
+            };
+            assert_eq!(ingest(0)["accepted"], 1);
+            if correct_first {
+                correct_fragment(root, SCOPE);
+            }
+            let next = ingest(1);
+            assert_eq!(next["conflicts"], 0, "{next}");
+            assert_eq!(ingest(1)["rows"], 0);
+            if !correct_first {
+                correct_fragment(root, SCOPE);
+            }
+            assert_eq!(run(root, SCOPE, &["verify"])["tokens"], 1090);
+            let full = run(root, &[SCOPE, PERIOD].concat(), &["report"]);
+            assert_eq!(full["total"]["events"], 1);
+            assert_eq!(full["total"]["tokens"], 1090);
+            let bill = &full["financial"];
+            assert_eq!(bill["uncertain_intervals"], 1, "{full}");
+            assert!(bill["estimate_minus_net_nano_usd"].is_null());
+            assert_eq!(bill["difference_min_nano_usd"], -20_000_000_000i64);
+            assert_eq!(bill["difference_max_nano_usd"], -19_997_725_000i64);
+            assert_eq!(
+                run(root, SCOPE, &["report", "--until", "2026-03-01"])["total"]["tokens"],
+                0
+            );
+        }
+    }
+}
+
+#[test]
+fn claude_fragments_require_agreement_and_consistent_pricing() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup(root);
+    let lines = [
+        claude_fragment("2026-03-08T05:59:59Z", 80),
+        claude_fragment("2026-03-08T06:00:01Z", 80),
+        claude_fragment(START, 80),
+    ]
+    .concat();
+    fs::write(root.join("first"), lines).unwrap();
+    let import = run(root, SCOPE, &["import", "--claude", "first"]);
+    assert_eq!(import["accepted"], 1);
+    assert_eq!(import["repeats"], 2);
+    assert_eq!(run(root, SCOPE, &["verify"])["tokens"], 1080);
+    assert_eq!(
+        report(root)["estimate_minus_net_nano_usd"],
+        -19_997_850_000i64
+    );
+    let rates = include_str!("../../examples/prices.toml").replace("from = 0", "from = 1772949600");
+    private(root, "rates", &rates);
+    let bill = report(root);
+    assert!(bill["estimate_minus_net_nano_usd"].is_null(), "{bill}");
+    assert_eq!(bill["comparison_gaps"], json!(["unpriced_interval"]));
+    fs::write(
+        root.join("change"),
+        claude_fragment("2026-03-08T06:00:02Z", 81),
+    )
+    .unwrap();
+    assert_eq!(
+        run(root, SCOPE, &["import", "--claude", "change"])["conflicts"],
+        1
+    );
+    assert_eq!(run(root, SCOPE, &["verify"])["tokens"], 0);
+}
+
+#[test]
+fn claude_fragments_do_not_infer_a_time_or_ignore_a_model_change() {
+    for other in [
+        claude_fragment(START, 80).replace(&format!(r#""timestamp":"{START}","#), ""),
+        claude_fragment("2026-03-08T06:01:00Z", 80).replace("demo", "different"),
+    ] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("fragments"), claude_fragment(START, 80) + &other).unwrap();
+        assert_eq!(
+            run(root, SCOPE, &["import", "--claude", "fragments"])["conflicts"],
+            1
+        );
+        assert_eq!(run(root, SCOPE, &["verify"])["tokens"], 0);
+    }
+}
+
+#[test]
+#[ignore = "requires AUE_TEST_POSTGRES_FILE pointing to a disposable PostgreSQL database"]
+fn claude_fragments_keep_the_later_date_across_replicas() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    for sync_first in [false, true] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fixture(root);
+        let remote = [
+            "--postgres-file",
+            &uri,
+            "--account",
+            "demo",
+            "--key-file",
+            "key",
+            "--installation",
+            "a",
+        ];
+        let mut local = remote.to_vec();
+        local[7] = "b";
+        local.push("--hybrid");
+        fs::write(
+            root.join("early"),
+            claude_fragment("2026-02-28T23:59:59Z", 80),
+        )
+        .unwrap();
+        fs::write(root.join("late"), claude_fragment(START, 80)).unwrap();
+        run(root, &local, &["import", "--claude", "early"]);
+        correct_fragment(root, &local);
+        let sync = || run(root, &local, &["sync", "--batch-size", "1"]);
+        let import = || run(root, &remote, &["import", "--claude", "late"]);
+        if sync_first {
+            sync();
+            import();
+        } else {
+            import();
+            sync();
+        }
+        assert_eq!(sync()["acknowledged"], 0);
+        assert_eq!(run(root, &remote, &["verify"])["tokens"], 1090);
+        assert_eq!(
+            run(root, &remote, &["report", "--since", "2026-03-01"])["total"]["tokens"],
+            1090
+        );
+        assert_eq!(
+            run(root, &remote, &["report", "--until", "2026-03-01"])["total"]["tokens"],
+            0
+        );
+    }
+}
+
+#[test]
+fn correcting_a_disputed_claude_quantity_does_not_resolve_the_date() {
+    let first = claude_fragment("2026-02-28T23:59:59Z", 80);
+    let second = claude_fragment("2026-03-01T00:00:03Z", 81);
+    for lines in [format!("{first}{second}"), format!("{second}{first}")] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        setup(root);
+        fs::write(root.join("both"), lines).unwrap();
+        assert_eq!(
+            run(root, SCOPE, &["import", "--claude", "both"])["conflicts"],
+            1
+        );
+        let output = correct_fragment(root, SCOPE);
+        assert_eq!(run(root, SCOPE, &["verify"])["tokens"], 1090);
+        let bill = report(root);
+        assert_eq!(bill["uncertain_intervals"], 1);
+        assert!(bill["estimate_minus_net_nano_usd"].is_null());
+        assert_eq!(output["at"], 1772323203);
+    }
+}

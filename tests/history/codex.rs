@@ -1385,3 +1385,121 @@ fn sparse_subtotals_cannot_outgrow_total_or_move_the_baseline() {
         assert_eq!(run(root, &[], &["verify"])["tokens"], 10);
     }
 }
+
+#[test]
+fn materialized_subagent_keeps_only_child_usage_across_checkpoints_and_copies() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let rows = fixture::spawn("2026-01-01T00:00:01Z");
+    let path = root.join("child");
+    let mut body = String::new();
+    for (i, r) in rows.iter().enumerate() {
+        body += &format!("{r}\n");
+        fs::write(&path, &body).unwrap();
+        let import = run(root, &[], &["import", "--codex", "child"]);
+        assert_eq!(import["ambiguous"], 0, "row {i}: {import}");
+        assert_eq!(import["accepted"], u64::from(i >= 5), "row {i}: {import}");
+    }
+    fs::copy(&path, root.join("copy")).unwrap();
+    let second = run(root, &[], &["import", "--codex", "copy"]);
+    assert_eq!(second["accepted"], 0);
+    assert_eq!(run(root, &[], &["verify"])["tokens"], 93);
+    let report = run(root, &[], &["report"]);
+    assert_eq!(report["coverage"], "selected_inputs", "{report}");
+    assert_eq!(report["total"]["events"], 2);
+}
+
+#[test]
+fn materialized_subagent_requires_consistent_lineage() {
+    for case in [
+        "wrong_parent",
+        "wrong_session",
+        "wrong_spawn",
+        "wrong_embedded",
+        "missing",
+        "late",
+        "attached",
+        "base",
+        "fork_end",
+        "outside",
+        "no_start",
+        "no_parent",
+        "changed_header",
+    ] {
+        let tmp = tempdir().unwrap();
+        let mut rows = fixture::spawn("2026-01-01T00:00:01Z");
+        match case {
+            "wrong_parent" => rows[0]["payload"]["parent_thread_id"] = json!("other"),
+            "wrong_session" => rows[0]["payload"]["session_id"] = json!("other"),
+            "wrong_spawn" => {
+                rows[0]["payload"]["source"]["subagent"]["thread_spawn"]["parent_thread_id"] =
+                    json!("other")
+            }
+            "wrong_embedded" => rows[1]["payload"]["id"] = json!("other"),
+            "missing" => {
+                rows.remove(1);
+            }
+            "late" => rows[1]["ordinal"] = json!(2),
+            "attached" => rows[0]["payload"]["attached_thread"] = json!(true),
+            "base" => {
+                rows[0]["payload"]["history_base"] =
+                    json!({"thread_id":"parent","end_ordinal_exclusive":1})
+            }
+            "fork_end" => rows[0]["payload"]["forked_from_ordinal_exclusive"] = json!(2),
+            "outside" => rows[0]["payload"]["subagent_history_start_ordinal"] = json!(1),
+            "no_start" => rows[0]["payload"]["subagent_history_start_ordinal"] = Value::Null,
+            "no_parent" => rows[0]["payload"]["parent_thread_id"] = Value::Null,
+            _ => rows.insert(5, rows[1].clone()),
+        }
+        fs::write(
+            tmp.path().join("child"),
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let import = run(tmp.path(), &[], &["import", "--codex", "child"]);
+        assert_eq!(import["accepted"], 0, "{case}: {import}");
+        assert!(
+            import["ambiguous"].as_u64().unwrap() > 0,
+            "{case}: {import}"
+        );
+    }
+}
+
+#[test]
+fn independent_thread_spawn_needs_parent_agreement_to_credit_first_response() {
+    for (variant, total) in [
+        ("matched", 93),
+        ("missing", 13),
+        ("unrelated", 13),
+        ("missing_last", 13),
+    ] {
+        let root = tempdir().unwrap();
+        let rows = fixture::spawn("2026-01-01T00:00:01Z");
+        let mut header = rows[0].clone();
+        let child = header["payload"].as_object_mut().unwrap();
+        child.remove("subagent_history_start_ordinal");
+        child.remove("forked_from_id");
+        let mut first = rows[5].clone();
+        match variant {
+            "missing" => {
+                child.remove("source");
+            }
+            "unrelated" => {
+                child.insert("parent_thread_id".into(), json!("unrelated"));
+            }
+            "missing_last" => first["payload"]["info"]["last_token_usage"] = Value::Null,
+            _ => {}
+        }
+        fs::write(
+            root.path().join("child"),
+            format!("{header}\n{first}\n{}\n", rows[6]),
+        )
+        .unwrap();
+        run(root.path(), &[], &["import", "--codex", "child"]);
+        assert_eq!(
+            run(root.path(), &[], &["verify"])["tokens"],
+            total,
+            "{variant}"
+        );
+    }
+}

@@ -17,7 +17,17 @@ pub(super) struct Manifest {
     digest: String,
 }
 type Revision = (String, i64, String, String);
-type ProjectedRevision = (String, i64, String, String, i64, String, i64, i64);
+type ProjectedRevision = (
+    String,
+    i64,
+    String,
+    String,
+    i64,
+    String,
+    i64,
+    i64,
+    Option<String>,
+);
 
 async fn snapshot(store: &mut Store, shared: bool) -> Result<Transaction<'_, Any>> {
     let mut tx = store.db.begin().await?;
@@ -41,7 +51,9 @@ async fn page(
     after: &(String, i64, String),
 ) -> Result<Vec<ProjectedRevision>> {
     Ok(sqlx::query_as("SELECT r.event_id,r.revision,r.digest,r.payload,
-          COALESCE(e.revision,0),COALESCE(e.digest,''),COALESCE(e.conflicted,-1),COALESCE(e.deleted,-1)
+          COALESCE(e.revision,0),COALESCE(e.digest,''),COALESCE(e.conflicted,-1),COALESCE(e.deleted,-1),
+          CASE WHEN r.revision=e.revision AND r.digest<>e.digest AND e.conflicted=0 AND e.deleted=0
+               THEN e.payload END
         FROM aue_revisions r LEFT JOIN aue_events e ON e.scope=r.scope AND e.event_id=r.event_id
         WHERE r.scope=$1 AND (r.event_id,r.revision,r.digest)>($2,$3,$4)
         ORDER BY r.event_id,r.revision,r.digest LIMIT 256")
@@ -180,7 +192,8 @@ async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<M
         if rows.is_empty() {
             break;
         }
-        for (id, revision, digest, payload, selected, winner, conflict, deleted) in rows {
+        for (id, revision, digest, payload, selected, winner, conflict, deleted, projection) in rows
+        {
             let row = (id, revision, digest, payload);
             let fact = check_fact(secret, &row)?;
             // Suppression wins even over a newer non-deletion. Concurrent
@@ -195,11 +208,11 @@ async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<M
             if deleted == 0 && revision == selected && row.2 != winner && conflict == 0 {
                 // Only a strict evidence superset can supersede an otherwise
                 // identical observation without an accounting conflict.
-                let payload: String = sqlx::query_scalar(
-                    "SELECT payload FROM aue_revisions WHERE scope=$1 AND event_id=$2 AND revision=$3 AND digest=$4"
-                ).bind(scope).bind(&row.0).bind(selected).bind(&winner)
-                    .fetch_one(&mut *tx).await?;
-                let selected_fact: Fact = serde_json::from_str(&payload)?;
+                // The projection pass below authenticates this payload and
+                // its revision in the same snapshot. Reuse the page join to
+                // avoid a round trip per superseded fragment.
+                let selected_fact: Fact =
+                    serde_json::from_str(projection.as_deref().ok_or("missing projection")?)?;
                 let neighbor_conflict = match &selected_fact.span {
                     Some(span) => {
                         intervals::conflicts(
@@ -211,7 +224,7 @@ async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<M
                         )
                         .await?
                     }
-                    None => selected_fact.agent != Agent::Opencode,
+                    None => !matches!(selected_fact.agent, Agent::Opencode | Agent::Claude),
                 };
                 if intervals::merge_replay(&fact, &selected_fact, revision).as_ref()
                     != Some(&selected_fact)
@@ -626,6 +639,7 @@ pub(super) async fn covered(
 pub(super) struct Evidence {
     pub(super) spans: Vec<Span>,
     latest: i64,
+    pub(super) fragment_times: intervals::FragmentTimes,
     pub(super) latest_provider: Option<crate::provider::Service>,
     usage: bool,
     project: Option<String>,
@@ -670,6 +684,9 @@ pub(super) async fn evidence(
             if result.latest != revision {
                 result.latest = revision;
                 result.latest_provider = None;
+                result.fragment_times = intervals::FragmentTimes::of(&fact);
+            } else if fact.agent == Agent::Claude {
+                result.fragment_times.include(&fact);
             }
             result.latest_provider =
                 crate::provider::Service::merge(result.latest_provider, fact.provider);

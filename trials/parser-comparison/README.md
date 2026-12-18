@@ -106,3 +106,26 @@ For the polling comparison, keep a SQLite WAL writer open. Populate 2,048 eligib
 Bytes are Linux process `rchar` deltas. Page cache, mapped reads, metadata calls and disk traffic can differ. The native result includes a running HTTP server, persistent reservations and polling delay. The comparison times the parser call directly in a warm helper. Use these numbers for read amplification on this fixture only. The native reader checks [SQLite data_version](https://www.sqlite.org/pragma.html#pragma_data_version) on a single connection. It rechecks unfinished rows even when an update leaves the timestamp unchanged.
 
 As a collision control, give the eligible messages the same creation and completion times, leaving primary keys distinct and omitting redundant IDs in the JSON payload. The standalone parser returned just three rows including the copy. The exporter processed 2,049 source rows. A separate [live regression](../../tests/live/opencode.rs) verifies distinct same-service completions with identical times and counts each earn credit. Keep the native reader. Revisit if a supported incremental interface preserves primary keys, filters forks and handles in-place completions with comparable read volume. These tests cover neither Tokscale's internal incremental path nor real user activity.
+
+## OpenCode settlement and price coverage
+
+On 2026-12-18 UTC the [fork probe](examples/opencode.rs) ran against the verified Linux x86-64 archives for [2.5.1](#opencode-fork-and-provider-trial) and [2.6.3](https://github.com/anomalyco/opencode/releases/tag/v2.6.3). The latter archive, `opencode-linux-x64.tar.gz`, had SHA-256 `26959fd66d96c5d9241d308725a98abfdece1937174198f5a400418b2f4a7d30`. Both CLIs created their own schemas in disposable homes. All input rows were synthetic. Bubblewrap isolated both programs from external networks. No provider calls or credentials were needed.
+
+From this directory, pass two absolute paths to include the v0.2 exporter checks. The original zero- and one-argument modes still work.
+
+```sh
+cargo run --locked --all-features --example opencode -- \
+  /absolute/path/to/opencode /absolute/path/to/agent-usage-exporter
+```
+
+The original fork comparison held on both releases. Each CLI reported 2,160 tokens. Tokscale 4.25.0 returned 3,240 before removing the inherited row. The second phase reused those synthetic rows with one `opencode` and one `opencode-go` route, removed the Go completion timestamp and supplied a synthetic marker for the new optional [credential reference](https://github.com/anomalyco/opencode/blob/v2.6.3/packages/schema/src/session-message.ts#L225-L254). The common model is a pricing control. The test makes no claim about model availability on either service.
+
+| Same committed database | OpenCode statistics | Exporter history |
+| --- | --- | --- |
+| Both rows have counts, only one finished | 2 steps, 2,160 tokens | 1 accepted, 1 unfinished, 1 inherited, 1,080 tokens |
+| Complete Go in place | 2 steps, unchanged counts | 1 newly accepted, 2,160 total |
+| Replay unchanged | Same source | 0 accepted, 2 repeats, 2,160 verified |
+
+The [2.6.3 query](https://github.com/anomalyco/opencode/blob/v2.6.3/packages/core/src/session/stats.ts#L119-L163) counts assistant rows by creation time. The exporter credits complete counts at settlement. The fixture prices only the `opencode` route at one nanodollar per token. Its 1,080 tokens yielded 1,080 nanodollars. Go retained 1,080 unpriced tokens under `unknown`. Billing method remained unknown for all 2,160. The marker was absent from the ledger and CLI output. Neither assistant-only count establishes coverage of [separate compaction requests](https://github.com/anomalyco/opencode/blob/v2.6.3/packages/schema/src/session-message.ts#L261-L291).
+
+A separate local live check with the 2.6.3 schema and a WAL writer established a zero baseline on two settled rows. Appending one new 1,080-token message per route yielded 2,160 classified tokens in the raw scrape, split equally between `opencode` and `unknown`. No credential marker or quota ratio appeared. This check covered the local scrape. The earlier [multi-output exercise](../../examples/README.md#opencode-and-codex) uses a synthetic schema subset.
