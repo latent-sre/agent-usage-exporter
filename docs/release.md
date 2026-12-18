@@ -10,7 +10,7 @@ Choose the version and use a new private directory. Run the matching download bl
 
 ### Unsigned private candidates
 
-Use an authenticated GitHub CLI in an empty directory. Set `version` to the approved version without the leading `v`. Keep a trusted copy of the release record separate from the downloaded assets. The following pins cover both published RC1 versions. For any later candidate, obtain the approved revision and manifest hash independently before adding its values.
+Use an authenticated GitHub CLI in an empty directory. Set `version` to the approved version without the leading `v`. Keep a trusted copy of the release record separate from the downloaded assets. The following pins cover both published RC1 versions. For RC2 or a later candidate, obtain its approved tag revision and manifest hash independently before adding a matching case. The RC1 values cannot verify RC2. A version PR has no final tag revision or release hashes.
 
 ```sh
 set -eu
@@ -142,13 +142,13 @@ If the metadata check returns 403 for missing scope, the owner can [refresh the 
 For private v0.1.0 and v0.2.0 candidates use the following command without signing options.
 
 ```sh
-python3 -B packaging/prerelease.py "$RUN" "$HOME/rc1-check"
+python3 -B packaging/prerelease.py "$RUN" "$HOME/v0.2-rc2-check"
 ```
 
 For v0.3.0 candidates use OpenSSH. Set `KEY` to a dedicated signing key or its agent-backed public key, and `SIGNERS` to the independent trust file. Keep both outside the checkout. Never reuse an infrastructure login key.
 
 ```sh
-python3 -B packaging/prerelease.py "$RUN" "$HOME/v0.2-rc1-check" --key "$KEY" --signers "$SIGNERS"
+python3 -B packaging/prerelease.py "$RUN" "$HOME/v0.3-rc1-check" --key "$KEY" --signers "$SIGNERS"
 ```
 
 Inspect `assets/` and run the matching install checks above against it. Both paths verify the repository, tag, workflow, artifact ZIP digests, checksums, revision, target, lock digest and provenance. Both assemble the two tested Docker archives into a multi-platform OCI index without rebuilding. Signed candidates also include a detached signature covering the manifest and its image digest.
@@ -161,14 +161,19 @@ Before public distribution, review third-party obligations, verify [private vuln
 
 ## Prepare the v0.2 version
 
-Leave the development version in place until the seven reviewed sections are together on main. On a clean short-lived version branch from that revision, preview the change and run the following commands. The [preparation tool](../packaging/prepare_candidate.py) checks the component files and current versions before editing the manifest, lockfile and API version. Missing sections block the edit. The file check cannot establish approval or passing CI. Submit those version edits for owner review and repeat qualification on the resulting main revision. No command here creates a tag or authorizes publication.
+Start from a clean, short-lived branch of the approved main revision. Specify the exact target without a leading `v`. For example, to advance a v0.2 RC1 checkout to RC2, run
 
 ```sh
-python3 -B packaging/prepare_candidate.py
-python3 -B packaging/prepare_candidate.py --apply
+candidate=0.2.0-rc.2
+python3 -B packaging/prepare_candidate.py --candidate "$candidate"
+python3 -B packaging/prepare_candidate.py --candidate "$candidate" --apply
 git diff -- Cargo.toml Cargo.lock docs/openapi.json
 ./ci/verify
 ```
+
+The [preparation tool](../packaging/prepare_candidate.py) checks the seven feature markers and the exporter version in the manifest, lockfile and OpenAPI document before writing. RC1 requires `0.2.0-dev`. Later candidates require the immediately preceding number. A repeated target, skipped number, different release line or inconsistent version stops the edit. Omitting the target keeps the original RC1-only behavior.
+
+Review the three edits, add the candidate’s own changelog section and submit the branch for owner approval. Repeat qualification on the resulting main commit. Version preparation creates no tag, release or deployment. Record the independently verified manifest hash and image digest after the authorized tag build and private promotion.
 
 ## Offline v0.2 rehearsal
 
