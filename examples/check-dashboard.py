@@ -332,6 +332,14 @@ def verify_quota(page, binary, root):
         page.get_by_text("Forecasts are unavailable in this build or profile.", exact=True).wait_for()
 
 
+def check_report(data, expected):
+    # Same evidence as the browser, checked independently of its formatting.
+    result = subprocess.run([sys.executable, "-IB", Path(__file__).with_name("check-reports.py")],
+                            input=json.dumps(data), text=True, capture_output=True)
+    assert result.returncode == expected, (result.returncode, expected)
+    assert "PRIVATE" not in result.stdout + result.stderr
+
+
 def verify_statements(page, binary, root):
     def private(name, text):
         path = root / name
@@ -364,6 +372,11 @@ nano_usd={input_inclusive=1,output_inclusive=2}
     source.write_text("")
     ingest = [binary, "import", *scope, "--codex", "codex"]
     subprocess.run(ingest, cwd=root, check=True, stdout=subprocess.DEVNULL)
+    report = [binary, "report", "--daily", *command[3:]]
+    evidence = json.loads(subprocess.check_output(report, cwd=root))
+    check_report(evidence, 0)
+    evidence["financial"]["net_nano_usd"] += 1
+    check_report(evidence, 1)
     with opened(page, binary, root, command):
         page.get_by_role("button", name="Costs").click()
         estimate = page.locator(".stat b").last
@@ -388,6 +401,8 @@ nano_usd={input_inclusive=1,output_inclusive=2}
         for row in rows:
             print(json.dumps(row), file=out)
     subprocess.run(ingest, cwd=root, check=True, stdout=subprocess.DEVNULL)
+    check_report(json.loads(subprocess.check_output(report, cwd=root)), 2)
+    check_report(json.loads(subprocess.check_output(report[:-2], cwd=root)), 2)
     with opened(page, binary, root, command):
         page.get_by_role("button", name="Costs").click()
         # The whole 10 * (1 + 2) nanodollar increment could belong to either month.
@@ -443,6 +458,10 @@ def verify_forecasts(page, binary, root):
     for withheld in (True, False):
         observations = rows[:-1] if withheld else rows
         history.write_text("".join(json.dumps(row) + "\n" for row in observations))
+        evidence = json.loads(subprocess.check_output([binary, "forecast", "--directory", history.parent]))
+        check_report(evidence, 0)
+        evidence["meters"][0]["backtest"]["recent"]["windows"] += 1
+        check_report(evidence, 1)
         with opened(page, binary, root, command):
             page.get_by_role("button", name="Subscriptions").click()
             score = page.get_by_role("table", name="Forecast history", exact=False)

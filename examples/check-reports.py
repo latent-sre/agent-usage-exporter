@@ -15,7 +15,7 @@ def count(value):
 
 
 def forecast(report):
-    require(report["scope"] == "local")
+    require(report["scope"] == "local" and isinstance(report["meters"], list))
     if report["invalid_rows"] or report["incomplete_tail"]:
         return "Repair invalid rows or wait for the current append before evaluating.", False
     summary = []
@@ -93,7 +93,7 @@ if __name__ == "__main__":
         data = json.load(sys.stdin)
         require(isinstance(data, dict) and ("meters" in data) != ("financial" in data))
         message, complete = (forecast if "meters" in data else statement)(data)
-    except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
         sys.exit("Invalid or inconsistent report. Check the original locally.")
     print(message)
     sys.exit(0 if complete else 2)
