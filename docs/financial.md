@@ -44,6 +44,21 @@ Amounts are nonnegative integers in billionths of USD. Missing categories stay n
 
 Retain the statement, price file, ledger, correlation key and reporting options. The report includes `pricing_version`, `statement_version` and a `statement_fingerprint` keyed to the selected account. Compare fingerprints only within the same scope and key. Any byte change in the statement, including a comment, changes this reference. Keep it private. A fingerprint cannot reconstruct a discarded file. Removing the flags disables comparisons. The ledger still contains v0.2 fields. [Rollback requires pre-upgrade backups](history.md#upgrading-history).
 
+### Check a closed period locally
+
+Confirm the authorized account, installation coverage, time zone and exclusive end against the original bill. Record explicit zeroes only for categories you have verified. Keep the normalized statement, effective rates and source files private. Use the same storage and key options as the import. In Bash with Python 3 and a checkout of this revision, use the following example for the March statement above.
+
+```sh
+set -o pipefail
+agent-usage-exporter report --daily --account demo --zone UTC \
+  --since 2026-03-01 --until 2026-04-01 --statement bill.toml --prices prices.toml |
+  python3 examples/check-reports.py
+```
+
+The [offline check](../examples/check-reports.py) reads one report on standard input and prints a verdict without amounts or fingerprints. Exit 0 requires the group quantities and estimate to add up, the cash flows to reconcile without counting payments again, and a supported point comparison. Exit 2 means a range or a withheld comparison. Inspect the [comparison gaps](#comparison-gaps) privately. Exit 1 means inconsistent or invalid input. Arithmetic alone cannot establish that the inputs match the actual bill.
+
+For an independent check, total each of the four categories from the original statement. Compare those totals to the unfiltered JSON, check sampled quantities against the applicable rate sheets and reconcile missing sessions and gaps. With the [31-day synthetic usage](../tests/history/statement.rs) and the **credited statement above**, expect 33,480 tokens, an estimate of 66,650,000 nanodollars and a net of $19.90. The difference is −19,833,350,000 nanodollars. The $19.90 payment has no effect on that result. Repeat the import and report with unchanged inputs and check that the usage, estimate, statement fingerprint and comparison stay fixed. Record the build, period, coverage and result locally. Share only a redacted verdict if needed.
+
 ### Missing initial usage
 
 When a Codex session begins with an unproven nonzero snapshot, a later fully priced increment cannot establish the entire bill. Statement reports count `unresolved_baselines` that could affect the interval. Only a reading strictly before the lower bound rules out earlier activity on time alone. A first reading at or after the end can include usage from within the period. An explicit zero or later verified coverage from zero through that cumulative total clears the gap. For example, an initial 80 followed by 100 leaves only 20 observed tokens until an earlier copy supplies the first 80. The difference is withheld until then. A missing date can also affect the interval.

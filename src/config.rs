@@ -418,14 +418,28 @@ impl Serve {
                 .agent()
                 .name())
         );
-        let state = match crate::state::State::preview(&self.state_dir).await {
-            Ok(status) => status,
+        let preview = crate::state::State::preview(&self.state_dir).await;
+        let state = match &preview {
+            Ok(Some(_)) => "private-v1",
+            Ok(None) => "new",
             Err(_) => {
                 ok = false;
                 "unsafe-or-incompatible"
             }
         };
         println!("state={state}");
+        if let Some(dir) = &self.forecast_dir {
+            let valid = preview.is_ok_and(|secret| {
+                crate::quota::forecast::Recorder::preview(
+                    dir,
+                    self.forecast_profile.as_deref(),
+                    secret.as_ref(),
+                )
+                .is_ok()
+            });
+            println!("forecast compatible={valid}");
+            ok &= valid;
+        }
         for source in crate::quota::status::sources(&self) {
             let valid = source.readable();
             println!("{} quota readable={valid}", source.agent.name());
@@ -466,7 +480,7 @@ impl Serve {
             }
         }
         ok.then_some(())
-            .ok_or("Check source access, state permissions and local collector availability.")
+            .ok_or("Check source access, state permissions, forecast profile and local collector availability.")
     }
 }
 

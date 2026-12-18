@@ -1,4 +1,4 @@
-//! The public shell contains no observations. Both JSON routes require the
+//! The public shell contains no observations. The JSON routes require the
 //! credential already configured for that listener.
 use axum::{
     Router,
@@ -12,25 +12,26 @@ mod activity;
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 pub fn live(app: Router, registry: Registry, auth: crate::access::Bearer) -> Router {
-    let app = app.route(
-        "/api/v1/activity",
-        get(move |headers: HeaderMap, uri: Uri| async move {
-            if !auth.accepts(headers.get("authorization").map(|h| h.as_bytes())) {
-                return Err(StatusCode::UNAUTHORIZED);
-            }
-            if uri.query().is_some() {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-            let body = activity::snapshot(&registry).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-            Ok((
-                [
-                    ("content-type", "application/json"),
-                    ("cache-control", "no-store"),
-                ],
-                body,
-            ))
-        }),
-    );
+    let usage = get(move |headers: HeaderMap, uri: Uri| async move {
+        if !auth.accepts(headers.get("authorization").map(|h| h.as_bytes())) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if uri.query().is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let body = activity::snapshot(&registry).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        Ok((
+            [
+                ("content-type", "application/json"),
+                ("cache-control", "no-store"),
+            ],
+            body,
+        ))
+    });
+    // Keep a single authorization and projection path for existing clients.
+    let app = app
+        .route("/api/v1/usage/live", usage.clone())
+        .route("/api/v1/activity", usage);
     shell(app, "live")
 }
 
