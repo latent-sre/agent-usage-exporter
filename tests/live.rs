@@ -749,6 +749,10 @@ fn native(start: u64, end: u64, tokens: i64, temp: AggregationTemporality) -> Ba
 }
 
 fn receiver_token(dir: &Path) -> String {
+    private_token(dir, "auth")
+}
+
+fn private_token(dir: &Path, name: &str) -> String {
     use std::os::unix::fs::OpenOptionsExt;
     let token = blake3::hash(&getrandom::u64().unwrap().to_le_bytes())
         .to_hex()
@@ -757,7 +761,7 @@ fn receiver_token(dir: &Path) -> String {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(dir.join("auth"))
+        .open(dir.join(name))
         .unwrap()
         .write_all(token.as_bytes())
         .unwrap();

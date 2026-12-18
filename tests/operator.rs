@@ -774,6 +774,9 @@ async fn activity_distinguishes_failed_quota_reader_from_expired_balance() {
         let data: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(data["readers"]["claude"]["up"], true);
         assert_eq!(data["quality"], quality);
+        assert_eq!(data["readers"]["claude"]["quota_up"], quota_up == 1);
+        assert_eq!(data["readers"]["claude"]["parse_errors"], 0);
+        assert_eq!(data["forecast_recorder_up"], serde_json::Value::Null);
         if quota_up == 1 {
             assert_eq!(data["meters"][0]["available"], false);
             assert!(data["meters"][0]["ratio"].is_null());

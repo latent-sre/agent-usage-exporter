@@ -36,6 +36,20 @@ On a fresh demo, Subscriptions should show the Codex weekly meter at 35% remaini
 
 Counters reset at startup. Never add the history and activity totals together. Remove the optional settings and restart to disable the UI.
 
+## Checking collection coverage
+
+These additions are available in the post-RC1 development build. Activity shows classified usage and recorded routes separately. Compare the route and classified totals with the [OpenCode and Codex check](../examples/README.md#opencode-and-codex) using `--check-activity`. Never add the provider rows a second time. A service name cannot identify the paid account.
+
+| Input and evidence | What to check |
+| --- | --- |
+| [OpenCode 2.5.1 synthetic SQLite and Go](metrics.md#opencode-go) | Compare the recorded model route with Grafana panel 33. Inspect the quota feed separately. A Go balance alone cannot resolve fallback billing. |
+| [Codex 0.177.3 fixture and 0.177.4 installed checks](metrics.md#input-coverage) | Check explicit provider metadata, observed versions, session starts and completed turns separately. An observed build cannot identify the version behind each token. |
+| [Claude Code and Antigravity CLI checks](qualification.md#installed-cli-checks) | Inspect source and quota health independently. Missing provider points leave classified tokens visible. |
+
+The headline separates file readers, native OTLP writers and quota feeds. It shows Unknown until the first check, then counts only reported results. Open System for per-agent readings, cumulative gaps and forecast recorder health. See the [reader quality rules](interfaces.md#read-only-http-api) and [recording limit](forecast.md).
+
+In Usage, reset all filters to see the authorized provider totals. The daily rows cannot allocate routes to a selection. In Models, enable `--workloads` for a second table with event counts and mean tokens per event by workload, agent and model. If detail is disabled or truncated, Models keeps the aggregate table and explains how to obtain the comparison. An event can represent multiple requests. Unknown workloads and mixed versions limit comparisons. The exporter has no current context snapshot or verified session end in these counters. It leaves occupancy and duration unavailable.
+
 ## Browser regression
 
 With Python Playwright and Chromium installed in a disposable environment, run `python3 examples/check-dashboard.py target/debug/agent-usage-exporter` after a debug build. Append `--firefox` for the Firefox run. The [test](../examples/check-dashboard.py) checks the demo total and costs against the fixture quantities and separately compares the download with CLI JSON. It covers light and dark views at 360 and 1,280 pixels, keyboard drill-down, workload and project filters, lock and retry behavior, a fresh +80, the 35% meter, an empty ledger and unavailable fields. The Chicago spring transition case includes exactly two events totaling 30 tokens over a 23-hour day. The [operator test](../tests/operator.rs) independently checks unauthorized reads, overrides, mutating methods and the original ledger bytes.

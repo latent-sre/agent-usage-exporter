@@ -7,9 +7,48 @@ use std::collections::BTreeMap;
 #[derive(Default, Serialize)]
 struct Reader {
     up: Option<bool>,
+    native_up: Option<bool>,
+    quota_up: Option<bool>,
+    #[serde(skip)]
+    checks: Checks,
+    parse_errors: Option<u64>,
+    discrepancies: Option<u64>,
+    sessions_started: Option<u64>,
+    turns_completed: Option<u64>,
+    versions: Vec<String>,
     last_success: Option<u64>,
     last_event: Option<u64>,
     recovered: Option<u64>,
+}
+
+// Keep raw feature gauges separate from the published native writer status.
+#[derive(Default)]
+struct Checks {
+    file_registered: bool,
+    tokens_enabled: Option<bool>,
+    native_enabled: Option<bool>,
+    tokens_up: Option<bool>,
+    transport_up: Option<bool>,
+}
+
+impl Checks {
+    fn native_status(&self) -> Option<bool> {
+        match (self.native_enabled, self.transport_up, self.tokens_up) {
+            (Some(true), Some(false), _) | (Some(true), _, Some(false)) => Some(false),
+            (Some(true), Some(true), Some(true)) => Some(true),
+            _ => None,
+        }
+    }
+
+    fn pending(&self, file_up: Option<bool>, quota_up: Option<bool>) -> bool {
+        if self.file_registered && file_up.is_none() {
+            return true;
+        }
+        if self.native_enabled == Some(true) {
+            return self.native_status().is_none();
+        }
+        file_up.is_none() && !(self.tokens_enabled == Some(false) && quota_up.is_some())
+    }
 }
 
 #[derive(Serialize, Ord, PartialOrd, Eq, PartialEq)]
@@ -46,6 +85,13 @@ struct Tokens<'a> {
     value: u64,
 }
 
+#[derive(Serialize)]
+struct Route<'a> {
+    provider: &'a str,
+    #[serde(flatten)]
+    tokens: Tokens<'a>,
+}
+
 fn integer(n: f64) -> Option<u64> {
     // JavaScript cannot render a larger count exactly.
     (n.fract() == 0. && (0.0..=9_007_199_254_740_991.).contains(&n)).then_some(n as u64)
@@ -62,6 +108,8 @@ pub(super) fn snapshot(registry: &Registry) -> Option<String> {
     let mut readers = BTreeMap::<_, Reader>::new();
     let mut quotas = BTreeMap::<_, Meter>::new();
     let mut tokens = Vec::new();
+    let mut provider_tokens = Vec::new();
+    let mut forecast_recorder_up = None;
     let mut classified = None;
     let mut unclassified = None;
     let mut gaps = false;
@@ -73,30 +121,80 @@ pub(super) fn snapshot(registry: &Registry) -> Option<String> {
                     .find(|l| l.name() == name)
                     .map(|l| l.value())
             };
-            let Some(agent) = label("agent") else {
-                continue;
-            };
             let n = match family.get_field_type() {
                 MetricType::COUNTER => m.get_counter().get_value(),
                 MetricType::GAUGE => m.get_gauge().get_value(),
                 _ => continue,
             };
+            // Recorder health is per profile, without an agent label.
+            if family.name() == "ai_forecast_recorder_up" {
+                forecast_recorder_up = Some(n == 1.);
+                gaps |= n == 0.;
+                continue;
+            }
+            let Some(agent) = label("agent") else {
+                continue;
+            };
             match family.name() {
-                "ai_tokens_total" => {
+                name @ ("ai_tokens_total" | "ai_provider_tokens_total") => {
                     let value = integer(n)?;
-                    add(&mut classified, value)?;
-                    tokens.push(Tokens {
+                    let entry = Tokens {
                         agent,
                         model: label("model")?,
                         kind: label("type")?,
                         value,
-                    });
+                    };
+                    if name == "ai_tokens_total" {
+                        add(&mut classified, value)?;
+                        tokens.push(entry);
+                    } else {
+                        // Provider points are a subset of the main series.
+                        provider_tokens.push(Route {
+                            provider: label("provider")?,
+                            tokens: entry,
+                        });
+                    }
                 }
                 "ai_unclassified_tokens_total" => add(&mut unclassified, integer(n)?)?,
                 "ai_collector_up" => readers.entry(agent).or_default().up = Some(n == 1.),
-                // A configured quota feed has its own health check. A stale
-                // balance alone does not imply its reader failed.
-                "ai_collector_feature_up" if label("feature") == Some("quota") => gaps |= n == 0.,
+                // Every configured file reader registers the zero-count scan
+                // before serving, even when OTLP owns this agent's tokens.
+                "ai_collector_records_processed_total" => {
+                    readers.entry(agent).or_default().checks.file_registered = true;
+                }
+                name @ ("ai_collector_feature_enabled" | "ai_collector_feature_up") => {
+                    let reader = readers.entry(agent).or_default();
+                    let status = Some(n == 1.);
+                    match (name, label("feature")) {
+                        ("ai_collector_feature_enabled", Some("tokens")) => {
+                            reader.checks.tokens_enabled = status
+                        }
+                        ("ai_collector_feature_enabled", Some("native_otlp")) => {
+                            reader.checks.native_enabled = status
+                        }
+                        ("ai_collector_feature_up", Some("tokens")) => {
+                            reader.checks.tokens_up = status
+                        }
+                        ("ai_collector_feature_up", Some("native_otlp")) => {
+                            reader.checks.transport_up = status
+                        }
+                        ("ai_collector_feature_up", Some("quota")) => reader.quota_up = status,
+                        _ => {}
+                    }
+                }
+                "ai_sessions_started_total" => {
+                    readers.entry(agent).or_default().sessions_started = Some(integer(n)?)
+                }
+                "ai_turns_total" => {
+                    readers.entry(agent).or_default().turns_completed = Some(integer(n)?)
+                }
+                "ai_agent_build_info" if n == 1. => {
+                    readers
+                        .entry(agent)
+                        .or_default()
+                        .versions
+                        .push(label("version")?.to_owned());
+                }
                 "ai_collector_last_success_timestamp_seconds" => {
                     readers.entry(agent).or_default().last_success = integer(n)
                 }
@@ -106,8 +204,17 @@ pub(super) fn snapshot(registry: &Registry) -> Option<String> {
                 "ai_recovered_tokens_total" => {
                     readers.entry(agent).or_default().recovered = integer(n)
                 }
-                "ai_collector_parse_errors_total"
-                | "ai_collector_accounting_discrepancies_total" => gaps |= n > 0.,
+                "ai_collector_parse_errors_total" => {
+                    add(
+                        &mut readers.entry(agent).or_default().parse_errors,
+                        integer(n)?,
+                    )?;
+                    gaps |= n > 0.;
+                }
+                "ai_collector_accounting_discrepancies_total" => {
+                    readers.entry(agent).or_default().discrepancies = Some(integer(n)?);
+                    gaps |= n > 0.;
+                }
                 name @ ("ai_quota_available"
                 | "ai_quota_remaining_ratio"
                 | "ai_quota_remaining_units"
@@ -161,9 +268,15 @@ pub(super) fn snapshot(registry: &Registry) -> Option<String> {
             Reading { slot, meter }
         })
         .collect();
-    let quality = if gaps || readers.values().any(|r| r.up == Some(false)) {
+    let mut pending = readers.is_empty();
+    for reader in readers.values_mut() {
+        reader.native_up = reader.checks.native_status();
+        pending |= reader.checks.pending(reader.up, reader.quota_up);
+        gaps |= [reader.up, reader.native_up, reader.quota_up].contains(&Some(false));
+    }
+    let quality = if gaps {
         "partial"
-    } else if readers.is_empty() || readers.values().any(|r| r.up.is_none()) {
+    } else if pending {
         "unknown"
     } else {
         "readers_up"
@@ -171,7 +284,8 @@ pub(super) fn snapshot(registry: &Registry) -> Option<String> {
     let body = serde_json::json!({
         "scope":"process","observed_at":crate::now(),"quality":quality,
         "classified_tokens":classified,"unclassified_tokens":unclassified,
-        "tokens":tokens,"readers":readers,"meters":readings,
+        "tokens":tokens,"provider_tokens":provider_tokens,"readers":readers,"meters":readings,
+        "forecast_recorder_up":forecast_recorder_up,
     })
     .to_string();
     (body.len() <= 512 * 1024).then_some(body)
@@ -181,6 +295,96 @@ pub(super) fn snapshot(registry: &Registry) -> Option<String> {
 mod tests {
     use super::*;
     use prometheus::{GaugeVec, Opts};
+
+    #[test]
+    fn native_success_cannot_finish_a_pending_file_pass() {
+        use crate::{metrics::Metrics, provider::Agent};
+        use opentelemetry::metrics::MeterProvider;
+        use opentelemetry_sdk::metrics::SdkMeterProvider;
+
+        let registry = Registry::new();
+        let exporter = opentelemetry_prometheus::exporter()
+            .with_registry(registry.clone())
+            .without_units()
+            .without_target_info()
+            .scope_info_enabled(false)
+            .build()
+            .unwrap();
+        let provider = SdkMeterProvider::builder().with_reader(exporter).build();
+        let metrics = Metrics::new(&provider.meter("trial"), None, None);
+        let agent = Agent::Claude;
+        metrics.enable_source(agent, true, false);
+        metrics.feature(agent, "tokens", true);
+        metrics.feature(agent, "native_otlp", true);
+        let quality = || {
+            serde_json::from_str::<serde_json::Value>(&snapshot(&registry).unwrap()).unwrap()["quality"].clone()
+        };
+        assert_eq!(quality(), "readers_up");
+        // File registration precedes the first directory refresh and health check.
+        metrics.enable_source(agent, true, true);
+        metrics.scan(agent, 0, 0, 0, 0, &Default::default());
+        assert_eq!(quality(), "unknown");
+        metrics.health(agent, false, true, 1, 0, true);
+        assert_eq!(quality(), "partial");
+        metrics.health(agent, true, true, 1, 1, true);
+        assert_eq!(quality(), "readers_up");
+        metrics.feature(agent, "tokens", false);
+        assert_eq!(quality(), "partial");
+    }
+
+    #[test]
+    fn malformed_counts_fail_the_projection_instead_of_appearing_absent() {
+        for name in [
+            "ai_sessions_started_total",
+            "ai_turns_total",
+            "ai_collector_accounting_discrepancies_total",
+        ] {
+            let registry = Registry::new();
+            let counter = prometheus::CounterVec::new(Opts::new(name, "test"), &["agent"]).unwrap();
+            counter.with_label_values(&["codex"]).inc_by(0.5);
+            registry.register(Box::new(counter)).unwrap();
+            assert!(snapshot(&registry).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn standalone_quota_and_recorder_have_independent_health() {
+        let registry = Registry::new();
+        let feed = GaugeVec::new(
+            Opts::new("ai_collector_feature_up", "test"),
+            &["agent", "feature"],
+        )
+        .unwrap();
+        let enabled = GaugeVec::new(
+            Opts::new("ai_collector_feature_enabled", "test"),
+            &["agent", "feature"],
+        )
+        .unwrap();
+        enabled.with_label_values(&["opencode", "tokens"]).set(0.);
+        registry.register(Box::new(enabled.clone())).unwrap();
+        let recording = prometheus::Gauge::new("ai_forecast_recorder_up", "test").unwrap();
+        registry.register(Box::new(feed.clone())).unwrap();
+        registry.register(Box::new(recording.clone())).unwrap();
+        for (up, writing, quality) in [
+            (1., 1., "readers_up"),
+            (0., 1., "partial"),
+            (1., 0., "partial"),
+        ] {
+            feed.with_label_values(&["opencode", "quota"]).set(up);
+            recording.set(writing);
+            let result: serde_json::Value =
+                serde_json::from_str(&snapshot(&registry).unwrap()).unwrap();
+            assert_eq!(result["quality"], quality);
+            assert!(result["readers"]["opencode"]["up"].is_null());
+            assert_eq!(result["readers"]["opencode"]["quota_up"], up == 1.);
+            assert_eq!(result["forecast_recorder_up"], writing == 1.);
+        }
+        recording.set(1.);
+        enabled.with_label_values(&["opencode", "tokens"]).set(1.);
+        let result: serde_json::Value =
+            serde_json::from_str(&snapshot(&registry).unwrap()).unwrap();
+        assert_eq!(result["quality"], "unknown");
+    }
 
     #[test]
     fn identical_slots_keep_separate_scopes_and_reject_ambiguous_balances() {
