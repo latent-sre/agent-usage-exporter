@@ -134,6 +134,66 @@ pub struct Recorder {
     heartbeat: u64,
 }
 impl Recorder {
+    pub fn preview(
+        dir: &Path,
+        profile: Option<&str>,
+        secret: Option<&crate::provider::Key>,
+    ) -> Result<()> {
+        if state::State::existing_private_dir(dir)? {
+            Self::inspect(dir, profile, secret)?;
+        }
+        Ok(())
+    }
+
+    // Check existing evidence without a writer lock or creating a key. A
+    // missing state key is valid for a fresh profile, never for a bound one.
+    fn inspect(
+        dir: &Path,
+        profile: Option<&str>,
+        secret: Option<&crate::provider::Key>,
+    ) -> Result<(String, Option<String>)> {
+        let mut bound = false;
+        let mut history = false;
+        for entry in std::fs::read_dir(dir)? {
+            let name = entry?.file_name();
+            if name == PROFILE_FILE {
+                bound = true;
+            } else if name == HISTORY_FILE {
+                history = true;
+            } else {
+                return Err("dedicated directory required".into());
+            }
+        }
+        let path = dir.join(HISTORY_FILE);
+        let existing = if history {
+            access::private_text(&path, MAX_HISTORY_BYTES)?
+        } else {
+            String::new()
+        };
+        let (_, tail) = committed(&existing);
+        let marker = "{\"agent\":";
+        if !(marker.starts_with(tail) || tail.starts_with(marker)) {
+            return Err("unrecognized history tail".into());
+        }
+        // The alias stays private. A different live profile key, changing
+        // aliases or silently dropping the binding must never mix histories.
+        let encoded = profile.zip(secret).map(|(alias, key)| {
+            let tag = crate::provider::key(key, &[b"forecast-profile", alias.as_bytes()]);
+            blake3::Hash::from_bytes(tag).to_hex().to_string()
+        });
+        if bound {
+            let expected = encoded.ok_or("forecast profile required")?;
+            if access::private_text(&dir.join(PROFILE_FILE), 64)? != expected {
+                return Err("different forecast profile".into());
+            }
+            return Ok((existing, None));
+        }
+        if profile.is_some() && !existing.is_empty() {
+            return Err("cannot bind existing observations".into());
+        }
+        Ok((existing, encoded))
+    }
+
     pub fn open(
         dir: &Path,
         ttl: u64,
@@ -141,45 +201,16 @@ impl Recorder {
         secret: &crate::provider::Key,
     ) -> Result<Self> {
         let lock = state::private_directory(dir)?;
-        let mut bound = false;
-        for entry in std::fs::read_dir(dir)? {
-            let name = entry?.file_name();
-            if name == PROFILE_FILE {
-                bound = true;
-            } else if name != HISTORY_FILE {
-                return Err("dedicated directory required".into());
-            }
-        }
         let path = dir.join(HISTORY_FILE);
-        let existing = if path.try_exists()? {
-            access::private_text(&path, MAX_HISTORY_BYTES)?
-        } else {
-            String::new()
-        };
-        // The alias stays private. A different live profile key, changing
-        // aliases or silently dropping the binding must never mix histories.
-        let binding = dir.join(PROFILE_FILE);
-        if let Some(alias) = profile {
-            let tag = crate::provider::key(secret, &[b"forecast-profile", alias.as_bytes()]);
-            let encoded = blake3::Hash::from_bytes(tag).to_hex();
-            if bound {
-                if access::private_text(&binding, 64)? != encoded.as_str() {
-                    return Err("different forecast profile".into());
-                }
-            } else {
-                if !existing.is_empty() {
-                    return Err("cannot bind existing observations".into());
-                }
-                let mut file = OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .mode(0o600)
-                    .open(&binding)?;
-                file.write_all(encoded.as_bytes())?;
-                file.sync_all()?;
-            }
-        } else if bound {
-            return Err("forecast profile required".into());
+        let (existing, bind) = Self::inspect(dir, profile, Some(secret))?;
+        if let Some(encoded) = bind {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(dir.join(PROFILE_FILE))?;
+            file.write_all(encoded.as_bytes())?;
+            file.sync_all()?;
         }
         let out = OpenOptions::new()
             .create(true)
@@ -199,11 +230,8 @@ impl Recorder {
         if !tail.is_empty() {
             // Serialized samples contain only ASCII. Never append a new
             // observation to an interrupted write or trim an unrelated file.
-            let marker = "{\"agent\":";
-            if !(marker.starts_with(tail) || tail.starts_with(marker))
-                || m.len() != existing.len() as u64
-            {
-                return Err("unrecognized history tail".into());
+            if m.len() != existing.len() as u64 {
+                return Err("history changed".into());
             }
             out.set_len(prefix.len() as u64)?;
         }
@@ -453,6 +481,19 @@ impl Backtest {
             };
             baseline = Some(predict(pace.speed, 1));
             historical = prior.mean().map(|speed| predict(speed, prior.count));
+            // A positive reading near reset cannot refute a later warning.
+            // Require held-out evidence for both methods on the same windows
+            // before training the weekday reference.
+            if actual.is_none()
+                && (end.instant() == p.instant()
+                    || [&baseline, &historical]
+                        .into_iter()
+                        .flatten()
+                        .any(|prediction| prediction.at.is_some_and(|at| at > end.at)))
+            {
+                self.excluded.outcome_unknown += 1;
+                return;
+            }
             prior.sum += pace.speed;
             prior.max = prior.max.max(pace.speed);
             prior.count += 1;
@@ -572,11 +613,21 @@ pub fn report(directory: &Path, as_of: u64, ttl: u64) -> Result<Value> {
     let text = access::private_text(&directory.join(HISTORY_FILE), MAX_HISTORY_BYTES)?;
     let mut groups = BTreeMap::new();
     let (prefix, tail) = committed(&text);
+    // On a malformed row accept only an unambiguous top-level timestamp
+    // for replay filtering. An unreadable or repeated field cannot prove
+    // the damage happened after the cutoff.
+    #[derive(Deserialize)]
+    struct Timestamp {
+        at: u64,
+    }
     let mut invalid = 0u64;
     for line in prefix.lines() {
         let row = match serde_json::from_str::<Sample>(line) {
             Ok(row) if row.at > as_of => continue,
             Ok(row) if row.valid() && row.at <= i64::MAX as u64 => row,
+            Err(_) if serde_json::from_str::<Timestamp>(line).is_ok_and(|r| r.at > as_of) => {
+                continue;
+            }
             _ => {
                 invalid += 1;
                 // Do not bridge a damaged record. Preserve other meters

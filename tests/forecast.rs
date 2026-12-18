@@ -66,6 +66,66 @@ fn shared_readings_use_percentage_points_per_hour_and_expire() {
 }
 
 #[test]
+fn a_warning_needs_an_outcome_beyond_the_prediction_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    // Consuming 29 points in 600 s with 1 point left predicts zero
+    // at 600 + 600/29, or second 621. The third sample is itself within
+    // five minutes of reset. It cannot prove this warning false.
+    for (outcome, eligible, false_warnings, timed) in [
+        (None, 0, 0, 0),
+        (Some((610, 0.01)), 0, 0, 0),
+        (Some((800, 0.01)), 1, 1, 0),
+        (Some((650, 0.0)), 1, 0, 1),
+    ] {
+        let mut rows = vec![
+            sample(0, 900, 0.30),
+            sample(300, 900, 0.20),
+            sample(600, 900, 0.01),
+        ];
+        if let Some((at, balance)) = outcome {
+            rows.push(sample(at, 900, balance));
+        }
+        let week = 7 * 86400;
+        for (offset, left) in [(0, 0.8), (300, 0.7), (600, 0.6)] {
+            rows.push(sample(week + offset, week + 900, left));
+        }
+        let value = forecast(dir.path(), &rows, week + 600);
+        let meter = &value["meters"][0];
+        let score = &meter["backtest"];
+        assert_eq!(score["recent"]["false_warnings"], false_warnings);
+        assert_eq!(score["recent"]["timed"], timed);
+        assert_eq!(score["recent"]["absolute_error_seconds"], timed * 29);
+        assert_eq!(score["recent"]["windows"], eligible);
+        assert_eq!(score["same_weekday_utc"]["windows"], eligible);
+        assert_eq!(score["excluded"]["outcome_unknown"], 1 - eligible);
+        assert_eq!(
+            meter["projection"]["same_weekday_utc"]["support_windows"],
+            eligible
+        );
+    }
+}
+
+#[test]
+fn malformed_later_measurements_cannot_change_an_earlier_forecast() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = vec![
+        sample(0, 3600, 0.8),
+        sample(300, 3600, 0.7),
+        sample(600, 3600, 0.6),
+    ];
+    let before = forecast(dir.path(), &rows, 600);
+    let mut malformed = sample(601, 3600, 0.5);
+    malformed["remaining"] = json!("invalid");
+    rows.push(malformed);
+    let replay = forecast(dir.path(), &rows, 600);
+    assert_eq!(replay["invalid_rows"], 0);
+    assert_eq!(replay, before);
+    let after = forecast(dir.path(), &rows, 601);
+    assert_eq!(after["invalid_rows"], 1);
+    assert_eq!(after["meters"], json!([]));
+}
+
+#[test]
 fn backtest_uses_one_prediction_per_completed_window_and_no_future_consumption() {
     let dir = tempfile::tempdir().unwrap();
     let mut rows = vec![];
@@ -358,7 +418,7 @@ fn an_explicit_profile_cannot_be_switched_or_removed_in_place() {
     use std::process::Stdio;
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("source"), "").unwrap();
-    let open = |name: Option<&str>| {
+    let open = |name: Option<&str>, state: &str, forecast: &str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"));
         command.current_dir(dir.path()).args([
             "serve",
@@ -368,7 +428,9 @@ fn an_explicit_profile_cannot_be_switched_or_removed_in_place() {
             "source",
             "--codex-quota",
             "--forecast-dir",
-            "forecast",
+            forecast,
+            "--state-dir",
+            state,
         ]);
         if let Some(name) = name {
             command.args(["--forecast-profile", name]);
@@ -380,8 +442,32 @@ fn an_explicit_profile_cannot_be_switched_or_removed_in_place() {
             .unwrap()
     };
     let profile = format!("PRIVATE-{}", getrandom::u64().unwrap());
-    for _ in 0..2 {
-        let mut writer = open(Some(&profile));
+    let doctor = |alias: Option<&str>, state: &str, expected: bool| {
+        let config = dir.path().join("config.toml");
+        let option = alias
+            .map(|a| format!("forecast_profile='{a}'"))
+            .unwrap_or_default();
+        fs::write(&config, format!("state_dir='{state}'\nforecast_dir='forecast'\ncodex_quota=true\n{option}\n[sources]\ncodex='source'")).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
+            .current_dir(dir.path())
+            .args(["doctor", "--config", "config.toml"])
+            .output()
+            .unwrap();
+        for data in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(data).contains("PRIVATE"));
+        }
+        assert_eq!(output.status.success(), expected);
+    };
+    doctor(Some(&profile), "state", true);
+    assert!(!dir.path().join("forecast").exists());
+    assert!(!dir.path().join("state").exists());
+    for (state, forecast) in [
+        ("state", "forecast"),
+        ("state", "forecast"),
+        ("other", "other-trend"),
+    ] {
+        let mut writer = open(Some(&profile), state, forecast);
         let mut url = String::new();
         BufReader::new(writer.stdout.take().unwrap())
             .read_line(&mut url)
@@ -390,8 +476,16 @@ fn an_explicit_profile_cannot_be_switched_or_removed_in_place() {
         writer.wait().unwrap();
         assert!(url.starts_with("http://127.0.0.1:"));
     }
+    let binding = dir.path().join("forecast/profile.keyed");
+    let original = fs::read(&binding).unwrap();
+    doctor(Some(&profile), "state", true);
+    doctor(Some(&profile), "new-state", false);
+    assert!(!dir.path().join("new-state").exists());
+    doctor(Some(&profile), "other", false);
     for alias in [None, Some("PRIVATE-second")] {
-        let mut writer = open(alias);
+        doctor(alias, "state", false);
+        assert_eq!(fs::read(&binding).unwrap(), original);
+        let mut writer = open(alias, "state", "forecast");
         let mut url = String::new();
         BufReader::new(writer.stdout.take().unwrap())
             .read_line(&mut url)

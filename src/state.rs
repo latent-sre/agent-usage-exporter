@@ -31,7 +31,7 @@ impl State {
         }
         Ok(())
     }
-    pub async fn preview(dir: &Path) -> Result<&'static str> {
+    pub fn existing_private_dir(dir: &Path) -> Result<bool> {
         let directory = match crate::reader::directory(dir) {
             Ok(fd) => fd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -40,7 +40,7 @@ impl State {
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or(Path::new("."));
                 crate::reader::directory(parent)?;
-                return Ok("new");
+                return Ok(false);
             }
             Err(e) => return Err(e.into()),
         };
@@ -48,17 +48,28 @@ impl State {
         if m.uid() != rustix::process::getuid().as_raw() || m.mode() & 0o077 != 0 {
             return Err("unsafe".into());
         }
+        Ok(true)
+    }
+
+    pub async fn preview(dir: &Path) -> Result<Option<Key>> {
+        if !Self::existing_private_dir(dir)? {
+            return Ok(None);
+        }
         Self::check_files(dir)?;
         let file = dir.join("live.sqlite");
         if !file.try_exists()? || fs::metadata(&file)?.len() == 0 {
-            return Ok("new");
+            return Ok(None);
         }
         let mut db = SqliteConnection::connect_with(
             &SqliteConnectOptions::new().filename(file).read_only(true),
         )
         .await?;
         Self::validate_schema(&mut db).await?;
-        Ok("private-v1")
+        // Check profile bindings using the same key as the live writer.
+        let secret: Vec<u8> = sqlx::query_scalar("SELECT secret FROM settings")
+            .fetch_one(&mut db)
+            .await?;
+        Ok(Some(secret.try_into().map_err(|_| "invalid state")?))
     }
     async fn validate_schema(db: &mut SqliteConnection) -> Result<()> {
         let versions: Vec<(i64, i64)> =
