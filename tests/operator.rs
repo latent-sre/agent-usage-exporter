@@ -783,3 +783,27 @@ async fn activity_distinguishes_failed_quota_reader_from_expired_balance() {
         }
     }
 }
+
+#[test]
+fn copied_codex_context_cannot_assign_the_parent_route_or_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = codex::spawn("2026-01-01T00:00:01Z")
+        .iter()
+        .map(|row| format!("{row}\n"))
+        .collect::<String>()
+        .replace("parent\"", "PRIVATE-parent\"")
+        .replace("child\"", "PRIVATE-child\"");
+    fs::write(dir.path().join("thread"), body).unwrap();
+    assert!(
+        run(dir.path(), &["import", "--codex", "thread"])
+            .status
+            .success()
+    );
+    let result = run(dir.path(), &["report", "--workloads"]);
+    assert!(result.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["by_provider"], serde_json::json!({"openai":93}));
+    assert_eq!(report["detail"][0]["workload"], "fork");
+    assert_eq!(report["detail"][0]["usage"]["tokens"], 93);
+    assert!(report["detail"][0]["session"].is_number());
+}

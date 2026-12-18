@@ -58,6 +58,8 @@ The original panel must show 2,160 OpenCode tokens and 80 Codex tokens for the s
 
 Point `--binary` at the verified v0.2 executable. Add `--recovery` to check restarts. With RC2, add `--check-activity` to also check the authenticated dashboard’s provider breakdown, quota health and Codex session and version fields. Omit `--check-activity` with RC1, which lacks those fields. This opt-in check requires `--opencode` and cannot be combined with `--upgrade-from`.
 
+For a source build with Codex thread-spawn support after RC2, add `--codex-spawn` to the OpenCode exercise. A copied parent header and its 620-token snapshot must contribute zero. The child's complete first response supplies the 80 Codex tokens on OpenAI. The two OpenCode steps still supply 2,160. Use `--check-activity --recovery` to verify the authenticated route, turns, restart and recovery with this variant. Keep the default fixture for earlier binaries.
+
 ### Restart recovery
 
 For the OpenCode exercise, add `--recovery` to keep the WAL writer open across two restarts. The first has no intervening write and must show zero recovered and zero live. The second adds a completion while the exporter is stopped. Verify 1,080 recovered with zero live usage at all five destinations. A fresh step must then add only 1,080 live. See the [load exercise](../docs/qualification.md#opencode-operating-checks) for resource and outage checks.
