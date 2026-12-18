@@ -486,52 +486,84 @@ fn simultaneous_conflicts_do_not_select_a_balance_or_reset_by_file_order() {
 }
 
 #[test]
-fn disputed_terminal_reset_preserves_the_next_independent_window() {
+fn disputed_terminal_reset_preserves_clean_windows_in_all_twelve_orders() {
     let dir = tempfile::tempdir().unwrap();
-    for (a, b) in [(20_800, 20_900), (20_900, 20_800)] {
-        let mut rows = vec![
-            sample(10_000, 20_800, 0.20),
-            sample(11_800, 20_800, 0.15),
-            sample(13_600, 20_800, 0.10),
-            sample(20_799, a, 0.05),
-            sample(20_799, b, 0.05),
-            sample(20_799, a, 0.05),
-        ];
-        let disputed = forecast(dir.path(), &rows, 20_850);
-        let meter = &disputed["meters"][0];
-        assert_eq!(meter["withheld"], "conflicting_observations");
-        assert!(meter["reset"].is_null());
-        assert_eq!(meter["backtest"]["excluded"]["conflicting_observations"], 0);
-        // Do not split at the earlier of the two advertised deadlines.
-        let mut early = rows.clone();
-        early.push(sample(20_850, 31_650, 0.8));
-        assert_eq!(
-            forecast(dir.path(), &early, 20_850)["meters"][0]["independent_windows"],
-            1
-        );
-        let next = 614_800;
-        for t in [next, next + 604_800] {
-            rows.extend([
-                sample(t, t + 10_800, 0.20),
-                sample(t + 1800, t + 10_800, 0.15),
-                sample(t + 3600, t + 10_800, 0.10),
-            ]);
-            if t == next {
-                rows.push(sample(t + 7260, t + 10_800, 0.0));
+    // Place the two distinct receipts in any two of four positions. The
+    // other two are exact duplicates, so this generates 4 * 3 unique orders.
+    for first in 0..4 {
+        for last in (0..4).filter(|i| *i != first) {
+            let mut deadlines = [20_900; 4];
+            deadlines[first] = 20_800;
+            deadlines[last] = 20_950;
+            let mut rows = vec![
+                sample(10_000, 20_800, 0.30),
+                sample(11_800, 20_800, 0.20),
+                sample(13_600, 20_800, 0.10),
+            ];
+            rows.extend(deadlines.map(|reset| sample(20_799, reset, 0.05)));
+            let disputed = forecast(dir.path(), &rows, 20_949);
+            let meter = &disputed["meters"][0];
+            assert_eq!(meter["withheld"], "conflicting_observations");
+            assert!(meter["reset"].is_null() && meter["observed_remaining_percent"].is_null());
+            assert!(meter.get("disputed_until").is_none());
+            assert_eq!(meter["backtest"]["excluded"]["conflicting_observations"], 0);
+            assert_eq!(
+                forecast(dir.path(), &rows, 20_950)["meters"][0]["backtest"]["excluded"]["conflicting_observations"],
+                1
+            );
+            let mut early = rows.clone();
+            early.push(sample(20_949, 30_000, 0.6));
+            assert_eq!(
+                forecast(dir.path(), &early, 20_949)["meters"][0]["independent_windows"],
+                1
+            );
+            for t in [20_950, 614_800] {
+                let mut trial = rows.clone();
+                let next = t + 604_800;
+                for start in [t, next] {
+                    let reset = start + 10_800;
+                    trial.extend([
+                        sample(start, reset, 0.20),
+                        sample(start + 1800, reset, 0.15),
+                        sample(start + 3600, reset, 0.10),
+                    ]);
+                    if start == t {
+                        trial.push(sample(start + 7260, reset, 0.0));
+                    }
+                }
+                let result = forecast(dir.path(), &trial, next + 3600);
+                let meter = &result["meters"][0];
+                assert_eq!(meter["independent_windows"], 3, "{deadlines:?} at {t}");
+                assert_eq!(meter["backtest"]["excluded"]["conflicting_observations"], 1);
+                let recent = &meter["backtest"]["recent"];
+                assert_eq!(recent["windows"], 1);
+                assert_eq!(recent["timed"], 1);
+                assert_eq!(recent["absolute_error_seconds"], 60);
+                assert_eq!(
+                    meter["projection"]["same_weekday_utc"]["support_windows"],
+                    1
+                );
             }
         }
-        let result = forecast(dir.path(), &rows, next + 604_800 + 3600);
-        let meter = &result["meters"][0];
-        assert_eq!(meter["independent_windows"], 3);
-        assert_eq!(meter["backtest"]["excluded"]["conflicting_observations"], 1);
-        let recent = &meter["backtest"]["recent"];
-        assert_eq!(recent["windows"], 1);
-        assert_eq!(recent["timed"], 1);
-        assert_eq!(recent["absolute_error_seconds"], 60);
-        assert_eq!(
-            meter["projection"]["same_weekday_utc"]["support_windows"],
-            1
-        );
+    }
+}
+
+#[test]
+fn missing_deadline_in_a_tie_cannot_establish_a_new_period() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut missing = sample(10_000, 20_800, 0.1);
+    missing["reset"] = Value::Null;
+    let mut tied = [
+        sample(10_000, 20_800, 0.1),
+        missing,
+        sample(10_000, 20_900, 0.1),
+    ];
+    for _ in 0..3 {
+        let mut rows = tied.to_vec();
+        rows.push(sample(614_800, 625_600, 0.2));
+        let report = forecast(dir.path(), &rows, 614_800);
+        assert_eq!(report["meters"][0]["independent_windows"], 1);
+        tied.rotate_left(1);
     }
 }
 

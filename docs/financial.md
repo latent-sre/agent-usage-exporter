@@ -97,10 +97,10 @@ The [JSON contract](openapi.json) lists the values of `financial.comparison_gaps
 | `missing_scanner_evidence` | Check for missing scans, hybrid deliveries or ledger migrations. Reconcile the original inputs in a fresh ledger. |
 | `unresolved_baseline` | Reconcile the missing prefix of a cumulative Codex observation. |
 | `missing_quantities` | Check whether every required token quantity is known. |
-| `unpriced_tokens` | Check effective dates, provider, model and available price classes. |
+| `unpriced_tokens` | Check effective prices by date, provider, model and token class. |
 | `disputed_evidence` | Review competing revisions or undated suppressions. |
 | `undated_usage` | Resolve unknown event dates before assigning usage to a month. |
 | `unbounded_exclusions` | Review invalid or ambiguous rows whose effect cannot be bounded to a period. |
 | `deleted_usage` | Review suppressed usage inside the period. |
 | `incomplete_statement` | Supply charges, subscriptions and credits, including explicit zeroes where known. |
-| `unpriced_interval` | Verify rate coverage for the full usage interval, including increments entirely inside the statement. |
+| `unpriced_interval` | Check for a consistent price throughout the usage interval, even when it falls entirely inside the statement. |

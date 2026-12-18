@@ -267,27 +267,36 @@ def verify_forecasts(page, binary, root):
     history.touch(mode=0o600)
     (root / "empty").write_text("")
     now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
-    with history.open("w") as out:
-        for i in range(3):
-            start = now - 3600 - (2 - i) * 604800
-            levels = [(0, .2), (1800, .15), (3600, .1)]
-            if i < 2:
-                levels.append((7260, 0))
-            if i == 1:
-                levels.append((10799, .8))
-            for delta, left in levels:
-                print(json.dumps(dict(agent="codex", bucket="primary", window="weekly",
-                                      at=start + delta, reset=start + 10800, remaining=left)), file=out)
+    # Three scoreable periods on the same UTC weekday. The third
+    # weekday prediction has support from the first two. A refill in
+    # another period must contribute neither a score nor support.
+    rows = []
+    for i in range(5):
+        start = now - 3600 - (4 - i) * 604800
+        levels = [(0, .2), (1800, .15), (3600, .1)]
+        if i < 4:
+            levels.append((7260, 0))
+        if i == 1:
+            levels.append((10799, .8))
+        for delta, left in levels:
+            rows.append(dict(agent="codex", bucket="primary", window="weekly",
+                             at=start + delta, reset=start + 10800, remaining=left))
     command = ["serve", "--codex", "empty", "--codex-quota", "--forecast-dir", "trend",
                "--scrape-token-file", "auth"]
-    with opened(page, binary, root, command):
-        page.get_by_role("button", name="Subscriptions").click()
-        score = page.get_by_role("table", name="Forecast history", exact=False)
-        score.wait_for(timeout=12000)
-        values = score.locator("tbody tr").first.locator("td").all_text_contents()
-        assert values == ["Recent", "1", "0", "0", "0", "1", "60 s"], values
-        assert "balance increased · 1" in page.locator("#content").text_content()
-        assert "Above sustainable pace" in page.locator("#content").text_content()
+    for withheld in (True, False):
+        observations = rows[:-1] if withheld else rows
+        history.write_text("".join(json.dumps(row) + "\n" for row in observations))
+        with opened(page, binary, root, command):
+            page.get_by_role("button", name="Subscriptions").click()
+            score = page.get_by_role("table", name="Forecast history", exact=False)
+            score.wait_for(timeout=12000)
+            assert "Support windows" in score.locator("th").all_text_contents()
+            values = score.locator("tbody tr")
+            assert values.first.locator("td").all_text_contents() == ["Recent", "3", "1", "0", "0", "0", "3", "60 s"]
+            assert values.last.locator("td").all_text_contents() == ["Same weekday", "3", "2", "2", "0", "0", "1", "60 s"]
+            content = page.locator("#content").text_content()
+            assert "balance increased · 1" in content
+            assert ("Withheld · stale" if withheld else "Above sustainable pace") in content
 
 
 if __name__ == "__main__":

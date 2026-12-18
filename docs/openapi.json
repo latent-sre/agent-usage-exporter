@@ -90,11 +90,12 @@
           "withheld": {"enum": [null,"missing_reset","missing_ratio","sparse","discontinuous","stale","refresh_required","conflicting_observations"]},
           "backtest": {
             "type": "object",
-            "required": ["prediction_at","recent","same_weekday_utc"],
+            "required": ["prediction_at","recent","same_weekday_utc","excluded"],
             "properties": {
               "prediction_at": {"const": "third_observation"},
               "excluded": {
                 "type": "object", "description": "Windows excluded before scoring either method, one reason per window",
+                "required": ["conflicting_observations","inconsistent_reset","missing_ratio","balance_increased","outcome_unknown"],
                 "properties": {
                   "conflicting_observations": {"type":"integer","minimum":0},
                   "inconsistent_reset": {"type":"integer","minimum":0},

@@ -35,7 +35,14 @@ pub struct Forecast {
     quota_ttl: u64,
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Clone)]
+#[derive(Clone, Copy)]
+enum Dispute {
+    Balance,
+    // Latest advertised deadline, or no upper bound if any receipt omitted it.
+    Reset(Option<u64>),
+}
+
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Sample {
     agent: Agent,
@@ -46,16 +53,30 @@ struct Sample {
     subsec_ns: u32,
     reset: Option<u64>,
     remaining: Option<f64>,
-    // Derived only while reading. Never accept a conflict flag from disk.
+    // Computed while reading. A file cannot declare or clear a dispute.
     #[serde(skip)]
-    conflict: bool,
-    // An upper bound for separating windows, never a reported reset.
-    #[serde(skip)]
-    disputed_until: Option<u64>,
+    dispute: Option<Dispute>,
 }
 impl Sample {
     fn boundary(&self) -> Option<u64> {
-        self.reset.or(self.disputed_until)
+        match self.dispute {
+            Some(Dispute::Reset(bound)) => bound,
+            _ => self.reset,
+        }
+    }
+
+    // Called only for the same meter and instant. Compare the two observed
+    // fields, never derived state. A later copy cannot undo an earlier tie.
+    fn reconcile(&mut self, next: &Self) {
+        if self.reset != next.reset || matches!(self.dispute, Some(Dispute::Reset(_))) {
+            let bound = self.boundary().zip(next.reset).map(|(a, b)| a.max(b));
+            self.dispute = Some(Dispute::Reset(bound));
+            self.reset = None;
+            self.remaining = None;
+        } else if self.remaining != next.remaining {
+            self.dispute = Some(Dispute::Balance);
+            self.remaining = None;
+        }
     }
 
     fn instant(&self) -> u128 {
@@ -207,8 +228,7 @@ impl Recorder {
                 at: r.observed.unix_timestamp() as u64,
                 subsec_ns: r.observed.nanosecond(),
                 reset: r.reset,
-                conflict: false,
-                disputed_until: None,
+                dispute: None,
                 remaining: match r.balance {
                     Balance::Ratio(n) => Some(n),
                     _ => None,
@@ -390,7 +410,7 @@ fn weekday(at: u64) -> usize {
 impl Backtest {
     fn complete(&mut self, window: &[Sample]) {
         let Some(end) = window.last() else { return };
-        if window.iter().any(|r| r.conflict) {
+        if window.iter().any(|r| r.dispute.is_some()) {
             self.excluded.conflicting_observations += 1;
             return;
         }
@@ -449,7 +469,7 @@ fn projection(
     as_of: u64,
     ttl: u64,
 ) -> std::result::Result<Value, Withheld> {
-    if last.conflict {
+    if last.dispute.is_some() {
         return Err(Withheld::ConflictingObservations);
     }
     let reset = last.reset.ok_or(Withheld::MissingReset)?;
@@ -492,16 +512,7 @@ fn meter(mut rows: Vec<Sample>, as_of: u64, ttl: u64) -> Result<Value> {
         if next.instant() != kept.instant() {
             return false;
         }
-        if next != kept {
-            kept.conflict = true;
-            kept.remaining = None;
-            if next.reset != kept.reset || kept.disputed_until.is_some() {
-                // Only separate a subsequent period once every advertised
-                // deadline has passed. An absent deadline provides no bound.
-                kept.disputed_until = kept.boundary().zip(next.reset).map(|(a, b)| a.max(b));
-                kept.reset = None;
-            }
-        }
+        kept.reconcile(next);
         true
     });
     let last = rows.last().ok_or("empty")?;
