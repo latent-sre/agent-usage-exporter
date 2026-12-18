@@ -34,10 +34,27 @@ A null projection carries one `withheld` reason.
 | `sparse` | Fewer than three observations or less than ten minutes of coverage |
 | `discontinuous` | Too little consistent evidence after an interruption or contradiction |
 | `refresh_required` | A projected exhaustion has already passed without a confirming reading |
+| `conflicting_observations` | In the post-RC1 build, simultaneous readings disagree. The balance is unknown and a reset appears only if all copies agree. |
 
 ## Comparison
 
-The [synthetic trial](../tests/forecast.rs) scores one prediction at the third observation per independent reset, using only the prefix available then. Score a completed period only with observed exhaustion or a final observation within five minutes of reset and compatible ratio and reset evidence. Exact repeats collapse. Contradictory readings at one instant exclude the whole affected window from both scoring and later weekday estimates, regardless of input order. Timing uses the first observed zero, so it includes sampling delay. The alternative averages earlier eligible third-observation rates for the same UTC weekday and requires two previous periods. A backtest's `support_windows` describes its last issued prediction and is zero before the first prediction.
+The post-RC1 build groups receipts at the same nanosecond before determining reset boundaries. It discards conflicting balances independently of input order. Three later consistent readings spanning at least ten minutes can restore a projection. The conflicted window remains ineligible for historical comparisons.
+
+In Subscriptions, **Forecast history** shows each method’s eligible windows, support windows, withheld predictions, false warnings, missed exhaustions and mean absolute timing error. Support describes the last issued prediction and stays visible when the current projection is withheld. It is zero before a method first makes a prediction. For a method with no timed predictions the mean is unknown. Use the same meter, profile and observation cutoff for CLI comparisons. A withheld forecast counts against the method’s coverage even if the final outcome is known.
+
+`backtest.excluded` counts disqualified windows separately from withheld predictions. The first applicable reason wins in the order below. The current unfinished window remains outside these counts.
+
+| Reason | Interpretation |
+| --- | --- |
+| `conflicting_observations` | Receipts disagree at a single instant. |
+| `inconsistent_reset` | The reset changed, was missing within the window or had elapsed by the last observation. |
+| `missing_ratio` | A fractional reading was absent. |
+| `balance_increased` | A refill, adjustment or profile switch could invalidate the outcome. A zero followed by a positive balance before the same reset cannot confirm exhaustion. |
+| `outcome_unknown` | No observed zero and no final reading close enough to reset. |
+
+Only windows with an identifiable end can be evaluated. When simultaneous final receipts give different deadlines, the reported reset stays unknown. The latest of those deadlines bounds the excluded period so a later clean window can still be scored. If a deadline is missing, the period can remain open. Neither excluded windows nor unscored predictions establish prediction accuracy. The [browser check](../examples/check-dashboard.py) includes three timed exhaustions, one excluded refill and one ongoing period. It checks the last prediction’s support while the current forecast is stale and again after a fresh reading.
+
+The [synthetic trial](../tests/forecast.rs) scores one prediction at the third observation per independent reset, using only the prefix available then. Score a completed period only with observed exhaustion or a final observation within five minutes of reset and compatible ratio and reset evidence. Timing uses the first observed zero, so it includes sampling delay. The alternative averages earlier eligible third-observation rates for the same UTC weekday and requires two previous periods.
 
 In a separate mixed-weekday trial, rates of 5 and 7 on the same UTC weekday give a reference of 6. A 30-point reading on another day contributes nothing. The current 9-point pace exceeds both earlier same-day rates. With 20 points left and two hours to reset, averaging all three previous days would predict 28 points of use and raise a false warning. The same-day estimate predicts 12 points of use and correctly avoids it. The `same_weekday_utc` block reports the support count and sets `above_historical_range` only when at least two eligible windows exist. This compares the current pace against earlier third-observation rates. It can flag an unusual pace, but differences in sampling or workload can explain it. With less support, the reference and flag stay null. `above_sustainable_rate` compares the pace only to the present balance and reset.
 

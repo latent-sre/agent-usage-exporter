@@ -78,6 +78,12 @@ Check the agent, examined count and `effective_at` (the start of the last comple
 
 For periods starting at or after that instant, the report counts the input under `retired_sources` and skips only its freshness and date-coverage checks. Earlier periods still require coverage through their end. At least one other input must establish current coverage. Existing events, exclusions and unresolved observations remain in force. Importing the same selection again reactivates it. Unread or lost scans cannot be retired.
 
+### Reading the Costs view
+
+In the post-RC1 [dashboard](dashboard.md), the five cash-flow lines cover the entire statement. Reset usage filters to see the comparison. A single difference, a bounded range and a withheld comparison are distinct outcomes. Inspect the reported reasons before trusting a partial estimate. Where amounts exceed the browser’s exact integer range, use the downloaded report with an exact integer reader.
+
+The [browser exercise](../examples/check-dashboard.py) imports into an empty account with a $20 subscription. A fully scanned empty month yields a −$20 difference. A Codex reading of 10 input and 10 output tokens crossing the start of March adds between 0 and 30 nanodollars at synthetic inclusive rates of 1 and 2. Only a range is available. Removing the rates withholds the comparison and leaves the statement visible.
+
 ### Comparison gaps
 
 The [JSON contract](openapi.json) lists the values of `financial.comparison_gaps`. Multiple reasons can apply. When this list is empty, inspect `uncertain_intervals` to distinguish a point comparison from a supported range.
@@ -91,10 +97,10 @@ The [JSON contract](openapi.json) lists the values of `financial.comparison_gaps
 | `missing_scanner_evidence` | Check for missing scans, hybrid deliveries or ledger migrations. Reconcile the original inputs in a fresh ledger. |
 | `unresolved_baseline` | Reconcile the missing prefix of a cumulative Codex observation. |
 | `missing_quantities` | Check whether every required token quantity is known. |
-| `unpriced_tokens` | Check effective dates, provider, model and available price classes. |
+| `unpriced_tokens` | Check effective prices by date, provider, model and token class. |
 | `disputed_evidence` | Review competing revisions or undated suppressions. |
 | `undated_usage` | Resolve unknown event dates before assigning usage to a month. |
 | `unbounded_exclusions` | Review invalid or ambiguous rows whose effect cannot be bounded to a period. |
 | `deleted_usage` | Review suppressed usage inside the period. |
 | `incomplete_statement` | Supply charges, subscriptions and credits, including explicit zeroes where known. |
-| `unpriced_interval` | Verify rate coverage for the full usage interval, including increments entirely inside the statement. |
+| `unpriced_interval` | Check for a consistent price throughout the usage interval, even when it falls entirely inside the statement. |

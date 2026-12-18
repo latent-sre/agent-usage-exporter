@@ -447,11 +447,153 @@ fn contradictory_instants_neither_score_nor_train_weekday_estimates() {
             );
             assert_eq!(meter["backtest"]["same_weekday_utc"]["windows"], accepted);
             assert_eq!(
+                meter["backtest"]["excluded"]["conflicting_observations"],
+                1 - accepted
+            );
+            assert_eq!(
                 meter["projection"]["same_weekday_utc"]["support_windows"],
                 accepted
             );
         }
     }
+}
+
+#[test]
+fn simultaneous_conflicts_do_not_select_a_balance_or_reset_by_file_order() {
+    let dir = tempfile::tempdir().unwrap();
+    for reset in [18000, 19000] {
+        let mut rows = vec![
+            sample(0, 18000, 0.9),
+            sample(600, 18000, 0.8),
+            sample(1200, 18000, 0.7),
+            sample(1200, reset, 0.3),
+        ];
+        let first = forecast(dir.path(), &rows, 1200);
+        rows.swap(2, 3);
+        assert_eq!(first, forecast(dir.path(), &rows, 1200));
+        let meter = &first["meters"][0];
+        assert!(meter["observed_remaining_percent"].is_null());
+        assert_eq!(meter["reset"], json!((reset == 18000).then_some(reset)));
+        assert_eq!(meter["withheld"], "conflicting_observations");
+        rows.extend([sample(1500, 18000, 0.5), sample(1800, 18000, 0.48)]);
+        assert!(forecast(dir.path(), &rows, 1800)["meters"][0]["projection"].is_null());
+        rows.push(sample(2100, 18000, 0.46));
+        assert_eq!(
+            forecast(dir.path(), &rows, 2100)["meters"][0]["projection"]["observations"],
+            3
+        );
+    }
+}
+
+#[test]
+fn disputed_terminal_reset_preserves_clean_windows_in_all_twelve_orders() {
+    let dir = tempfile::tempdir().unwrap();
+    // Place the two distinct receipts in any two of four positions. The
+    // other two are exact duplicates, so this generates 4 * 3 unique orders.
+    for first in 0..4 {
+        for last in (0..4).filter(|i| *i != first) {
+            let mut deadlines = [20_900; 4];
+            deadlines[first] = 20_800;
+            deadlines[last] = 20_950;
+            let mut rows = vec![
+                sample(10_000, 20_800, 0.30),
+                sample(11_800, 20_800, 0.20),
+                sample(13_600, 20_800, 0.10),
+            ];
+            rows.extend(deadlines.map(|reset| sample(20_799, reset, 0.05)));
+            let disputed = forecast(dir.path(), &rows, 20_949);
+            let meter = &disputed["meters"][0];
+            assert_eq!(meter["withheld"], "conflicting_observations");
+            assert!(meter["reset"].is_null() && meter["observed_remaining_percent"].is_null());
+            assert!(meter.get("disputed_until").is_none());
+            assert_eq!(meter["backtest"]["excluded"]["conflicting_observations"], 0);
+            assert_eq!(
+                forecast(dir.path(), &rows, 20_950)["meters"][0]["backtest"]["excluded"]["conflicting_observations"],
+                1
+            );
+            let mut early = rows.clone();
+            early.push(sample(20_949, 30_000, 0.6));
+            assert_eq!(
+                forecast(dir.path(), &early, 20_949)["meters"][0]["independent_windows"],
+                1
+            );
+            for t in [20_950, 614_800] {
+                let mut trial = rows.clone();
+                let next = t + 604_800;
+                for start in [t, next] {
+                    let reset = start + 10_800;
+                    trial.extend([
+                        sample(start, reset, 0.20),
+                        sample(start + 1800, reset, 0.15),
+                        sample(start + 3600, reset, 0.10),
+                    ]);
+                    if start == t {
+                        trial.push(sample(start + 7260, reset, 0.0));
+                    }
+                }
+                let result = forecast(dir.path(), &trial, next + 3600);
+                let meter = &result["meters"][0];
+                assert_eq!(meter["independent_windows"], 3, "{deadlines:?} at {t}");
+                assert_eq!(meter["backtest"]["excluded"]["conflicting_observations"], 1);
+                let recent = &meter["backtest"]["recent"];
+                assert_eq!(recent["windows"], 1);
+                assert_eq!(recent["timed"], 1);
+                assert_eq!(recent["absolute_error_seconds"], 60);
+                assert_eq!(
+                    meter["projection"]["same_weekday_utc"]["support_windows"],
+                    1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_deadline_in_a_tie_cannot_establish_a_new_period() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut missing = sample(10_000, 20_800, 0.1);
+    missing["reset"] = Value::Null;
+    let mut tied = [
+        sample(10_000, 20_800, 0.1),
+        missing,
+        sample(10_000, 20_900, 0.1),
+    ];
+    for _ in 0..3 {
+        let mut rows = tied.to_vec();
+        rows.push(sample(614_800, 625_600, 0.2));
+        let report = forecast(dir.path(), &rows, 614_800);
+        assert_eq!(report["meters"][0]["independent_windows"], 1);
+        tied.rotate_left(1);
+    }
+}
+
+#[test]
+fn exhausted_then_refilled_before_reset_cannot_validate_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = vec![
+        sample(0, 10800, 0.2),
+        sample(1800, 10800, 0.15),
+        sample(3600, 10800, 0.1),
+        sample(7200, 10800, 0.0),
+        sample(10799, 10800, 0.8),
+    ];
+    for i in 1..=2 {
+        let t = i * 604800;
+        rows.extend([
+            sample(t, t + 10800, 0.2),
+            sample(t + 1800, t + 10800, 0.15),
+            sample(t + 3600, t + 10800, 0.1),
+        ]);
+    }
+    let report = forecast(dir.path(), &rows, 2 * 604800 + 3600);
+    let meter = &report["meters"][0];
+    assert_eq!(meter["backtest"]["recent"]["windows"], 0);
+    assert_eq!(meter["backtest"]["excluded"]["balance_increased"], 1);
+    assert_eq!(meter["backtest"]["excluded"]["outcome_unknown"], 1);
+    assert_eq!(
+        meter["projection"]["same_weekday_utc"]["support_windows"],
+        0
+    );
 }
 
 #[test]

@@ -130,12 +130,12 @@ async fn claude_quota_is_independent_of_tokens_codex_and_polling() {
     assert!(!body.contains("ai_quota_remaining_ratio{") && !body.contains("ai_quota_exhausted{"));
     let file = root.join("quota/claude-quota.json");
     let saved = fs::read(&file).unwrap();
-    fs::write(&file, "PRIVATE").unwrap();
+    replace_quota_snapshot(&file, b"PRIVATE");
     let rejection = r#"ai_collector_quota_rejections_total{agent="claude",reason="schema"} 1"#;
     server.expect(&[UP, down, rejection]).await;
     tokio::time::sleep(Duration::from_millis(1150)).await;
     server.expect(&[down, rejection]).await;
-    fs::write(&file, saved).unwrap();
+    replace_quota_snapshot(&file, &saved);
     limits(
         root,
         json!({"five_hour":{"used_percentage":0,"resets_at":next}}),

@@ -479,13 +479,13 @@ async fn go_quota_has_three_independent_meters_and_no_assumed_month_length() {
     assert!(!body.contains(r#"ai_tokens_total{agent="opencode""#));
     ready(&standalone, 200).await;
     let snapshot = fs::read(&file).unwrap();
-    fs::write(&file, b"{} invalid").unwrap();
+    replace_quota_snapshot(&file, b"{} invalid");
     standalone.expect(&[down]).await;
     ready(&standalone, 503).await;
     // An unchanged invalid snapshot must remain unhealthy on subsequent polls.
     tokio::time::sleep(Duration::from_millis(1150)).await;
     ready(&standalone, 503).await;
-    fs::write(&file, snapshot).unwrap();
+    replace_quota_snapshot(&file, &snapshot);
     ready(&standalone, 200).await;
     response["usage"]["weekly"]["percent"] = json!(0);
     response["usage"]["weekly"]["resetsAt"] = json!(expiry(7));

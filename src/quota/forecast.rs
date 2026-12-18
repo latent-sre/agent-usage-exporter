@@ -35,7 +35,14 @@ pub struct Forecast {
     quota_ttl: u64,
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Clone)]
+#[derive(Clone, Copy)]
+enum Dispute {
+    Balance,
+    // Latest advertised deadline, or no upper bound if any receipt omitted it.
+    Reset(Option<u64>),
+}
+
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Sample {
     agent: Agent,
@@ -46,8 +53,32 @@ struct Sample {
     subsec_ns: u32,
     reset: Option<u64>,
     remaining: Option<f64>,
+    // Computed while reading. A file cannot declare or clear a dispute.
+    #[serde(skip)]
+    dispute: Option<Dispute>,
 }
 impl Sample {
+    fn boundary(&self) -> Option<u64> {
+        match self.dispute {
+            Some(Dispute::Reset(bound)) => bound,
+            _ => self.reset,
+        }
+    }
+
+    // Called only for the same meter and instant. Compare the two observed
+    // fields, never derived state. A later copy cannot undo an earlier tie.
+    fn reconcile(&mut self, next: &Self) {
+        if self.reset != next.reset || matches!(self.dispute, Some(Dispute::Reset(_))) {
+            let bound = self.boundary().zip(next.reset).map(|(a, b)| a.max(b));
+            self.dispute = Some(Dispute::Reset(bound));
+            self.reset = None;
+            self.remaining = None;
+        } else if self.remaining != next.remaining {
+            self.dispute = Some(Dispute::Balance);
+            self.remaining = None;
+        }
+    }
+
     fn instant(&self) -> u128 {
         u128::from(self.at) * NANOS_PER_SECOND + u128::from(self.subsec_ns)
     }
@@ -197,6 +228,7 @@ impl Recorder {
                 at: r.observed.unix_timestamp() as u64,
                 subsec_ns: r.observed.nanosecond(),
                 reset: r.reset,
+                dispute: None,
                 remaining: match r.balance {
                     Balance::Ratio(n) => Some(n),
                     _ => None,
@@ -243,6 +275,7 @@ enum Withheld {
     MissingRatio,
     Stale,
     RefreshRequired,
+    ConflictingObservations,
 }
 
 struct Pace {
@@ -259,15 +292,14 @@ fn rate(rows: &[Sample]) -> std::result::Result<Pace, Withheld> {
     let mut start = 0;
     for (i, pair) in recent.windows(2).enumerate().rev() {
         let (a, b) = (&pair[0], &pair[1]);
-        if b.instant() == a.instant()
-            || b.instant() - a.instant() > HOUR_NS
+        if b.instant() - a.instant() > HOUR_NS
             || a.reset != b.reset
             || a.remaining.is_none()
             || b.remaining.is_none()
             || b.remaining > a.remaining
         {
-            // Neither member of a contradictory pair is trustworthy.
-            start = i + 1 + usize::from(a.instant() == b.instant());
+            // A conflict has no balance. Start after it on the next clean reading.
+            start = i + 1;
             break;
         }
     }
@@ -353,8 +385,19 @@ impl Weekday {
     }
 }
 
+// Count at most one exclusion per window, before scoring either method.
+#[derive(Default, Serialize)]
+struct Excluded {
+    conflicting_observations: usize,
+    inconsistent_reset: usize,
+    missing_ratio: usize,
+    balance_increased: usize,
+    outcome_unknown: usize,
+}
+
 #[derive(Default)]
 struct Backtest {
+    excluded: Excluded,
     baseline: Score,
     weekday: Score,
     history: [Weekday; 7],
@@ -367,19 +410,23 @@ fn weekday(at: u64) -> usize {
 impl Backtest {
     fn complete(&mut self, window: &[Sample]) {
         let Some(end) = window.last() else { return };
+        if window.iter().any(|r| r.dispute.is_some()) {
+            self.excluded.conflicting_observations += 1;
+            return;
+        }
         let Some(reset) = end.reset else { return };
-        // An elapsed status line is valid evidence, but cannot establish
-        // the outcome before expiry. Require an observed end or exhaustion.
-        // Exact repeats were collapsed after sorting. A remaining tie can
-        // change either the third observation or the apparent outcome.
-        if end.at >= reset
-            || window
-                .windows(2)
-                .any(|pair| pair[0].instant() == pair[1].instant())
-            || window
-                .iter()
-                .any(|r| r.reset != Some(reset) || r.remaining.is_none())
-        {
+        if end.at >= reset || window.iter().any(|r| r.reset != Some(reset)) {
+            self.excluded.inconsistent_reset += 1;
+            return;
+        }
+        if window.iter().any(|r| r.remaining.is_none()) {
+            self.excluded.missing_ratio += 1;
+            return;
+        }
+        // A refill or account change before the advertised reset breaks
+        // the link between the prediction and the apparent outcome.
+        if window.windows(2).any(|p| p[0].remaining < p[1].remaining) {
+            self.excluded.balance_increased += 1;
             return;
         }
         let actual = window
@@ -387,6 +434,7 @@ impl Backtest {
             .find(|r| r.remaining == Some(0.0))
             .map(|r| r.at);
         if actual.is_none() && reset - end.at > 300 {
+            self.excluded.outcome_unknown += 1;
             return;
         }
         let mut baseline = None;
@@ -421,6 +469,9 @@ fn projection(
     as_of: u64,
     ttl: u64,
 ) -> std::result::Result<Value, Withheld> {
+    if last.dispute.is_some() {
+        return Err(Withheld::ConflictingObservations);
+    }
     let reset = last.reset.ok_or(Withheld::MissingReset)?;
     let left = last.remaining.ok_or(Withheld::MissingRatio)?;
     if as_of >= reset || as_of - last.at >= ttl {
@@ -455,14 +506,22 @@ fn projection(
 
 fn meter(mut rows: Vec<Sample>, as_of: u64, ttl: u64) -> Result<Value> {
     rows.sort_by_key(Sample::instant);
-    rows.dedup();
+    // Collapse an instant before detecting reset boundaries. Preserve the
+    // reset only when all copies agree. A later duplicate cannot clear a tie.
+    rows.dedup_by(|next, kept| {
+        if next.instant() != kept.instant() {
+            return false;
+        }
+        kept.reconcile(next);
+        true
+    });
     let last = rows.last().ok_or("empty")?;
     let mut backtest = Backtest::default();
     let mut windows = 1;
     let mut start = 0;
     for i in 1..rows.len() {
         if rows[i - 1]
-            .reset
+            .boundary()
             .is_some_and(|reset| rows[i].at >= reset && rows[i].reset != Some(reset))
         {
             backtest.complete(&rows[start..i]);
@@ -471,7 +530,7 @@ fn meter(mut rows: Vec<Sample>, as_of: u64, ttl: u64) -> Result<Value> {
         }
     }
     let current = &rows[start..];
-    if last.reset.is_some_and(|r| r <= as_of) {
+    if last.boundary().is_some_and(|r| r <= as_of) {
         backtest.complete(current);
     }
     let estimate = projection(
@@ -486,7 +545,8 @@ fn meter(mut rows: Vec<Sample>, as_of: u64, ttl: u64) -> Result<Value> {
         "observed_at":last.at,"observed_subsec_ns":last.subsec_ns,
         "reset":last.reset,"observed_remaining_percent":last.remaining.map(|n|rounded(n*100.0)),
         "independent_windows":windows,"projection":estimate.as_ref().ok(),"withheld":estimate.err(),
-        "backtest":{"prediction_at":"third_observation","recent":backtest.baseline,"same_weekday_utc":backtest.weekday}
+        "backtest":{"prediction_at":"third_observation","excluded":backtest.excluded,
+            "recent":backtest.baseline,"same_weekday_utc":backtest.weekday}
     }))
 }
 

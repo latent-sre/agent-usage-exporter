@@ -130,7 +130,7 @@ async fn agy_quota_preserves_units_unavailability_and_zero() {
     ]).await;
     assert!(!body.contains(r#"ai_quota_remaining_ratio{agent="agy",bucket="gemini-weekly""#));
     assert!(!body.contains("ai_quota_remaining_units{"));
-    fs::write(root.join("limits/agy-quota.json"), "PRIVATE").unwrap();
+    replace_quota_snapshot(&root.join("limits/agy-quota.json"), b"PRIVATE");
     append(
         &root.join("steps"),
         r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":1,"output_tokens":9}
