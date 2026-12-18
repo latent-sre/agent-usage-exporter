@@ -352,29 +352,67 @@ class Candidate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "checksum"):
                 rc.verify_files(d, "amd64", "revision", run)
 
+    def candidate_tree(self, version):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        (root / "docs").mkdir()
+        package = f'name = "agent-usage-exporter"\nversion = "{version}"\n'
+        (root / "Cargo.toml").write_text("[package]\n" + package)
+        (root / "Cargo.lock").write_text("version = 4\n\n[[package]]\n" + package)
+        (root / "docs/openapi.json").write_text(json.dumps({"info": {"version": version}}) + "\n")
+        for path in prepare_candidate.FEATURES:
+            marker = root / path
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+        return root
+
+    def version_files(self, root):
+        return {name: (root / name).read_bytes() for name in prepare_candidate.INPUTS}
+
     def test_candidate_requires_complete_content_before_any_version_edit(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "docs").mkdir()
-            package = 'name = "agent-usage-exporter"\nversion = "0.2.0-dev"\n'
-            (root / "Cargo.toml").write_text("[package]\n" + package)
-            (root / "Cargo.lock").write_text("version = 4\n\n[[package]]\n" + package)
-            (root / "docs/openapi.json").write_text('{"info":{"version":"0.2.0-dev"}}\n')
-            before = (root / "Cargo.toml").read_bytes()
-            with self.assertRaisesRegex(ValueError, "missing candidate"):
-                prepare_candidate.prepare(root, apply=True)
-            self.assertEqual(before, (root / "Cargo.toml").read_bytes())
-            for path in prepare_candidate.FEATURES:
-                marker = root / path
-                marker.parent.mkdir(parents=True, exist_ok=True)
-                marker.touch()
-            prepare_candidate.prepare(root, apply=False)
-            self.assertEqual(before, (root / "Cargo.toml").read_bytes())
+        root = self.candidate_tree("0.2.0-dev")
+        (root / prepare_candidate.FEATURES[-1]).unlink()
+        before = self.version_files(root)
+        with self.assertRaisesRegex(ValueError, "missing candidate"):
             prepare_candidate.prepare(root, apply=True)
-            for name in prepare_candidate.INPUTS:
-                self.assertIn('"0.2.0-rc.1"', (root / name).read_text())
-            with self.assertRaisesRegex(ValueError, "unexpected version"):
-                prepare_candidate.prepare(root, apply=True)
+        self.assertEqual(before, self.version_files(root))
+
+    def test_candidate_preview_and_apply_advance_exactly_once(self):
+        for current, target in [("0.2.0-dev", "0.2.0-rc.1"), ("0.2.0-rc.1", "0.2.0-rc.2"),
+                                ("0.2.0-rc.9", "0.2.0-rc.10")]:
+            with self.subTest(target=target):
+                root = self.candidate_tree(current)
+                before = self.version_files(root)
+                prepare_candidate.prepare(root, candidate=target, apply=False)
+                self.assertEqual(before, self.version_files(root))
+                prepare_candidate.prepare(root, candidate=target, apply=True)
+                expected = self.version_files(self.candidate_tree(target))
+                self.assertEqual(expected, self.version_files(root))
+                with self.assertRaisesRegex(ValueError, "unexpected version"):
+                    prepare_candidate.prepare(root, candidate=target, apply=True)
+                self.assertEqual(expected, self.version_files(root))
+
+    def test_candidate_rejects_skips_and_inconsistent_inputs_before_writing(self):
+        root = self.candidate_tree("0.2.0-rc.1")
+        before = self.version_files(root)
+        for target in ["0.2.0-rc.0", "0.2.0-rc.02", "0.2.0-rc.3", "0.2.0", "0.3.0-rc.2"]:
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                prepare_candidate.prepare(root, candidate=target, apply=True)
+            self.assertEqual(before, self.version_files(root))
+        # The old version might still appear elsewhere in a mismatched document.
+        for name, content in [
+            ("docs/openapi.json", '{"info":{"version":"0.2.0-rc.9"},"example":"0.2.0-rc.1"}'),
+            ("Cargo.lock", '[[package]]\nname = "another-crate"\nversion = "0.2.0-rc.1"\n'),
+            ("Cargo.toml", '[package]\nname = "another-crate"\nversion = "0.2.0-rc.1"\n'),
+        ]:
+            with self.subTest(name=name):
+                (root / name).write_text(content)
+                mismatched = self.version_files(root)
+                with self.assertRaisesRegex(ValueError, "unexpected version"):
+                    prepare_candidate.prepare(root, candidate="0.2.0-rc.2", apply=True)
+                self.assertEqual(mismatched, self.version_files(root))
+                (root / name).write_bytes(before[name])
 
     @patch.object(rc, "VERSION", "0.2.0-rc.1")
     def test_unsigned_consumer_checks_every_file_before_extraction(self):
