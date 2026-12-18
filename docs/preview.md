@@ -61,7 +61,7 @@ The discovery report includes absent agents and can succeed even with no matches
 
 ## OpenCode live input
 
-Use the v0.2 candidate on Linux. The [OpenCode 2.5.1 trial](../trials/parser-comparison/README.md#opencode-live-reader) used synthetic records in a database created by the CLI. To try the [disposable Grafana example](../examples/README.md#opencode-and-codex), no personal database or login is needed.
+Use the v0.2 candidate on Linux. The [OpenCode compatibility trial](../trials/parser-comparison/README.md#opencode-settlement-and-price-coverage) used synthetic records in databases created by CLI versions 2.5.1 and 2.6.3. To try the [disposable Grafana example](../examples/README.md#opencode-and-codex), no personal database or login is needed.
 
 For an authorized local installation, locate the database with [`opencode debug paths db`](https://opencode.ai/docs/cli/). Keep the result private. In a new private directory, provide the selected absolute filename as `OPENCODE_FILE` and run the following with the v0.2 candidate executable on PATH.
 
@@ -72,7 +72,7 @@ agent-usage-exporter doctor
 agent-usage-exporter serve --config exporter.toml
 ```
 
-For an existing private profile, put `opencode_db = "usage.db"` above the first TOML section and replace the example filename. Relative names use the configuration directory. For a one-off run use `serve --opencode-db FILE`. Discovery never selects a database. Keep state separate from OpenCode. Remove this setting before rolling back to RC1.
+For an existing private profile, put `opencode_db = "usage.db"` above the first TOML section and replace the example filename. Relative names use the configuration directory. For a one-off run use `serve --opencode-db FILE`. Discovery never selects a database. Keep state separate from OpenCode. Remove this setting before rolling back to v0.1 RC1.
 
 | Check | Meaning |
 | --- | --- |
@@ -309,9 +309,12 @@ OpenCode's [Go usage endpoint](https://opencode.ai/docs/console/go/#usage) repor
 
 Pass `--observed-at` with the original HTTP Date header or a trusted RFC 3339 observation time. A newer time refreshes unchanged readings. Future and older times are refused. The helper rejects undated input. Never substitute a replay time. A failed meter leaves its prior reading to expire while valid siblings update. Check the exit status.
 
-For a synthetic trial use `serve --opencode-quota-dir go` alone or set `opencode_quota_dir = "go"` at the top of a profile. The database is optional. From that directory on Linux run the following commands.
+Use `serve --opencode-quota-dir go` alone or set `opencode_quota_dir = "go"` at the top of a profile. The database is optional. To try a synthetic feed on Linux, start in an empty private directory. The service prints its loopback scrape URL. Stop it with Ctrl+C.
 
 ```sh
+set -eu
+umask 077
+(set -C; printf 'version = 1\nport = 0\nopencode_quota_dir = "go"\n' > exporter.toml)
 observed=$(date -u +%FT%TZ)
 reset=$(date -u -d '+1 hour' +%FT%TZ)
 printf '{"usage":{"rolling":{"status":"ok","percent":30,"resetsAt":"%s"},"weekly":{"status":"rate-limited","percent":100,"resetsAt":"%s"},"monthly":{"status":"ok","percent":50,"resetsAt":"%s"}}}\n' "$reset" "$reset" "$reset" |
@@ -321,3 +324,11 @@ agent-usage-exporter serve --config exporter.toml
 ```
 
 The [quota gauges](metrics.md#opencode-go) should show 70%, 0% and 50% remaining. The [stack exercise](../examples/README.md#opencode-and-codex) uses this shape. Authentication, account entitlement and actual reset transitions remain untested. A ChatGPT sign-in has different limits. Go can also fall back to a separate balance, so an exhausted window cannot establish that a request failed. To roll back, remove the quota setting and stop the feed. Retire its dedicated directory when changing accounts.
+
+### Qualifying OpenCode account evidence
+
+**Unverified with a signed-in account.** Keep each test private. Use only separately authorized observations from one account, workspace and plan. Avoid generating requests to exhaust a plan or toggling paid fallback. Record only the CLI version, mode, window and aggregate pass or gap counts. Never attach a session database, request body, credential reference or unredacted response.
+
+1. **Usage.** Compare before and after a single settled interval with no concurrent work. Wait for completion and keep both creation and completion inside the same period. Compare `opencode stats --standalone --year YEAR --models --cost --json` deltas against all five [disjoint counters](metrics.md#token-consumption). The [paired trial](../trials/parser-comparison/README.md#opencode-settlement-and-price-coverage) shows why an open step can make the totals differ. Check [historical replay](history.md#opencode-snapshots) separately. A repeat import should add zero.
+2. **Capacity.** Compare each fresh [Go meter](metrics.md#opencode-go) with its matching Console window. Verify the observation time, reset and remaining fraction independently. Check expiry and a naturally observed renewal. A missing reading, failed capture or rejected entitlement leaves coverage unverified. A ChatGPT sign-in does not qualify this feed.
+3. **Billing.** If an independent [Console inference receipt](https://opencode.ai/docs/console/api/inference/#cost) is already available, check its final usage field locally. `opencode.billing_source` distinguishes `go`, `go-plus`, `balance`, `free` and `byok`. A balance charge alone can be an ordinary paid request. Confirm the same Go route, exhausted window, [Use balance setting](https://opencode.ai/docs/console/go/#usage-beyond-limits) and a matching settled charge before calling it fallback. The response may precede settlement. Leave the result unknown without that correlation. The exporter does not ingest these receipts or infer payment from a zero cost, a credential reference or a quota drop.

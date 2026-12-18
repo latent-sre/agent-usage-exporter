@@ -1,14 +1,17 @@
-//! Synthetic OpenCode 2.5.1 fork and provider comparison. No session inputs.
+//! Synthetic OpenCode fork and provider comparison. No session inputs.
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
-use std::{path::Path, process::Command};
+use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path, process::Command};
 use tokscale_core::sessions::opencode::parse_opencode_sqlite;
 
 const START: i64 = 1_767_225_601_000; // 2026-01-01 00:00:01 UTC
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 // Use an isolated home and no external network for the optional CLI check.
-fn stats(cli: &Path, dir: &Path) -> Result<Value> {
+fn isolated(binary: &Path, dir: &Path, args: &[&str]) -> Result<Value> {
+    if !binary.is_absolute() || !binary.is_file() {
+        return Err("expected an absolute path to an executable".into());
+    }
     let output = Command::new("bwrap")
         .args(["--unshare-all", "--die-with-parent", "--clearenv"])
         .args(["--ro-bind", "/usr", "/usr"])
@@ -19,18 +22,42 @@ fn stats(cli: &Path, dir: &Path) -> Result<Value> {
         .arg(dir)
         .arg("/lab")
         .arg("--ro-bind")
-        .arg(cli)
-        .arg("/opencode")
+        .arg(binary)
+        .arg("/probe")
         .args(["--chdir", "/lab", "--setenv", "HOME", "/lab"])
         .args(["--setenv", "TZ", "UTC"])
         .args(["--setenv", "OPENCODE_DB", "/lab/usage.db"])
-        .args(["/opencode", "stats", "--standalone", "--year", "2026"])
-        .args(["--models", "--cost", "--json"])
+        .arg("/probe")
+        .args(args)
         .output()?;
     if !output.status.success() {
-        return Err("isolated OpenCode stats failed".into());
+        return Err("isolated CLI check failed".into());
+    }
+    for bytes in [&output.stdout, &output.stderr] {
+        check_private(bytes);
     }
     Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+const PRIVATE: &[u8] = b"PRIVATE";
+fn check_private(bytes: &[u8]) {
+    assert!(!bytes.windows(PRIVATE.len()).any(|part| part == PRIVATE));
+}
+
+fn stats(cli: &Path, dir: &Path) -> Result<Value> {
+    isolated(
+        cli,
+        dir,
+        &[
+            "stats",
+            "--standalone",
+            "--year",
+            "2026",
+            "--models",
+            "--cost",
+            "--json",
+        ],
+    )
 }
 
 fn populate(writer: &Connection, create_tables: bool) -> Result<()> {
@@ -87,9 +114,6 @@ fn main() -> Result<()> {
     let cli = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     if let Some(cli) = &cli {
         // Let the real CLI create its own tables.
-        if !cli.is_absolute() || !cli.is_file() {
-            return Err("expected an absolute path to the OpenCode executable".into());
-        }
         assert_eq!(stats(cli, dir.path())?["steps"], 0);
         assert!(path.is_file());
     }
@@ -183,6 +207,99 @@ fn main() -> Result<()> {
             assert_eq!(m["cost"], 0);
         }
         println!("OpenCode stats matched both routes and all five token classes.");
+        if let Some(exporter) = std::env::args_os().nth(2) {
+            check_settlement(
+                &writer,
+                dir.path(),
+                &cli,
+                Path::new(&exporter),
+                &report["tokens"],
+            )?;
+        }
     }
+    Ok(())
+}
+
+// Compare the same committed rows before and after an in-place completion.
+// The model is synthetic. Only the opencode route has a price.
+fn check_settlement(
+    writer: &Connection,
+    dir: &Path,
+    cli: &Path,
+    exporter: &Path,
+    expected_tokens: &Value,
+) -> Result<()> {
+    writer.execute_batch(
+        "UPDATE session_message SET data=json_set(data,'$.model.providerID','opencode')
+           WHERE id='direct';
+         UPDATE session_message SET data=json_remove(json_set(data,
+           '$.model.providerID','opencode-go','$.credentialID','PRIVATE'), '$.time.completed')
+           WHERE id='routed';",
+    )?;
+    let before = stats(cli, dir)?;
+    assert_eq!(before["steps"], 2);
+    assert_eq!(&before["tokens"], expected_tokens);
+    for route in ["opencode", "opencode-go"] {
+        assert!(
+            before["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|group| group["model"]["providerID"] == route && group["steps"] == 1)
+        );
+    }
+    let import = || isolated(exporter, dir, &["import", "--opencode-db", "usage.db"]);
+    let pending = import()?;
+    assert_eq!(pending["inherited"], 1);
+    assert_eq!(pending["accepted"], 1);
+    assert_eq!(pending["unfinished"], 1);
+    assert_eq!(isolated(exporter, dir, &["verify"])?["tokens"], 1080);
+    writer.execute(
+        "UPDATE session_message SET data=json_set(data,'$.time.completed',time_created+100)
+         WHERE id='routed'",
+        [],
+    )?;
+    let after = stats(cli, dir)?;
+    assert_eq!(after["steps"], 2);
+    assert_eq!(before["tokens"], after["tokens"]);
+    let settled = import()?;
+    assert_eq!(settled["accepted"], 1);
+    assert_eq!(settled["unfinished"], 0);
+    let replay = import()?;
+    assert_eq!(replay["accepted"], 0);
+    assert_eq!(replay["repeats"], 2);
+
+    let mut rates = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join("rates.toml"))?;
+    rates.write_all(
+        br#"version=1
+currency="USD"
+[[rates]]
+agent="opencode"
+provider="opencode"
+model="gpt-5"
+from=1767225600
+until=1767312000
+nano_usd={input=1,cache_read=1,cache_write=1,output=1,reasoning=1}
+"#,
+    )?;
+    let report = isolated(exporter, dir, &["report", "--prices", "rates.toml"])?;
+    assert_eq!(report["total"]["tokens"], 2160);
+    assert_eq!(
+        report["by_provider"],
+        json!({"opencode":1080, "unknown":1080})
+    );
+    assert_eq!(report["by_billing"], json!({"unknown":2160}));
+    assert_eq!(report["total"]["estimated_nano_usd"], 1080);
+    assert_eq!(report["total"]["unpriced_tokens"], 1080);
+    assert_eq!(isolated(exporter, dir, &["verify"])?["tokens"], 2160);
+    let ledger = fs::read(dir.join("history/ledger.sqlite"))?;
+    check_private(&ledger);
+    println!(
+        "OpenCode counts both steps before completion. Exporter accepted 1, 1, 0, with 1080 Go tokens unpriced."
+    );
     Ok(())
 }
