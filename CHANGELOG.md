@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0-rc.3 (private candidate)
+
+### Changes since v0.2 RC2
+
+- [Codex thread spawns](docs/metrics.md#first-codex-response) can include a copy of the parent session header. The reader checks the parent and the child’s starting position before assigning usage. It discards inherited context and keeps the child’s own model, quota and token increments. Unsupported relationships remain excluded.
+- [Claude history](docs/history.md) counts matching fragments of one request and message once. The latest fragment sets the day. Earlier times still matter when a statement boundary or rate change falls between fragments. Quantity disagreements remain excluded until corrected.
+- The [embedded dashboard](docs/dashboard.md) reads `/api/v1/usage/live` to avoid a first-party filter collision. Existing clients can keep using `/api/v1/activity`. The routes require the same bearer. Sign-in now distinguishes denied access, connection failures and invalid responses.
+- The System view separates token parsing from file and quota checks. Workload comparisons show incomplete quantities. The Subscriptions view withholds a projection when the recorded window or balance disagrees with the live reading.
+- [Forecast scoring](docs/forecast.md#comparison) requires independent outcome evidence. Replay ignores malformed future observations with an unambiguous timestamp. The read-only preflight checks the recorder profile binding. [Private report checks](docs/financial.md) exercise exact arithmetic locally.
+- The [provider matrix](docs/metrics.md#input-coverage) records tested versions, synthetic coverage and billing limits for OpenCode 2.5.1 and 2.6.3. A Go balance alone cannot identify fallback charges.
+
+### Install and recover
+
+Use the [private verification procedure](docs/release.md#unsigned-private-candidates) with the independently confirmed revision and manifest hash for this candidate. The v0.2 manifest is unsigned. Dedicated signing starts with v0.3 RC1.
+
+Stop writers and preserve the binary, settings, live checkpoints, forecast directory and historical ledger with their keys before switching. Upgrade shared history peers together. RC2 verification cannot validate merged Claude timestamps. To [reassess skipped Codex records and Claude conflicts](docs/history.md#reassessing-codex-subagents-after-rc2), replay the selected inputs into a separate empty ledger. Compare totals, gaps, account scope and corrections before adopting it. Keep the original for rollback. Never combine both totals. An existing live checkpoint will not retroactively credit earlier skipped rows.
+
+Real provider entitlements, forecast calibration and actual invoice reconciliation still require separate evidence. Dashboard, quota capture and historical storage remain opt-in.
+
 ## [0.2.0-rc.2](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.2.0-rc.2) (private prerelease, 2026-12-18)
 
 This candidate includes the dashboard, forecast and operator fixes merged after v0.2 RC1. The exporter still runs as one binary. No dependencies, provider access, default settings or live metric names change.
