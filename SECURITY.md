@@ -10,7 +10,7 @@ Include the affected revision, installation mode, impact and a minimal synthetic
 
 ## Supported versions
 
-Security fixes target the current private v0.1 candidate. Superseded development builds and experimental readers have no separate maintenance branch. The [local preview](docs/preview.md) uses synthetic fixtures. [Qualification notes](docs/qualification.md) distinguish those checks from installed CLI observations.
+Security fixes target the current private candidate. Superseded development builds and experimental readers have no separate maintenance branch. The [local preview](docs/preview.md) uses synthetic fixtures. [Qualification notes](docs/qualification.md) distinguish those checks from installed CLI observations.
 
 ## Trust boundaries
 

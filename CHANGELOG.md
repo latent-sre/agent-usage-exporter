@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.0-rc.2 (private candidate)
+
+This candidate includes the dashboard, forecast and operator fixes merged after v0.2 RC1. The exporter still runs as one binary. No dependencies, provider access, default settings or live metric names change.
+
+### Changes since v0.2 RC1
+
+- [Live activity](docs/dashboard.md#checking-collection-coverage) shows recorded provider routes, observed Codex builds, session starts and completed turns. Provider totals are already included in classified usage. File readers, native OTLP writers and quota feeds have separate health checks. An incomplete first scan stays unknown even when native collection is healthy.
+- Historical reports show provider totals for the full authorized period. Models compares workload samples when detail is available. The dashboard explains missing and truncated detail.
+- [Subscription forecasts](docs/forecast.md#comparison) withhold disputed balances, preserve independent periods after conflicting reset times and exclude mid-window refills from scoring. Forecast history shows support, exclusions, false warnings, missed exhaustions and timing errors.
+- [Costs](docs/financial.md#reading-the-costs-view) separates statement payments from calculated differences. The full period can show a single difference, a range or the reasons a comparison was withheld. Filtering usage hides the comparison.
+
+### Upgrade and rollback
+
+- Verify the [approved revision, manifest and image](docs/release.md#unsigned-private-candidates) for this version. RC2 uses private unsigned SHA-256 verification. Dedicated signing begins with v0.3.
+- [Rehearse the upgrade](examples/systemd/README.md#rehearse-an-upgrade-and-rollback) with the current and replacement binaries. Stop the writer before backing up its entire state directory, configuration and keys. Preserve the matching binary. Check readiness, fresh usage and telemetry delivery after restarting. Restore the matching backup for rollback.
+- A v0.1 installation can upgrade directly. Historical stores still require the [v0.2 schema and protocol upgrade](docs/history.md#upgrading-history) with all writers stopped and hybrid queues drained. Existing v0.2 RC1 stores need no additional migration.
+- Dashboard, quota capture, forecasting and pricing remain opt-in. Signed-in billing and forecast accuracy across real account windows remain unverified.
+
 ## [0.2.0-rc.1](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.2.0-rc.1) (private prerelease, 2026-12-17)
 
 This release adds OpenCode to the existing Claude Code, Codex and Antigravity readers. It includes an optional dashboard, local subscription forecasts and comparisons against operator-supplied statements. Linux amd64 and arm64 archives and Docker images are available through the private release process. Apache-2.0 remains unchanged.

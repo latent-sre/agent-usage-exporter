@@ -4,6 +4,8 @@ Run one Rust binary on Linux to monitor Claude Code, Codex, Antigravity CLI (`ag
 
 ## Start with the private release
 
+The source tree targets **0.2.0-rc.2**. See the [changes since RC1](CHANGELOG.md) and the [version preparation procedure](docs/release.md#prepare-the-v02-version). Download only a published candidate with its own verified release record.
+
 [Download v0.2.0-rc.1](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.2.0-rc.1) for Linux amd64 or arm64. [Verify the manifest and release revision](docs/release.md#unsigned-private-candidates) before extraction. Private v0.1 and v0.2 candidates use unsigned SHA-256 checksums. Dedicated signing starts with v0.3. Keep the included notices and the `ai-exporter` compatibility link with the executable.
 
 With the verified executable on your PATH, try the [synthetic month](examples/README.md#try-the-synthetic-month) without accessing your sessions.
