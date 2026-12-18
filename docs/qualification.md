@@ -2,6 +2,26 @@
 
 Unless dated separately, the synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The [installed CLI checks](#installed-cli-checks) and [earlier Antigravity check](#antigravity-cli-provider-check) used real clients. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
 
+## Private v0.2.0 RC2 release
+
+The [private prerelease](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.2.0-rc.2) was published on 2026-12-18 UTC from [`f11616f1b026699448fc8233da188fb471a4be29`](https://github.com/latent-sre/agent-usage-exporter/commit/f11616f1b026699448fc8233da188fb471a4be29). The [approved main run](https://github.com/latent-sre/agent-usage-exporter/actions/runs/50202077581), [registry preflight](https://github.com/latent-sre/agent-usage-exporter/actions/runs/50204006653), [tag build](https://github.com/latent-sre/agent-usage-exporter/actions/runs/50204140886) and [promotion and native download checks](https://github.com/latent-sre/agent-usage-exporter/actions/runs/50205342514) passed.
+
+Use the [installation checks](release.md#unsigned-private-candidates) with an independently trusted copy of this record. The unsigned manifest covers eleven files, including the registry digest. A separate authenticated download matched all twelve GitHub asset digests and the local assembly of the tag build with Skopeo 1.13.3.
+
+| Download | SHA-256 |
+| --- | --- |
+| `SHA256SUMS` | `23ed8c54434077eb76b75b623451997e8d8acc2222d164d8564c6d1c04dd6bb0` |
+| `ai-exporter-linux-amd64.tar.gz` | `f3973469adbc691b5059078bfb310665d62a27b49dddf8e6398156c07c8f92f8` |
+| `ai-exporter-linux-arm64.tar.gz` | `efdf9426ed480a9202f049b22870e60bd8361395a586d05aa0aec06dcaeb41b2` |
+| `ai-exporter-linux-amd64.docker.tar` | `fc733f5a32c3a9b799bb0254141ab26408b7e7d40f9f4269a64e823f12a6e422` |
+| `ai-exporter-linux-arm64.docker.tar` | `52c982e212b9774227a8e9b84ae783a8ddb4ec3515461f2e627eef36c97f34ee` |
+
+Pull the multi-platform image by its index digest, `ghcr.io/latent-sre/agent-usage-exporter@sha256:996f7adf173a0e32796cd61c89d6b46ac3086886a25593a585b8df480aed43dd`. GHCR denied anonymous access. The native Linux amd64 and arm64 jobs each pulled by digest and ran the native and container demos. All four runs returned 32 synthetic events and 33,511 tokens. Both inventories covered all 264 package and version pairs in the lockfile.
+
+The native archives from the approved main and tag builds matched byte for byte. The Docker archives differed. The image configurations differed only in creation timestamps, including the history entries. Layer contents, file modes, ownership and links matched. Use the tag build’s archive checksums above to verify downloads.
+
+The [checkpoint exercise](../examples/systemd/README.md#rehearse-an-upgrade-and-rollback) used v0.1 RC1 and the matching RC2 executables on Linux amd64, with QEMU for arm64. Both upgrades recovered 80 synthetic tokens with zero live usage. A burst added 20,480 live. Restoring the old checkpoint recovered 20,560 with zero live usage. A repeated new request added 80 once. The original configuration matched byte for byte after rollback.
+
 ## Private v0.2.0 RC1 release
 
 The [private prerelease](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.2.0-rc.1) was published on 2026-12-17 UTC. Its source is [f8ef2ce](https://github.com/latent-sre/agent-usage-exporter/commit/f8ef2ce46dd01d5a1984c6074b9bd26a9119e665). The [approved main run](https://github.com/latent-sre/agent-usage-exporter/actions/runs/50093810712), [registry preflight](https://github.com/latent-sre/agent-usage-exporter/actions/runs/50094245779), [tag build](https://github.com/latent-sre/agent-usage-exporter/actions/runs/50095243001) and [promotion and native download checks](https://github.com/latent-sre/agent-usage-exporter/actions/runs/50096918319) all passed.

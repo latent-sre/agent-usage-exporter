@@ -23,7 +23,7 @@ Run the exercise from a current checkout on Linux with the same prerequisites as
 
 ```sh
 old="$HOME/releases/v0.1.0-rc.1/agent-usage-exporter"
-new="$HOME/releases/v0.2.0-rc.1/agent-usage-exporter"
+new="$HOME/releases/v0.2.0-rc.2/agent-usage-exporter"
 python3 examples/systemd/check.py --upgrade-from "$old" --binary "$new" --offline-seconds 1
 ```
 

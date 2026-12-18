@@ -34,11 +34,11 @@ A null projection carries one `withheld` reason.
 | `sparse` | Fewer than three observations or less than ten minutes of coverage |
 | `discontinuous` | Too little consistent evidence after an interruption or contradiction |
 | `refresh_required` | A projected exhaustion has already passed without a confirming reading |
-| `conflicting_observations` | In the post-RC1 build, simultaneous readings disagree. The balance is unknown and a reset appears only if all copies agree. |
+| `conflicting_observations` | Simultaneous readings disagree (v0.2 RC2). The balance is unknown and a reset appears only if all copies agree. |
 
 ## Comparison
 
-The post-RC1 build groups receipts at the same nanosecond before determining reset boundaries. It discards conflicting balances independently of input order. Three later consistent readings spanning at least ten minutes can restore a projection. The conflicted window remains ineligible for historical comparisons.
+v0.2 RC2 groups receipts at the same nanosecond before determining reset boundaries. It discards conflicting balances independently of input order. Three later consistent readings spanning at least ten minutes can restore a projection. The conflicted window remains ineligible for historical comparisons.
 
 In Subscriptions, **Forecast history** shows each method’s eligible windows, support windows, withheld predictions, false warnings, missed exhaustions and mean absolute timing error. Support describes the last issued prediction and stays visible when the current projection is withheld. It is zero before a method first makes a prediction. For a method with no timed predictions the mean is unknown. Use the same meter, profile and observation cutoff for CLI comparisons. A withheld forecast counts against the method’s coverage even if the final outcome is known.
 

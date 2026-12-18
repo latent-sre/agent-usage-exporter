@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0-rc.2 (private candidate)
+## [0.2.0-rc.2](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.2.0-rc.2) (private prerelease, 2026-12-18)
 
 This candidate includes the dashboard, forecast and operator fixes merged after v0.2 RC1. The exporter still runs as one binary. No dependencies, provider access, default settings or live metric names change.
 
@@ -13,7 +13,7 @@ This candidate includes the dashboard, forecast and operator fixes merged after 
 
 ### Upgrade and rollback
 
-- Verify the [approved revision, manifest and image](docs/release.md#unsigned-private-candidates) for this version. RC2 uses private unsigned SHA-256 verification. Dedicated signing begins with v0.3.
+- Verify the [approved revision, manifest and image](docs/qualification.md#private-v020-rc2-release) using the [installation checks](docs/release.md#unsigned-private-candidates). RC2 uses private unsigned SHA-256 verification. Dedicated signing begins with v0.3.
 - [Rehearse the upgrade](examples/systemd/README.md#rehearse-an-upgrade-and-rollback) with the current and replacement binaries. Stop the writer before backing up its entire state directory, configuration and keys. Preserve the matching binary. Check readiness, fresh usage and telemetry delivery after restarting. Restore the matching backup for rollback.
 - A v0.1 installation can upgrade directly. Historical stores still require the [v0.2 schema and protocol upgrade](docs/history.md#upgrading-history) with all writers stopped and hybrid queues drained. Existing v0.2 RC1 stores need no additional migration.
 - Dashboard, quota capture, forecasting and pricing remain opt-in. Signed-in billing and forecast accuracy across real account windows remain unverified.
