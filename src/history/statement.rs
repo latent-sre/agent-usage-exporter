@@ -252,7 +252,8 @@ pub(super) struct Boundary {
 }
 
 pub(super) fn crosses(fact: &super::Fact, since: i64, until: i64) -> bool {
-    matches!(fact.agent, super::Agent::Codex | super::Agent::Opencode)
+    (matches!(fact.agent, super::Agent::Codex | super::Agent::Opencode)
+        || (fact.agent == super::Agent::Claude && fact.interval_start.is_some()))
         && fact.at.is_some_and(|end| {
             end >= since
                 && fact.interval_start.is_none_or(|start| {

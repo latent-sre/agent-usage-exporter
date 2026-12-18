@@ -211,7 +211,7 @@ async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<M
                         )
                         .await?
                     }
-                    None => selected_fact.agent != Agent::Opencode,
+                    None => !matches!(selected_fact.agent, Agent::Opencode | Agent::Claude),
                 };
                 if intervals::merge_replay(&fact, &selected_fact, revision).as_ref()
                     != Some(&selected_fact)
@@ -626,6 +626,7 @@ pub(super) async fn covered(
 pub(super) struct Evidence {
     pub(super) spans: Vec<Span>,
     latest: i64,
+    pub(super) fragment_times: intervals::FragmentTimes,
     pub(super) latest_provider: Option<crate::provider::Service>,
     usage: bool,
     project: Option<String>,
@@ -670,6 +671,9 @@ pub(super) async fn evidence(
             if result.latest != revision {
                 result.latest = revision;
                 result.latest_provider = None;
+                result.fragment_times = intervals::FragmentTimes::of(&fact);
+            } else if fact.agent == Agent::Claude {
+                result.fragment_times.include(&fact);
             }
             result.latest_provider =
                 crate::provider::Service::merge(result.latest_provider, fact.provider);

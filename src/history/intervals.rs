@@ -171,9 +171,57 @@ fn outside_reservation(span: &Span, prior: &Span, first: bool, last: bool) -> bo
         .any(|((lo, hi), (start, end))| first && exceeds(start, lo) || last && exceeds(hi, end))
 }
 
+// A Claude request can have several dated content fragments. A correction
+// can settle their output count, but cannot fill a missing timestamp.
+#[derive(Default)]
+pub(super) struct FragmentTimes(Option<(i64, i64)>);
+
+impl FragmentTimes {
+    pub(super) fn of(fact: &Fact) -> Self {
+        Self(fact.at.and_then(|end| {
+            let start = fact.interval_start.unwrap_or(end);
+            (start <= end).then_some((start, end))
+        }))
+    }
+
+    pub(super) fn include(&mut self, fact: &Fact) {
+        self.0 = self
+            .0
+            .zip(Self::of(fact).0)
+            .map(|((a, b), (c, d))| (a.min(c), b.max(d)));
+    }
+
+    pub(super) fn apply(self, fact: &mut Fact) {
+        fact.at = self.0.map(|(_, last)| last);
+        fact.interval_start = self
+            .0
+            .and_then(|(first, last)| (first < last).then_some(first));
+    }
+}
+
+pub(super) fn merge_fragments(known: &Fact, incoming: &Fact) -> Option<Fact> {
+    if known.agent != crate::provider::Agent::Claude || known.deleted || known.span.is_some() {
+        return None;
+    }
+    let mut merged = incoming.clone();
+    merged.at = known.at;
+    merged.interval_start = known.interval_start;
+    if &merged != known {
+        return None;
+    }
+    let mut times = FragmentTimes::of(known);
+    times.include(incoming);
+    times.0?;
+    times.apply(&mut merged);
+    Some(merged)
+}
+
 // Equal revisions may supplement service evidence. Only an original
 // observation can also supply missing endpoints of the same token span.
 pub(super) fn merge_replay(known: &Fact, incoming: &Fact, revision: i64) -> Option<Fact> {
+    if known.agent == crate::provider::Agent::Claude {
+        return merge_fragments(known, incoming);
+    }
     let mut merged = incoming.clone();
     // Route evidence is independent of quantity. An older copy may lack
     // the field. Contradictory routes stay unknown across future retries.

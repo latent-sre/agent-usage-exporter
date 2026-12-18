@@ -519,10 +519,11 @@ impl Writer<'_> {
         let mut payload = serde_json::to_string(fact)?;
         let mut digest = fingerprint(self.secret, id, revision, &payload);
         enum Enrichment {
-            Route,
+            Metadata,
             Interval(Box<Span>),
         }
         let mut enrichment = None;
+        let mut happened = fact.at;
         let now = crate::now() as i64;
         let db = &mut *self.tx;
         if fact.deleted && fact.agent == Agent::Codex {
@@ -590,6 +591,26 @@ impl Writer<'_> {
                     let mut canonical = fact.clone();
                     canonical.project.clone_from(&prior.project);
                     canonical.task.clone_from(&prior.task);
+                    // A quantity correction changes only output. A compatible
+                    // fragment can arrive before or after that correction,
+                    // including on another replica. Preserve both time bounds.
+                    if revision != rev
+                        && prior.agent == Agent::Claude
+                        && deleted == 0
+                        && conflicted == 0
+                    {
+                        let (newer, older) = if revision > rev {
+                            (&canonical, &prior)
+                        } else {
+                            (&prior, &canonical)
+                        };
+                        let mut adjusted = older.clone();
+                        adjusted.tokens.output = newer.tokens.output;
+                        if let Some(wider) = intervals::merge_fragments(newer, &adjusted) {
+                            canonical = wider;
+                            revision = revision.max(rev);
+                        }
+                    }
                     if revision == 1
                         && rev > 1
                         && deleted == 0
@@ -637,6 +658,11 @@ impl Writer<'_> {
                     {
                         let history = recovery::evidence(db, self.scope, self.secret, id).await?;
                         if conflicted != 0 {
+                            if canonical.agent == Agent::Claude {
+                                let mut times = history.fragment_times;
+                                times.include(&canonical);
+                                times.apply(&mut canonical);
+                            }
                             // The selected payload alone cannot establish
                             // a route when the quantities also disagree.
                             canonical.provider = crate::provider::Service::merge(
@@ -670,7 +696,7 @@ impl Writer<'_> {
                         canonical = merged;
                         enrichment = Some(match canonical.span.clone() {
                             Some(span) => Enrichment::Interval(Box::new(span)),
-                            None => Enrichment::Route,
+                            None => Enrichment::Metadata,
                         });
                     } else if revision == rev
                         && rev > 1
@@ -681,6 +707,7 @@ impl Writer<'_> {
                     {
                         new.comparable.clone_from(&old.comparable);
                     }
+                    happened = canonical.at;
                     payload = serde_json::to_string(&canonical)?;
                     digest = fingerprint(self.secret, id, revision, &payload);
                 }
@@ -716,7 +743,7 @@ impl Writer<'_> {
             WHERE (aue_events.deleted=0 AND (excluded.revision>aue_events.revision OR excluded.deleted=1))
                OR (aue_events.deleted=1 AND excluded.deleted=1 AND
                    (excluded.revision,excluded.digest)>(aue_events.revision,aue_events.digest))")
-            .bind(self.scope).bind(id).bind(revision).bind(&digest).bind(fact.at).bind(&payload).bind(deleted).execute(&mut *db).await?;
+            .bind(self.scope).bind(id).bind(revision).bind(&digest).bind(happened).bind(&payload).bind(deleted).execute(&mut *db).await?;
         let mut result = if let Some(span) = &enrichment {
             // The insert above retained the new evidence without replacing
             // the existing revision. Check both neighbors before selecting it.
@@ -724,11 +751,11 @@ impl Writer<'_> {
                 Enrichment::Interval(span) => {
                     intervals::conflicts(db, self.scope, id, span, Check::Admission).await?
                 }
-                Enrichment::Route => false,
+                Enrichment::Metadata => false,
             };
-            sqlx::query("UPDATE aue_events SET digest=$1,payload=$2,conflicted=$3 WHERE scope=$4 AND event_id=$5")
+            sqlx::query("UPDATE aue_events SET digest=$1,payload=$2,conflicted=$3,happened=$6 WHERE scope=$4 AND event_id=$5")
                 .bind(&digest).bind(&payload).bind(i64::from(conflict))
-                .bind(self.scope).bind(id).execute(&mut *db).await?;
+                .bind(self.scope).bind(id).bind(happened).execute(&mut *db).await?;
             if conflict {
                 Applied::Conflict
             } else {

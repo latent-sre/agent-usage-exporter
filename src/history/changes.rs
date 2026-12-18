@@ -58,6 +58,15 @@ impl Correct {
         ) {
             return Err("conflict".into());
         }
+        // The writer also reconciles the dates of disputed fragments.
+        let at: Option<i64> = sqlx::query_scalar(
+            "SELECT happened FROM aue_events WHERE scope=$1 AND event_id=$2 AND revision=$3",
+        )
+        .bind(w.scope)
+        .bind(&self.event)
+        .bind(revision)
+        .fetch_one(&mut *w.tx)
+        .await?;
         if self.apply {
             w.commit().await?
         } else {
@@ -65,7 +74,7 @@ impl Correct {
         }
         println!(
             "{}",
-            serde_json::json!({"applied":self.apply,"revision":revision,"at":fact.at,"deleted":fact.deleted,"before":before,"after":fact.tokens})
+            serde_json::json!({"applied":self.apply,"revision":revision,"at":at,"deleted":fact.deleted,"before":before,"after":fact.tokens})
         );
         Ok(())
     }
