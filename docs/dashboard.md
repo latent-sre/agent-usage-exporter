@@ -1,6 +1,6 @@
 # Embedded dashboard
 
-Start from a synthetic [demo](../examples/README.md#try-the-synthetic-month) with the development binary on PATH. Each listener serves its own view at `/` when explicitly enabled. All assets ship in the executable. Grafana provisioning remains independent. Use a trusted single-user host and loopback only.
+Start from a synthetic [demo](../examples/README.md#try-the-synthetic-month) with the [verified v0.2 binary](release.md#run-the-verified-files) on PATH. Each listener serves its own view at `/` when explicitly enabled. All assets ship in the executable. Grafana provisioning remains independent. Use a trusted single-user host and loopback only.
 
 ```sh
 umask 077

@@ -10,15 +10,29 @@ Choose the version and use a new private directory. Run the matching download bl
 
 ### Unsigned private candidates
 
-After publication, set `version` to the approved candidate without the leading `v`. The earlier v0.1.0-rc.1 [release record](qualification.md#private-rc1-release) includes its revision and image digest.
+Use an authenticated GitHub CLI in an empty directory. Set `version` to the approved version without the leading `v`. Keep a trusted copy of the release record separate from the downloaded assets. The following pins cover both published RC1 versions. For any later candidate, obtain the approved revision and manifest hash independently before adding its values.
 
 ```sh
 set -eu
 umask 077
 version=0.2.0-rc.1
-printf '%s\n' "$version" | grep -Ex '0\.[12]\.0-rc\.[1-9][0-9]*'
+case "$version" in
+  0.2.0-rc.1)
+    revision=f8ef2ce46dd01d5a1984c6074b9bd26a9119e665
+    manifest=28a5642612226616ced52d9ce6a4c32c80a15b1b94eba478b2631e0b58f20a43
+    ;;
+  0.1.0-rc.1)
+    revision=41b9b9190cc7ecbaceb1de1b05eeacc3ba6b8e21
+    manifest=54ca81a422a3690f44e26b7e897cc696a5adf9ad61efda3c72aebe6564c13846
+    ;;
+  *) echo "No verified release record for this version" >&2; exit 1 ;;
+esac
 gh release download "v$version" --repo latent-sre/agent-usage-exporter
+printf '%s  SHA256SUMS\n' "$manifest" | sha256sum --strict --check -
+test "$(cat REVISION)" = "$revision"
 ```
+
+Continue with the [complete inventory check](#complete-inventory-check). Compare the verified `IMAGE` with the [v0.2 release record](qualification.md#private-v020-rc1-release) or the [v0.1 release record](qualification.md#private-rc1-release). The release notes describe the upgrade requirements for each version.
 
 ### Signed v0.3.0 candidates
 
@@ -67,7 +81,7 @@ candidate/agent-usage-exporter --version
 candidate/agent-usage-exporter demo
 ```
 
-Expect the candidate version and 32 events totaling 33,511 synthetic tokens. Keep the directory together for the license notices and `ai-exporter` compatibility link. For a new profile, [preview and select session directories](preview.md#find-and-select-session-directories). Before switching an installed watch, run the [synthetic upgrade exercise](../examples/README.md#restart-recovery) and follow the [upgrade checks](preview.md#service-and-upgrade-checks).
+Check the candidate version and [expected demo totals](../examples/README.md#try-the-synthetic-month). Keep the directory together for the license notices and `ai-exporter` compatibility link. For a new profile, [preview and select session directories](preview.md#find-and-select-session-directories). Before switching an installed watch, run the [two-version checkpoint exercise](../examples/systemd/README.md#rehearse-an-upgrade-and-rollback) and follow the [upgrade checks](preview.md#service-and-upgrade-checks).
 
 Alternatively authenticate to the [private container registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) with read access. Pull the exact registry digest recorded in the checked `IMAGE` file.
 
