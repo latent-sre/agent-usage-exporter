@@ -32,15 +32,15 @@ On a fresh demo, Subscriptions should show the Codex weekly meter at 35% remaini
 
 ### Optional integrations
 
-With [local recording](forecast.md) enabled, Subscriptions shows observations and conditional projections. Only the post-RC1 build adds [historical prediction scores and exclusions](forecast.md#comparison). The browser checks for a missing forecast route once per page load.
+With [local recording](forecast.md) enabled, Subscriptions shows observations and conditional projections. v0.2 RC2 adds [historical prediction scores and exclusions](forecast.md#comparison). The browser checks for a missing forecast route once per page load.
 
-With a [matching operator statement](financial.md#statement), Costs keeps full-period cash flows separate from usage filters. The full estimate follows the server total, including a verified $0.00 for a covered empty period. A filter without pricing evidence shows Unknown. See the [post-RC1 comparison display](financial.md#reading-the-costs-view) for supported ranges and coverage gaps.
+With a [matching operator statement](financial.md#statement), Costs keeps full-period cash flows separate from usage filters. The full estimate follows the server total, including a verified $0.00 for a covered empty period. A filter without pricing evidence shows Unknown. See the [v0.2 RC2 comparison display](financial.md#reading-the-costs-view) for supported ranges and coverage gaps.
 
 Counters reset at startup. Never add the history and activity totals together. Remove the optional settings and restart to disable the UI.
 
 ## Checking collection coverage
 
-These additions are available in the post-RC1 development build. Activity shows classified usage and recorded routes separately. Compare the route and classified totals with the [OpenCode and Codex check](../examples/README.md#opencode-and-codex) using `--check-activity`. Never add the provider rows a second time. A service name cannot identify the paid account.
+In v0.2 RC2, Activity shows classified usage and recorded routes separately. Compare the route and classified totals with the [OpenCode and Codex check](../examples/README.md#opencode-and-codex) using `--check-activity`. Never add the provider rows a second time. A service name cannot identify the paid account.
 
 | Input and evidence | What to check |
 | --- | --- |
@@ -54,4 +54,4 @@ In Usage, reset all filters to see the authorized provider totals. The daily row
 
 ## Browser regression
 
-With Python Playwright and Chromium installed in a disposable environment, run `python3 examples/check-dashboard.py target/debug/agent-usage-exporter` after a debug build. Append `--firefox` for the Firefox run. The [test](../examples/check-dashboard.py) checks the demo total and costs against the fixture quantities and separately compares the download with CLI JSON. It covers light and dark views at 360 and 1,280 pixels, keyboard drill-down, workload and project filters, lock and retry behavior, a fresh +80, the 35% meter, an empty ledger and unavailable fields. The Chicago spring transition case includes exactly two events totaling 30 tokens over a 23-hour day. Post-RC1 checks exercise forecast support with and without a current estimate, refill exclusions, full-period differences, interval ranges and missing prices. The [operator test](../tests/operator.rs) independently checks unauthorized reads, overrides, mutating methods and the original ledger bytes.
+With Python Playwright and Chromium installed in a disposable environment, run `python3 examples/check-dashboard.py target/debug/agent-usage-exporter` after a debug build. Append `--firefox` for the Firefox run. The [test](../examples/check-dashboard.py) checks the demo total and costs against the fixture quantities and separately compares the download with CLI JSON. It covers light and dark views at 360 and 1,280 pixels, keyboard drill-down, workload and project filters, lock and retry behavior, a fresh +80, the 35% meter, an empty ledger and unavailable fields. The Chicago spring transition case includes exactly two events totaling 30 tokens over a 23-hour day. The v0.2 RC2 checks exercise forecast support with and without a current estimate, refill exclusions, full-period differences, interval ranges and missing prices. The [operator test](../tests/operator.rs) independently checks unauthorized reads, overrides, mutating methods and the original ledger bytes.

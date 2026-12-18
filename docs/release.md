@@ -10,13 +10,17 @@ Choose the version and use a new private directory. Run the matching download bl
 
 ### Unsigned private candidates
 
-Use an authenticated GitHub CLI in an empty directory. Set `version` to the approved version without the leading `v`. Keep a trusted copy of the release record separate from the downloaded assets. The following pins cover both published RC1 versions. For RC2 or a later candidate, obtain its approved tag revision and manifest hash independently before adding a matching case. The RC1 values cannot verify RC2. A version PR has no final tag revision or release hashes.
+Use an authenticated GitHub CLI in an empty directory. Set `version` to the approved version without the leading `v`. Keep a trusted copy of the release record separate from the downloaded assets. The default is [v0.2 RC2](qualification.md#private-v020-rc2-release). For a later candidate, independently verify its tag revision and manifest hash before adding a matching case.
 
 ```sh
 set -eu
 umask 077
-version=0.2.0-rc.1
+version=0.2.0-rc.2
 case "$version" in
+  0.2.0-rc.2)
+    revision=f11616f1b026699448fc8233da188fb471a4be29
+    manifest=23ed8c54434077eb76b75b623451997e8d8acc2222d164d8564c6d1c04dd6bb0
+    ;;
   0.2.0-rc.1)
     revision=f8ef2ce46dd01d5a1984c6074b9bd26a9119e665
     manifest=28a5642612226616ced52d9ce6a4c32c80a15b1b94eba478b2631e0b58f20a43
@@ -32,7 +36,7 @@ printf '%s  SHA256SUMS\n' "$manifest" | sha256sum --strict --check -
 test "$(cat REVISION)" = "$revision"
 ```
 
-Continue with the [complete inventory check](#complete-inventory-check). Compare the verified `IMAGE` with the [v0.2 release record](qualification.md#private-v020-rc1-release) or the [v0.1 release record](qualification.md#private-rc1-release). The release notes describe the upgrade requirements for each version.
+Continue with the [complete inventory check](#complete-inventory-check). Compare the verified `IMAGE` with the record for [v0.2 RC2](qualification.md#private-v020-rc2-release), [v0.2 RC1](qualification.md#private-v020-rc1-release) or [v0.1 RC1](qualification.md#private-rc1-release). The release notes describe the upgrade requirements for each version.
 
 ### Signed v0.3.0 candidates
 

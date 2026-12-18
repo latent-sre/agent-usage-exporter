@@ -80,7 +80,7 @@ For periods starting at or after that instant, the report counts the input under
 
 ### Reading the Costs view
 
-In the post-RC1 [dashboard](dashboard.md), the five cash-flow lines cover the entire statement. Reset usage filters to see the comparison. A single difference, a bounded range and a withheld comparison are distinct outcomes. Inspect the reported reasons before trusting a partial estimate. Where amounts exceed the browser’s exact integer range, use the downloaded report with an exact integer reader.
+In the v0.2 RC2 [dashboard](dashboard.md), the five cash-flow lines cover the entire statement. Reset usage filters to see the comparison. A single difference, a bounded range and a withheld comparison are distinct outcomes. Inspect the reported reasons before trusting a partial estimate. Where amounts exceed the browser’s exact integer range, use the downloaded report with an exact integer reader.
 
 The [browser exercise](../examples/check-dashboard.py) imports into an empty account with a $20 subscription. A fully scanned empty month yields a −$20 difference. A Codex reading of 10 input and 10 output tokens crossing the start of March adds between 0 and 30 nanodollars at synthetic inclusive rates of 1 and 2. Only a range is available. Removing the rates withholds the comparison and leaves the statement visible.
 
