@@ -314,9 +314,12 @@ def verify_reader_summary(page, binary, root):
         assert not rolling.get_by_text("5%", exact=True).count()
     (root / "source").write_text("")
     with opened(page, binary, root, [*args, "absent", "--claude", "source"]):
+        # A failed quota poll can mark coverage partial before the file's
+        # first scan. Wait for both independent results in the live view.
         page.locator("#scope").filter(has_text="partial").wait_for(timeout=12000)
-        values = summary()
-        assert values["File readers up"] == "1 / 1" and values["Quota feeds up"] == "0 / 1"
+        files = page.locator(".stat").filter(has_text="File readers up")
+        files.get_by_text("1 / 1", exact=True).wait_for(timeout=12000)
+        assert summary()["Quota feeds up"] == "0 / 1"
 
 
 def verify_quota(page, binary, root):
