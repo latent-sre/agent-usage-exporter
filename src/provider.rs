@@ -117,6 +117,7 @@ pub struct Context {
     model_at: Option<(i64, u32)>,
     pub session: Option<Key>,
     pub previous: Option<Baseline>,
+    // Proven zero origin for a root or a verified first-generation spawn.
     // Header and first usage are read in separate transactions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root_started: Option<(i64, u32)>,
@@ -129,9 +130,19 @@ pub struct Context {
     child_after: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     subagent_start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copied: Option<CopiedPrefix>,
     #[serde(default)]
     pub version: Option<String>,
 }
+// Materialized Codex subagents carry a second, inherited session header.
+// Keep the expected parent keyed across read batches, never its raw ID.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum CopiedPrefix {
+    AwaitingParent(Key),
+    Confirmed,
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Workload {
@@ -336,6 +347,7 @@ impl Context {
     // record is at its boundary, so that boundary is inclusive.
     pub fn owns_record(&self, ordinal: Option<u64>) -> bool {
         !self.fork
+            && !matches!(self.copied, Some(CopiedPrefix::AwaitingParent(_)))
             && self
                 .child_after
                 .is_none_or(|end| ordinal.is_some_and(|n| n > end))
@@ -382,7 +394,7 @@ impl Context {
             }
         })?;
         let session_header = agent == Agent::Codex && header.kind == "session_meta";
-        if session_header {
+        if session_header && !matches!(self.copied, Some(CopiedPrefix::AwaitingParent(_))) {
             self.cancel_pending_root();
         }
         let observed = header
@@ -512,6 +524,16 @@ impl Context {
             return Ok(Record::Ignore);
         }
         if kind != "session_meta" && !self.owns_record(ordinal) {
+            // A verified prefix is known parent context. It cannot update
+            // the child's model, turn, quota or token baseline.
+            if !self.fork
+                && matches!(self.copied, Some(CopiedPrefix::Confirmed))
+                && ordinal
+                    .zip(self.subagent_start)
+                    .is_some_and(|(n, start)| n > 1 && n < start)
+            {
+                return Ok(Record::Ignore);
+            }
             return Err(Failure::Excluded(Exclusion::AmbiguousInheritance));
         }
         match kind {
@@ -531,10 +553,49 @@ impl Context {
                     && !fork_evidence
                     && p.subagent_history_start_ordinal.is_none()
                     && p.parent_thread_id.is_none();
-                if self.session.is_some() && self.session != Some(session) {
+                if let Some(CopiedPrefix::AwaitingParent(expected)) = self.copied
+                    && !self.fork
+                    && ordinal == Some(1)
+                    && expected == session
+                    && p.session_id.as_deref() == p.id.as_deref()
+                    && p.history_mode.as_deref() == Some("paginated")
+                    && !fork_evidence
+                    && p.parent_thread_id.is_none()
+                    && p.subagent_history_start_ordinal.is_none()
+                {
+                    self.copied = Some(CopiedPrefix::Confirmed);
+                    return Ok(Record::Ignore);
+                }
+                if self.copied.is_some() || self.session.is_some() && self.session != Some(session)
+                {
                     self.fork = true;
                     return Err(Failure::Excluded(Exclusion::SessionMismatch));
                 }
+                // A thread spawn is distinct from a referenced fork. An
+                // attached thread, history base, or fork cutoff cannot use
+                // this proof. Check the independent spawn source as well.
+                let parent_id = identity(p.session_id.as_deref());
+                let spawn = ordinal == Some(0)
+                    && p.history_mode.as_deref() == Some("paginated")
+                    && !p.attached_thread.unwrap_or(false)
+                    && p.history_base.is_none()
+                    && p.forked_from_ordinal_exclusive.is_none()
+                    && p.parent_thread_id.is_some()
+                    && parent_id
+                        .is_some_and(|root_id| root_id != id && spawn_matches(row, root_id));
+                let copied = if spawn
+                    && p.subagent_history_start_ordinal.is_some_and(|n| n > 1)
+                    && p.forked_from_id == p.session_id
+                {
+                    parent_id.map(|parent| {
+                        CopiedPrefix::AwaitingParent(key(secret, &[b"codex", parent]))
+                    })
+                } else {
+                    None
+                };
+                let fresh = root
+                    || copied.is_some()
+                    || (spawn && !fork_evidence && p.subagent_history_start_ordinal.is_none());
                 // A paginated child starts at the exact exclusive ordinal of
                 // its referenced prefix. Reverts can point to a different base.
                 let child_after = match (
@@ -554,13 +615,14 @@ impl Context {
                     _ => None,
                 };
                 let provider = p.model_provider.map(|v| Service::parse(v.as_str()));
-                let unresolved = fork_evidence && child_after.is_none();
+                let unresolved = fork_evidence && child_after.is_none() && copied.is_none();
                 if self.session != Some(session) {
                     *self = Self {
                         session: Some(session),
+                        copied,
                         provider,
                         root_started: observed
-                            .filter(|_| root)
+                            .filter(|_| fresh)
                             .map(|t| (t.unix_timestamp(), t.nanosecond())),
                         child_after,
                         subagent_start: p.subagent_history_start_ordinal,
@@ -723,7 +785,8 @@ impl Context {
             provider: self.provider,
             span,
             interval_start,
-            workload: self.child_after.map(|_| Workload::Fork),
+            workload: (self.child_after.is_some() || self.copied.is_some())
+                .then_some(Workload::Fork),
             id: total.identity(secret, &session),
             model: self.model,
             tokens,
@@ -732,7 +795,38 @@ impl Context {
     }
 }
 
-// Only inspect last usage for a candidate root. A malformed or missing
+// Parse only the narrow thread-spawn form on candidate headers. Other
+// Codex sources can be strings or unrelated tagged objects.
+fn spawn_matches(row: &[u8], parent: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Event {
+        payload: Meta,
+    }
+    #[derive(Deserialize)]
+    struct Meta {
+        parent_thread_id: String,
+        source: Source,
+    }
+    #[derive(Deserialize)]
+    struct Source {
+        subagent: Subagent,
+    }
+    #[derive(Deserialize)]
+    struct Subagent {
+        thread_spawn: Spawn,
+    }
+    #[derive(Deserialize)]
+    struct Spawn {
+        parent_thread_id: String,
+    }
+    decode::<Event>(row).is_ok_and(|e| {
+        let meta = e.payload;
+        meta.parent_thread_id.as_bytes() == parent
+            && meta.source.subagent.thread_spawn.parent_thread_id == meta.parent_thread_id
+    })
+}
+
+// Only inspect last usage for a candidate root or independent child. A malformed or missing
 // optional comparison must not invalidate an otherwise usable running total.
 fn matches_first_response(row: &[u8], total: Totals) -> bool {
     #[derive(Deserialize)]
