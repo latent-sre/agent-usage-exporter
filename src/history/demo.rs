@@ -1,6 +1,6 @@
 //! Synthetic only. Use the production parser, outbox and receiver with a
 //! disposable SQLite destination in place of a shared PostgreSQL server.
-use super::*;
+use super::{Import, Inputs, PathBuf, Result, Storage, changes, hex, recovery};
 use serde_json::json;
 use sqlx::Connection;
 use std::path::Path;
@@ -20,24 +20,8 @@ fn write(dir: &Path, name: &str, data: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn demo(directory: Option<PathBuf>) -> Result<()> {
-    let temporary = if directory.is_none() {
-        Some(
-            tempfile::Builder::new()
-                .permissions(fs::Permissions::from_mode(0o700))
-                .tempdir()?,
-        )
-    } else {
-        None
-    };
-    let dir = directory
-        .as_deref()
-        .or_else(|| temporary.as_ref().map(|t| t.path()))
-        .ok_or("directory")?;
-    let _lock = crate::state::private_directory(dir)?;
-    if fs::read_dir(dir)?.next().is_some() {
-        return Err("directory not empty".into());
-    }
+fn write_sources(dir: &Path) -> Result<()> {
+    use std::fmt::Write as _;
     let mut secret = [0; 32];
     getrandom::fill(&mut secret).map_err(|_| "random")?;
     write(dir, "demo.key", &hex(secret))?;
@@ -46,14 +30,14 @@ pub async fn demo(directory: Option<PathBuf>) -> Result<()> {
         "prices.toml",
         include_str!("../../examples/prices.toml"),
     )?;
-    let now = crate::now() as i64;
+    let now = i64::try_from(crate::now())?;
     let stamp = |seconds| jiff::Timestamp::from_second(seconds).map(|t| t.to_string());
     let mut rows = String::new();
     for day in 0..30 {
         let value = json!({"type":"assistant","timestamp":stamp(now-day*86400)?,
             "requestId":format!("r{day}"),"message":{"id":format!("m{day}"),"model":"demo",
             "usage":{"input_tokens":400,"cache_read_input_tokens":600,"output_tokens":80}}});
-        rows.push_str(&format!("{value}\n"));
+        writeln!(rows, "{value}")?;
     }
     write(dir, "claude.jsonl", &rows)?;
     write(dir, "copy.jsonl", &rows)?;
@@ -72,14 +56,14 @@ pub async fn demo(directory: Option<PathBuf>) -> Result<()> {
         token(1),
         token(1),
         quota(now - 3600, now - 60, 97),
-        quota(now, now + 604800, 65),
-        quota(now, now + 604800, 65),
+        quota(now, now + 604_800, 65),
+        quota(now, now + 604_800, 65),
     ];
-    write(
-        dir,
-        "codex.jsonl",
-        &events.iter().map(|v| format!("{v}\n")).collect::<String>(),
-    )?;
+    rows.clear();
+    for event in events {
+        writeln!(rows, "{event}")?;
+    }
+    write(dir, "codex.jsonl", &rows)?;
     let agy = json!({"type":"PLANNER_RESPONSE","created_at":stamp(now)?,"step_index":1,"status":"DONE","source":"MODEL","output_tokens":31});
     write(dir, "agy.jsonl", &format!("{agy}\n"))?;
     write(
@@ -95,6 +79,28 @@ agy = "agy.jsonl"
 conversation = "example"
 "#,
     )?;
+    Ok(())
+}
+
+pub async fn demo(directory: Option<PathBuf>) -> Result<()> {
+    let temporary = if directory.is_none() {
+        Some(
+            tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()?,
+        )
+    } else {
+        None
+    };
+    let dir = directory
+        .as_deref()
+        .or_else(|| temporary.as_ref().map(tempfile::TempDir::path))
+        .ok_or("directory")?;
+    let _lock = crate::state::private_directory(dir)?;
+    if fs::read_dir(dir)?.next().is_some() {
+        return Err("directory not empty".into());
+    }
+    write_sources(dir)?;
     let settings = crate::config::load(&dir.join("exporter.toml"))?;
     settings.validate()?;
     let storage = |name: &str| Storage {
@@ -152,9 +158,9 @@ conversation = "example"
     if summary.tokens != 33511 || summary.events != 32 {
         return Err("unexpected demo total".into());
     }
-    println!(
-        "{}",
-        json!({"synthetic":true,"days":30,"installations":2,"deliveries":delivered,"events":summary.events,"tokens":summary.tokens,"kept":directory.is_some()})
-    );
+    crate::cli::receipt(
+        directory.is_some(),
+        json!({"synthetic":true,"days":30,"installations":2,"deliveries":delivered,"events":summary.events,"tokens":summary.tokens,"kept":directory.is_some()}),
+    )?;
     Ok(())
 }

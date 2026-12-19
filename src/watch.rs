@@ -14,6 +14,10 @@ use std::{
 };
 #[derive(Default, clap::Args, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "Use the same provider root names on the CLI and in saved TOML profiles"
+)]
 pub struct Roots {
     /// Follow JSONL under an explicit Claude projects directory.
     #[arg(long)]
@@ -57,7 +61,7 @@ pub fn inspect(agent: Agent, path: &Path) -> std::result::Result<usize, &'static
     Ok(files.len())
 }
 
-pub fn discover() {
+pub fn discover() -> std::result::Result<(), &'static str> {
     for (agent, access) in [
         (Agent::Claude, "projects/**/*.jsonl"),
         (Agent::Codex, "sessions/**/*.jsonl"),
@@ -73,13 +77,16 @@ pub fn discover() {
         match result {
             Ok(count) => {
                 let status = if count == 0 { "empty" } else { "found" };
-                println!(
+                crate::cli::line(format_args!(
                     "{name} status={status} files={count} access={access} select='init --watch {name}'"
-                );
+                ))?;
             }
-            Err(status) => println!("{name} status={status} access={access}"),
+            Err(status) => {
+                crate::cli::line(format_args!("{name} status={status} access={access}"))?;
+            }
         }
     }
+    Ok(())
 }
 
 impl Roots {
@@ -152,7 +159,7 @@ pub fn walk(
             }
             FileType::Directory => walk(agent, &path, depth + 1, paths, remaining)?,
             FileType::RegularFile if name.ends_with(b".jsonl") => {
-                paths.push((agent, path, String::new()))
+                paths.push((agent, path, String::new()));
             }
             FileType::Unknown => return Err("unknown file type".into()),
             _ => {}

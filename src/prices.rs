@@ -35,7 +35,7 @@ impl Book {
             || book.rates.is_empty()
             || book.rates.len() > 256
         {
-            return Err("Unsupported table version, currency or size.");
+            return Err("Unsupported price table version, currency or size.");
         }
         for (i, r) in book.rates.iter().enumerate() {
             if (r.agent == Agent::Opencode && r.provider.is_none())

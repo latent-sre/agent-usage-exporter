@@ -97,34 +97,45 @@ struct Route<'a> {
     tokens: Tokens<'a>,
 }
 
-fn integer(n: f64) -> Option<u64> {
-    // JavaScript cannot render a larger count exactly.
-    (n.fract() == 0. && (0.0..=9_007_199_254_740_991.).contains(&n)).then_some(n as u64)
-}
-
 fn add(sum: &mut Option<u64>, n: u64) -> Option<()> {
     let total = sum.unwrap_or(0).checked_add(n)?;
-    *sum = Some(integer(total as f64)?);
+    if total > crate::metrics::MAX_EXACT_COUNT {
+        return None;
+    }
+    *sum = Some(total);
     Some(())
+}
+
+#[expect(
+    clippy::float_cmp,
+    reason = "Status gauges encode exact 0 and 1 values"
+)]
+fn is_up(value: f64) -> bool {
+    value == 1.0
+}
+
+#[derive(Default)]
+struct Snapshot<'a> {
+    readers: BTreeMap<&'a str, Reader>,
+    quotas: BTreeMap<Slot<'a>, Meter>,
+    tokens: Vec<Tokens<'a>>,
+    provider_tokens: Vec<Route<'a>>,
+    classified: Option<u64>,
+    unclassified: Option<u64>,
+    forecast_recorder_up: Option<bool>,
+    gaps: bool,
 }
 
 pub(super) fn snapshot(registry: &Registry) -> Option<String> {
     let families = registry.gather();
-    let mut readers = BTreeMap::<_, Reader>::new();
-    let mut quotas = BTreeMap::<_, Meter>::new();
-    let mut tokens = Vec::new();
-    let mut provider_tokens = Vec::new();
-    let mut forecast_recorder_up = None;
-    let mut classified = None;
-    let mut unclassified = None;
-    let mut gaps = false;
+    let mut snapshot = Snapshot::default();
     for family in &families {
         for m in family.get_metric() {
             let label = |name: &str| {
                 m.get_label()
                     .iter()
                     .find(|l| l.name() == name)
-                    .map(|l| l.value())
+                    .map(prometheus::proto::LabelPair::value)
             };
             let n = match family.get_field_type() {
                 MetricType::COUNTER => m.get_counter().get_value(),
@@ -133,181 +144,235 @@ pub(super) fn snapshot(registry: &Registry) -> Option<String> {
             };
             // Recorder health is per profile, without an agent label.
             if family.name() == "ai_forecast_recorder_up" {
-                forecast_recorder_up = Some(n == 1.);
-                gaps |= n == 0.;
+                snapshot.forecast_recorder_up = Some(is_up(n));
+                snapshot.gaps |= n == 0.;
                 continue;
             }
             let Some(agent) = label("agent") else {
                 continue;
             };
-            match family.name() {
-                name @ ("ai_tokens_total" | "ai_provider_tokens_total") => {
-                    let value = integer(n)?;
-                    let entry = Tokens {
-                        agent,
-                        model: label("model")?,
-                        kind: label("type")?,
-                        value,
-                    };
-                    if name == "ai_tokens_total" {
-                        add(&mut classified, value)?;
-                        tokens.push(entry);
-                    } else {
-                        // Provider points are a subset of the main series.
-                        provider_tokens.push(Route {
-                            provider: label("provider")?,
-                            tokens: entry,
-                        });
-                    }
-                }
-                "ai_unclassified_tokens_total" => add(&mut unclassified, integer(n)?)?,
-                "ai_collector_up" => readers.entry(agent).or_default().up = Some(n == 1.),
-                // Every configured file reader registers the zero-count scan
-                // before serving, even when OTLP owns this agent's tokens.
-                "ai_collector_records_processed_total" => {
-                    readers.entry(agent).or_default().checks.file_registered = true;
-                }
-                name @ ("ai_collector_feature_enabled" | "ai_collector_feature_up") => {
-                    let reader = readers.entry(agent).or_default();
-                    let status = Some(n == 1.);
-                    match (name, label("feature")) {
-                        ("ai_collector_feature_enabled", Some("tokens")) => {
-                            reader.checks.tokens_enabled = status
-                        }
-                        ("ai_collector_feature_enabled", Some("native_otlp")) => {
-                            reader.checks.native_enabled = status
-                        }
-                        ("ai_collector_feature_up", Some("tokens")) => reader.tokens_up = status,
-                        ("ai_collector_feature_up", Some("native_otlp")) => {
-                            reader.checks.transport_up = status
-                        }
-                        ("ai_collector_feature_up", Some("quota")) => reader.quota_up = status,
-                        _ => {}
-                    }
-                }
-                "ai_sessions_started_total" => {
-                    readers.entry(agent).or_default().sessions_started = Some(integer(n)?)
-                }
-                "ai_turns_total" => {
-                    readers.entry(agent).or_default().turns_completed = Some(integer(n)?)
-                }
-                "ai_agent_build_info" if n == 1. => {
-                    readers
-                        .entry(agent)
-                        .or_default()
-                        .versions
-                        .push(label("version")?.to_owned());
-                }
-                "ai_collector_last_success_timestamp_seconds" => {
-                    readers.entry(agent).or_default().last_success = integer(n)
-                }
-                "ai_collector_last_event_timestamp_seconds" => {
-                    readers.entry(agent).or_default().last_event = integer(n)
-                }
-                "ai_recovered_tokens_total" => {
-                    readers.entry(agent).or_default().recovered = integer(n)
-                }
-                "ai_collector_parse_errors_total" => {
-                    add(
-                        &mut readers.entry(agent).or_default().parse_errors,
-                        integer(n)?,
-                    )?;
-                    gaps |= n > 0.;
-                }
-                "ai_collector_accounting_exclusions_total" => {
-                    // The bounded reason counters break down discrepancies. Do
-                    // not add them to that total or infer missing token volume.
-                    readers
-                        .entry(agent)
-                        .or_default()
-                        .exclusions
-                        .insert(label("reason")?.to_owned(), integer(n)?);
-                    gaps |= n > 0.;
-                }
-                "ai_collector_accounting_discrepancies_total" => {
-                    readers.entry(agent).or_default().discrepancies = Some(integer(n)?);
-                    gaps |= n > 0.;
-                }
-                name @ ("ai_quota_available"
-                | "ai_quota_remaining_ratio"
-                | "ai_quota_remaining_units"
-                | "ai_quota_last_observation_timestamp_seconds"
-                | "ai_quota_reset_timestamp_seconds") => {
-                    let slot = Slot {
-                        agent,
-                        scope: label("scope")?,
-                        bucket: label("bucket")?,
-                        window: label("window")?,
-                    };
-                    let meter = quotas.entry(slot).or_default();
-                    meter.ambiguous |= match name {
-                        "ai_quota_available" => meter.available.replace(n == 1.).is_some(),
-                        "ai_quota_remaining_ratio" => meter.ratio.replace(n).is_some(),
-                        "ai_quota_remaining_units" => meter.units.replace(n).is_some(),
-                        "ai_quota_last_observation_timestamp_seconds" => {
-                            meter.observed_at.replace(integer(n)?).is_some()
-                        }
-                        _ => meter.reset.replace(integer(n)?).is_some(),
-                    };
-                }
-                _ => {}
-            }
+            snapshot.record(agent, family.name(), n, label)?;
         }
     }
-    let readings: Vec<_> = quotas
-        .into_iter()
-        .map(|(slot, mut meter)| {
-            meter.ambiguous |= meter.ratio.is_some() && meter.units.is_some();
-            if meter.ambiguous {
-                gaps = true;
-                meter = Meter {
-                    ambiguous: true,
-                    ..Default::default()
+    snapshot.encode()
+}
+
+impl<'a> Snapshot<'a> {
+    fn record(
+        &mut self,
+        agent: &'a str,
+        name: &str,
+        n: f64,
+        label: impl Fn(&str) -> Option<&'a str>,
+    ) -> Option<()> {
+        match name {
+            name @ ("ai_tokens_total" | "ai_provider_tokens_total") => {
+                let value = crate::metrics::exact_count(n)?;
+                let entry = Tokens {
+                    agent,
+                    model: label("model")?,
+                    kind: label("type")?,
+                    value,
                 };
-            } else if meter.available == Some(true)
-                && meter.units.is_none()
-                && meter.ratio.is_none()
-            {
-                // Separate callbacks can straddle expiry. A missing balance
-                // cannot support a fresh reading even if availability was 1.
-                meter.available = None;
-                meter.reset = None;
-                gaps = true;
-            } else if meter.available != Some(true) {
-                meter.ratio = None;
-                meter.units = None;
-                meter.reset = None;
+                if name == "ai_tokens_total" {
+                    add(&mut self.classified, value)?;
+                    self.tokens.push(entry);
+                } else {
+                    // Provider points are a subset of the main series.
+                    self.provider_tokens.push(Route {
+                        provider: label("provider")?,
+                        tokens: entry,
+                    });
+                }
             }
-            Reading { slot, meter }
-        })
-        .collect();
-    let mut pending = readers.is_empty();
-    for reader in readers.values_mut() {
-        reader.native_up = reader.native_status();
-        pending |= reader.pending();
-        gaps |= [
-            reader.up,
-            reader.tokens_up,
-            reader.native_up,
-            reader.quota_up,
-        ]
-        .contains(&Some(false));
+            "ai_unclassified_tokens_total" => {
+                add(&mut self.unclassified, crate::metrics::exact_count(n)?)?;
+            }
+            name @ ("ai_quota_available"
+            | "ai_quota_remaining_ratio"
+            | "ai_quota_remaining_units"
+            | "ai_quota_last_observation_timestamp_seconds"
+            | "ai_quota_reset_timestamp_seconds") => {
+                let slot = Slot {
+                    agent,
+                    scope: label("scope")?,
+                    bucket: label("bucket")?,
+                    window: label("window")?,
+                };
+                let meter = self.quotas.entry(slot).or_default();
+                meter.ambiguous |= match name {
+                    "ai_quota_available" => meter.available.replace(is_up(n)).is_some(),
+                    "ai_quota_remaining_ratio" => meter.ratio.replace(n).is_some(),
+                    "ai_quota_remaining_units" => meter.units.replace(n).is_some(),
+                    "ai_quota_last_observation_timestamp_seconds" => meter
+                        .observed_at
+                        .replace(crate::metrics::exact_count(n)?)
+                        .is_some(),
+                    _ => meter
+                        .reset
+                        .replace(crate::metrics::exact_count(n)?)
+                        .is_some(),
+                };
+            }
+            _ => self.record_reader(agent, name, n, label)?,
+        }
+        Some(())
     }
-    let quality = if gaps {
-        "partial"
-    } else if pending {
-        "unknown"
-    } else {
-        "readers_up"
-    };
-    let body = serde_json::json!({
-        "scope":"process","observed_at":crate::now(),"quality":quality,
-        "classified_tokens":classified,"unclassified_tokens":unclassified,
-        "tokens":tokens,"provider_tokens":provider_tokens,"readers":readers,"meters":readings,
-        "forecast_recorder_up":forecast_recorder_up,
-    })
-    .to_string();
-    (body.len() <= 512 * 1024).then_some(body)
+
+    fn record_reader(
+        &mut self,
+        agent: &'a str,
+        name: &str,
+        n: f64,
+        label: impl Fn(&str) -> Option<&'a str>,
+    ) -> Option<()> {
+        match name {
+            "ai_collector_up" => self.readers.entry(agent).or_default().up = Some(is_up(n)),
+            // Every configured file reader registers the zero-count scan
+            // before serving, even when OTLP owns this agent's tokens.
+            "ai_collector_records_processed_total" => {
+                self.readers
+                    .entry(agent)
+                    .or_default()
+                    .checks
+                    .file_registered = true;
+            }
+            name @ ("ai_collector_feature_enabled" | "ai_collector_feature_up") => {
+                let reader = self.readers.entry(agent).or_default();
+                let status = Some(is_up(n));
+                match (name, label("feature")) {
+                    ("ai_collector_feature_enabled", Some("tokens")) => {
+                        reader.checks.tokens_enabled = status;
+                    }
+                    ("ai_collector_feature_enabled", Some("native_otlp")) => {
+                        reader.checks.native_enabled = status;
+                    }
+                    ("ai_collector_feature_up", Some("tokens")) => reader.tokens_up = status,
+                    ("ai_collector_feature_up", Some("native_otlp")) => {
+                        reader.checks.transport_up = status;
+                    }
+                    ("ai_collector_feature_up", Some("quota")) => reader.quota_up = status,
+                    _ => {}
+                }
+            }
+            "ai_sessions_started_total" => {
+                self.readers.entry(agent).or_default().sessions_started =
+                    Some(crate::metrics::exact_count(n)?);
+            }
+            "ai_turns_total" => {
+                self.readers.entry(agent).or_default().turns_completed =
+                    Some(crate::metrics::exact_count(n)?);
+            }
+            "ai_agent_build_info" if is_up(n) => {
+                self.readers
+                    .entry(agent)
+                    .or_default()
+                    .versions
+                    .push(label("version")?.to_owned());
+            }
+            "ai_collector_last_success_timestamp_seconds" => {
+                self.readers.entry(agent).or_default().last_success =
+                    crate::metrics::exact_count(n);
+            }
+            "ai_collector_last_event_timestamp_seconds" => {
+                self.readers.entry(agent).or_default().last_event = crate::metrics::exact_count(n);
+            }
+            "ai_recovered_tokens_total" => {
+                self.readers.entry(agent).or_default().recovered = crate::metrics::exact_count(n);
+            }
+            "ai_collector_parse_errors_total" => {
+                add(
+                    &mut self.readers.entry(agent).or_default().parse_errors,
+                    crate::metrics::exact_count(n)?,
+                )?;
+                self.gaps |= n > 0.;
+            }
+            "ai_collector_accounting_exclusions_total" => {
+                // The bounded reason counters break down discrepancies. Do
+                // not add them to that total or infer missing token volume.
+                self.readers
+                    .entry(agent)
+                    .or_default()
+                    .exclusions
+                    .insert(label("reason")?.to_owned(), crate::metrics::exact_count(n)?);
+                self.gaps |= n > 0.;
+            }
+            "ai_collector_accounting_discrepancies_total" => {
+                self.readers.entry(agent).or_default().discrepancies =
+                    Some(crate::metrics::exact_count(n)?);
+                self.gaps |= n > 0.;
+            }
+            _ => {}
+        }
+        Some(())
+    }
+
+    fn encode(self) -> Option<String> {
+        let Self {
+            mut readers,
+            quotas,
+            tokens,
+            provider_tokens,
+            classified,
+            unclassified,
+            forecast_recorder_up,
+            mut gaps,
+        } = self;
+        let readings: Vec<_> = quotas
+            .into_iter()
+            .map(|(slot, mut meter)| {
+                meter.ambiguous |= meter.ratio.is_some() && meter.units.is_some();
+                if meter.ambiguous {
+                    gaps = true;
+                    meter = Meter {
+                        ambiguous: true,
+                        ..Default::default()
+                    };
+                } else if meter.available == Some(true)
+                    && meter.units.is_none()
+                    && meter.ratio.is_none()
+                {
+                    // Separate callbacks can straddle expiry. A missing balance
+                    // cannot support a fresh reading even if availability was 1.
+                    meter.available = None;
+                    meter.reset = None;
+                    gaps = true;
+                } else if meter.available != Some(true) {
+                    meter.ratio = None;
+                    meter.units = None;
+                    meter.reset = None;
+                }
+                Reading { slot, meter }
+            })
+            .collect();
+        let mut pending = readers.is_empty();
+        for reader in readers.values_mut() {
+            reader.native_up = reader.native_status();
+            pending |= reader.pending();
+            gaps |= [
+                reader.up,
+                reader.tokens_up,
+                reader.native_up,
+                reader.quota_up,
+            ]
+            .contains(&Some(false));
+        }
+        let quality = if gaps {
+            "partial"
+        } else if pending {
+            "unknown"
+        } else {
+            "readers_up"
+        };
+        let body = serde_json::json!({
+            "scope":"process","observed_at":crate::now(),"quality":quality,
+            "classified_tokens":classified,"unclassified_tokens":unclassified,
+            "tokens":tokens,"provider_tokens":provider_tokens,"readers":readers,"meters":readings,
+            "forecast_recorder_up":forecast_recorder_up,
+        })
+        .to_string();
+        (body.len() <= 512 * 1024).then_some(body)
+    }
 }
 
 #[cfg(test)]
@@ -341,7 +406,7 @@ mod tests {
         assert_eq!(quality(), "readers_up");
         // File registration precedes the first directory refresh and health check.
         metrics.enable_source(agent, true, true);
-        metrics.scan(agent, 0, 0, 0, 0, &Default::default());
+        metrics.scan(agent, 0, 0, 0, 0, &std::collections::BTreeMap::new());
         assert_eq!(quality(), "unknown");
         metrics.health(agent, false, true, 1, 0, true);
         assert_eq!(quality(), "partial");
@@ -369,6 +434,28 @@ mod tests {
         assert_eq!(result["quality"], "partial");
         assert_eq!(result["readers"]["claude"]["up"], true);
         assert_eq!(result["readers"]["claude"]["tokens_up"], false);
+    }
+
+    #[test]
+    fn dashboard_totals_must_remain_exact_across_series() {
+        let registry = Registry::new();
+        let counters = prometheus::CounterVec::new(
+            Opts::new("ai_tokens_total", "test"),
+            &["agent", "model", "type"],
+        )
+        .unwrap();
+        registry.register(Box::new(counters.clone())).unwrap();
+        counters
+            .with_label_values(&["codex", "demo", "input"])
+            .inc_by(9_007_199_254_740_990.);
+        let output = counters.with_label_values(&["codex", "demo", "output"]);
+        output.inc();
+        let view: serde_json::Value = serde_json::from_str(&snapshot(&registry).unwrap()).unwrap();
+        assert_eq!(view["classified_tokens"], 9_007_199_254_740_991_u64);
+
+        // The two series are exact on their own, but their sum is no longer safe.
+        output.inc();
+        assert!(snapshot(&registry).is_none());
     }
 
     #[test]
@@ -405,18 +492,19 @@ mod tests {
         registry.register(Box::new(feed.clone())).unwrap();
         registry.register(Box::new(recording.clone())).unwrap();
         for (up, writing, quality) in [
-            (1., 1., "readers_up"),
-            (0., 1., "partial"),
-            (1., 0., "partial"),
+            (true, true, "readers_up"),
+            (false, true, "partial"),
+            (true, false, "partial"),
         ] {
-            feed.with_label_values(&["opencode", "quota"]).set(up);
-            recording.set(writing);
+            feed.with_label_values(&["opencode", "quota"])
+                .set(f64::from(up));
+            recording.set(f64::from(writing));
             let result: serde_json::Value =
                 serde_json::from_str(&snapshot(&registry).unwrap()).unwrap();
             assert_eq!(result["quality"], quality);
             assert!(result["readers"]["opencode"]["up"].is_null());
-            assert_eq!(result["readers"]["opencode"]["quota_up"], up == 1.);
-            assert_eq!(result["forecast_recorder_up"], writing == 1.);
+            assert_eq!(result["readers"]["opencode"]["quota_up"], up);
+            assert_eq!(result["forecast_recorder_up"], writing);
         }
         recording.set(1.);
         enabled.with_label_values(&["opencode", "tokens"]).set(1.);

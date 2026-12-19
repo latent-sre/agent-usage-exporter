@@ -35,10 +35,10 @@ use tonic_types::{ErrorDetails, StatusExt};
 const MAX_BYTES: usize = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(3);
 fn nanos() -> u64 {
-    SystemTime::now()
+    let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64
+        .unwrap_or_default();
+    u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
 }
 
 enum Outcome {
@@ -54,7 +54,7 @@ fn advance(streams: &mut HashMap<Key, Interval>, id: Key, next: Interval, starte
     if next.start == 0
         || (next.start >= next.end && !reset)
         || next.end < started
-        || next.end > nanos() + 2_000_000_000
+        || next.end > nanos().saturating_add(2_000_000_000)
     {
         return Outcome::Invalid;
     }
@@ -191,10 +191,10 @@ impl Receiver {
                         id,
                         model,
                         tokens: kind.tokens(value),
-                        time: Some((end / 1_000_000_000) as i64),
+                        time: i64::try_from(end / 1_000_000_000).ok(),
                     },
                     crate::reader::Credit::Live,
-                )
+                );
             }
         }
         result
@@ -233,7 +233,7 @@ impl Receiver {
                 Outcome::Duplicate => self.0.duplicates.add(1, &labels),
                 Outcome::Older => {
                     self.0.older.add(1, &labels);
-                    invalid += 1
+                    invalid += 1;
                 }
                 Outcome::Invalid => invalid += 1,
             };
@@ -286,7 +286,7 @@ impl Receiver {
         }
         Ack {
             partial_success: (rejected > 0).then(|| ExportMetricsPartialSuccess {
-                rejected_data_points: rejected as i64,
+                rejected_data_points: i64::try_from(rejected).unwrap_or(i64::MAX),
                 error_message: "Unsupported or overlapping points".into(),
             }),
         }
@@ -295,7 +295,11 @@ impl Receiver {
         self,
         req: Request,
     ) -> std::result::Result<impl axum::response::IntoResponse, StatusCode> {
-        if !self.authorized(req.headers().get("authorization").map(|h| h.as_bytes())) {
+        if !self.authorized(
+            req.headers()
+                .get("authorization")
+                .map(axum::http::HeaderValue::as_bytes),
+        ) {
             return Err(StatusCode::UNAUTHORIZED);
         }
         let media_type = req
@@ -330,7 +334,7 @@ impl MetricsService for Receiver {
         if !self.authorized(
             req.metadata()
                 .get("authorization")
-                .map(|h| h.as_encoded_bytes()),
+                .map(tonic::metadata::MetadataValue::as_encoded_bytes),
         ) {
             return Err(Status::unauthenticated("unauthorized"));
         }
@@ -406,7 +410,7 @@ async fn grpc_busy_signals_temporary_backpressure_and_recovers() -> crate::Resul
     let held = receiver
         .0
         .permits
-        .try_acquire_many(receiver.0.permits.available_permits() as u32)?;
+        .try_acquire_many(u32::try_from(receiver.0.permits.available_permits())?)?;
     let request = || {
         let mut req = tonic::Request::new(Batch::default());
         req.metadata_mut()

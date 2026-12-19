@@ -25,7 +25,7 @@ const CODEX_BUCKETS: [&str; 2] = ["primary", "secondary"];
 const SPARK_BUCKETS: [&str; 2] = ["spark_primary", "spark_secondary"];
 
 #[derive(Deserialize)]
-struct Window {
+struct CodexLimit {
     used_percent: f64,
     window_minutes: u32,
     resets_at: u64,
@@ -33,8 +33,8 @@ struct Window {
 #[derive(Deserialize)]
 struct Limits {
     limit_id: Option<String>,
-    primary: Option<Window>,
-    secondary: Option<Window>,
+    primary: Option<CodexLimit>,
+    secondary: Option<CodexLimit>,
 }
 #[derive(Deserialize)]
 struct Envelope {
@@ -87,10 +87,16 @@ impl Reading {
         }
     }
 
+    fn observed_seconds(&self) -> Option<u64> {
+        u64::try_from(self.observed.unix_timestamp()).ok()
+    }
+
     fn fresh(&self, age: u64) -> bool {
         let time = now();
         self.reset.is_none_or(|reset| time < reset)
-            && time.saturating_sub(self.observed.unix_timestamp() as u64) < age
+            && self
+                .observed_seconds()
+                .is_some_and(|at| time.saturating_sub(at) < age)
     }
     fn labels(&self) -> [KeyValue; 4] {
         [
@@ -201,7 +207,7 @@ impl Quota {
             return None;
         }
         let store = Self {
-            values: Default::default(),
+            values: Arc::default(),
             enabled,
         };
         let agy = store.enabled(Agent::Agy);
@@ -215,7 +221,7 @@ impl Quota {
                     if let Ok(values) = state.lock() {
                         for v in values.values() {
                             if let Some(value) = measure(v, v.fresh(age)) {
-                                observer.observe(value, &v.labels())
+                                observer.observe(value, &v.labels());
                             }
                         }
                     }
@@ -228,7 +234,7 @@ impl Quota {
         register(
             "ai_quota_last_observation_timestamp_seconds",
             "s",
-            |r, _| Some(r.observed.unix_timestamp() as u64),
+            |r, _| r.observed_seconds(),
         );
         register("ai_quota_reset_timestamp_seconds", "s", |r, f| {
             r.reset.filter(|_| f && r.balance.value().is_some())

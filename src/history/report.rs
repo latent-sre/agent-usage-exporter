@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    Agent, Checkpoint, Connection, Exclusions, Fact, PathBuf, Result, ScanState, Serialize,
+    Storage, attribution, statement,
+};
+use crate::cli::Diagnostic;
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use std::collections::BTreeMap;
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -8,6 +12,10 @@ enum Format {
 }
 
 #[derive(clap::Args, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each independent switch is part of the command-line contract"
+)]
 pub struct Report {
     #[command(flatten)]
     storage: Storage,
@@ -132,65 +140,62 @@ fn ordinal<T: Ord>(entries: &mut BTreeMap<T, usize>, value: T) -> usize {
     *entries.entry(value).or_insert(next)
 }
 
-impl Report {
-    fn storage_scope(&self) -> statement::Scope {
-        if self.fleet || self.storage.postgres_file.is_some() && !self.storage.hybrid {
-            statement::Scope::Shared
-        } else {
-            statement::Scope::Local
-        }
-    }
+struct Period {
+    zone: TimeZone,
+    start: Option<Date>,
+    end: Option<Date>,
+    since: i64,
+    until: i64,
+}
 
-    pub async fn run(self, explain: bool) -> Result<()> {
-        if self.workloads && matches!(self.format, Format::Csv) {
-            return Err("workloads require JSON".into());
-        }
-        println!("{}", self.render(explain).await?);
-        Ok(())
+impl Period {
+    fn bounded(&self) -> bool {
+        self.start.is_some() || self.end.is_some()
     }
-    fn load_statement(&self) -> Result<Option<statement::StatementTotals>> {
-        let Some(path) = self.statement.as_deref() else {
-            return Ok(None);
-        };
-        if self.today
-            || self.assignments.is_some()
-            || !matches!(self.format, Format::Json)
-            || self.since.is_none()
-            || self.until.is_none()
-        {
-            return Err("statements require a fixed JSON account and date interval".into());
-        }
-        statement::StatementTotals::load(
-            path,
-            self.storage.account.as_deref(),
-            self.storage_scope(),
-            &self.zone,
-            self.since,
-            self.until,
-        )
-    }
-    async fn render(&self, explain: bool) -> Result<String> {
-        let statement = self.load_statement()?;
-        if self.statement.is_some() && statement.is_none() {
-            return Err("statement mismatch".into());
-        }
-        self.render_with(explain, statement).await
-    }
-    async fn render_with(
-        &self,
-        explain: bool,
-        statement: Option<statement::StatementTotals>,
-    ) -> Result<String> {
-        if self.assignments.is_some() && !matches!(self.format, Format::Json) {
-            return Err("use JSON for assignments".into());
-        }
-        let mut breakdown = attribution::Breakdown::new(
-            self.storage.account.as_deref(),
-            self.assignments.as_deref(),
-            self.preview_assignments.as_deref(),
-        )?;
-        let prices = crate::prices::Book::load(self.prices.as_deref())?;
-        let zone = TimeZone::get(&self.zone)?;
+}
+
+#[derive(Default)]
+struct Usage {
+    groups: BTreeMap<(String, &'static str, &'static str), Group>,
+    projects: BTreeMap<String, usize>,
+    sessions: BTreeMap<super::Key, usize>,
+    detail: BTreeMap<DetailKey, Detail>,
+    corrected_events: u64,
+    truncated: bool,
+    total: Group,
+    unknown_time: u64,
+    conflicts: u64,
+    deleted: u64,
+    sample: Vec<serde_json::Value>,
+    boundary: statement::Boundary,
+}
+
+struct View<'a> {
+    request: &'a Report,
+    period: Period,
+    prices: Option<crate::prices::Book>,
+    breakdown: attribution::Breakdown<'a>,
+    explain: bool,
+    statement: Option<statement::StatementTotals>,
+    usage: Usage,
+}
+
+struct Lifetime {
+    scanned: u64,
+    invalid: i64,
+    ambiguous: i64,
+    repeats: i64,
+    baselines: i64,
+    last_import: i64,
+    pending: i64,
+    oldest: Option<i64>,
+    reasons: Option<serde_json::Value>,
+}
+
+impl Report {
+    fn period(&self) -> Result<Period> {
+        let zone = TimeZone::get(&self.zone)
+            .map_err(|_| Diagnostic::Report("Use a recognized IANA time zone."))?;
         let today = Timestamp::now().to_zoned_datetime(zone.clone()).date();
         let (start, end) = if self.today {
             (Some(today), Some(today.tomorrow()?))
@@ -205,12 +210,96 @@ impl Report {
         let since = start.map(bound).transpose()?.unwrap_or(i64::MIN);
         let until = end.map(bound).transpose()?.unwrap_or(i64::MAX);
         if since >= until {
-            return Err("bad interval".into());
+            return Err(Diagnostic::Report("Choose a start date before the end date.").into());
         }
-        let bounded = start.is_some() || end.is_some();
+        Ok(Period {
+            zone,
+            start,
+            end,
+            since,
+            until,
+        })
+    }
+
+    fn storage_scope(&self) -> statement::Scope {
+        if self.fleet || self.storage.postgres_file.is_some() && !self.storage.hybrid {
+            statement::Scope::Shared
+        } else {
+            statement::Scope::Local
+        }
+    }
+
+    pub async fn run(self, explain: bool) -> Result<()> {
+        if self.workloads && matches!(self.format, Format::Csv) {
+            return Err(Diagnostic::Report("Use JSON for a workload report.").into());
+        }
+        crate::cli::line(self.render(explain).await?)?;
+        Ok(())
+    }
+    fn load_statement(&self) -> Result<Option<statement::StatementTotals>> {
+        let Some(path) = self.statement.as_deref() else {
+            return Ok(None);
+        };
+        if self.today
+            || self.assignments.is_some()
+            || !matches!(self.format, Format::Json)
+            || self.since.is_none()
+            || self.until.is_none()
+        {
+            return Err(Diagnostic::Report(
+                "Use a fixed JSON account and date interval with a statement.",
+            )
+            .into());
+        }
+        statement::StatementTotals::load(
+            path,
+            self.storage.account.as_deref(),
+            self.storage_scope(),
+            &self.zone,
+            self.since,
+            self.until,
+        )
+        .map_err(|_| {
+            Diagnostic::Report("Check the private statement file, format and entries.").into()
+        })
+    }
+    async fn render(&self, explain: bool) -> Result<String> {
+        let statement = self.load_statement()?;
+        if self.statement.is_some() && statement.is_none() {
+            return Err(Diagnostic::Report(
+                "Check the statement account, scope, time zone and dates.",
+            )
+            .into());
+        }
+        self.render_with(explain, statement).await
+    }
+    async fn render_with(
+        &self,
+        explain: bool,
+        statement: Option<statement::StatementTotals>,
+    ) -> Result<String> {
+        if self.assignments.is_some() && !matches!(self.format, Format::Json) {
+            return Err(Diagnostic::Report("Use JSON with assignments.").into());
+        }
+        let breakdown = attribution::Breakdown::new(
+            self.storage.account.as_deref(),
+            self.assignments.as_deref(),
+            self.preview_assignments.as_deref(),
+        )
+        .map_err(|_| Diagnostic::Report("Check the private assignment files and account scope."))?;
+        let prices =
+            crate::prices::Book::load(self.prices.as_deref()).map_err(Diagnostic::Report)?;
+        let mut view = View {
+            request: self,
+            period: self.period()?,
+            prices,
+            breakdown,
+            explain,
+            statement,
+            usage: Usage::default(),
+        };
         let storage_scope = self.storage_scope();
         let mut store = self.storage.connect(self.fleet, false).await?;
-        use sqlx::Connection;
         let mut tx = store.db.begin().await?;
         if storage_scope == statement::Scope::Shared {
             sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -218,23 +307,167 @@ impl Report {
                 .await?;
         }
         let scope = &store.scope;
-        let mut groups = BTreeMap::<(String, &str, &str), Group>::new();
-        let mut projects = BTreeMap::new();
-        let mut sessions = BTreeMap::new();
-        let mut detail = BTreeMap::<DetailKey, Detail>::new();
-        let mut corrected_events = 0_u64;
-        let mut truncated = false;
-        let mut total = Group::default();
+        view.events(&mut tx, scope).await?;
+        let mut lifetime = Lifetime::load(&mut tx, scope).await?;
+        let evidence = view.evidence(&mut tx, scope, &mut lifetime).await?;
+        tx.commit().await?;
+        let comparison = view
+            .statement
+            .as_ref()
+            .map(|bill| {
+                bill.compare(
+                    &store.secret,
+                    &mut view.usage.total.estimated_nano_usd,
+                    &evidence,
+                )
+            })
+            .transpose()?;
+        view.encode(lifetime, comparison)
+    }
+}
+
+impl Period {
+    // A statement must cover every possible instant, even if the ordinary
+    // completion-time report can price the event unambiguously.
+    fn check_price(
+        &self,
+        boundary: &mut statement::Boundary,
+        fact: &Fact,
+        rate: Option<&crate::prices::Rate>,
+        end: i64,
+        active: bool,
+    ) -> Result<()> {
+        if statement::crosses(fact, self.since, self.until) {
+            boundary.count += 1;
+            // Price only when one rate covers every possible instant.
+            let mut uncertain = Group::default();
+            uncertain.add(fact, rate)?;
+            if !active
+                || uncertain.incomplete_events != 0
+                || uncertain.unpriced_tokens != 0
+                || !fact
+                    .interval_start
+                    .is_some_and(|t| t <= end && rate.is_some_and(|r| r.covers_start(t)))
+            {
+                boundary.unpriced = true;
+            } else {
+                let bucket = if end < self.until {
+                    &mut boundary.inside
+                } else {
+                    &mut boundary.after
+                };
+                *bucket = bucket
+                    .checked_add(uncertain.estimated_nano_usd.unwrap_or(0))
+                    .ok_or("boundary overflow")?;
+            }
+        } else if end < self.until
+            && active
+            && let Some(start) = fact.interval_start
+            && rate.is_some_and(|r| !r.covers_start(start))
+        {
+            // The usage is inside the period, but its units cannot
+            // be split across price changes or a missing prefix.
+            // Keep the ordinary completion-time estimate separate.
+            boundary.unpriced = true;
+        }
+        Ok(())
+    }
+}
+
+impl Usage {
+    fn add(
+        &mut self,
+        fact: &Fact,
+        rate: Option<&crate::prices::Rate>,
+        corrected: bool,
+        request: &Report,
+        zone: &TimeZone,
+    ) -> Result<()> {
+        let day = match fact.at {
+            Some(t) if request.daily => Timestamp::from_second(t)?
+                .to_zoned_datetime(zone.clone())
+                .date()
+                .to_string(),
+            None if request.daily => "unknown".into(),
+            _ => "all".into(),
+        };
+        if self.groups.len() > 50_000 {
+            return Err(Diagnostic::Report(
+                "Narrow the report interval to reduce the number of self.groups.",
+            )
+            .into());
+        }
+        self.groups
+            .entry((day.clone(), fact.agent.name(), fact.model.name()))
+            .or_default()
+            .add(fact, rate)?;
+        self.corrected_events += u64::from(corrected);
+        if request.workloads && !self.truncated {
+            // Ordinals are private to this response. Never return a partial group.
+            let key = DetailKey {
+                date: day,
+                agent: fact.agent.name(),
+                model: fact.model.name(),
+                project: fact
+                    .project
+                    .as_ref()
+                    .map(|id| ordinal(&mut self.projects, id.clone())),
+                session: fact
+                    .span
+                    .as_ref()
+                    .map(|span| ordinal(&mut self.sessions, span.session)),
+                workload: fact.workload,
+            };
+            let group = self.detail.entry(key).or_default();
+            group.usage.add(fact, rate)?;
+            group.corrected += u64::from(corrected);
+            if self.detail.len() > DETAIL_LIMIT {
+                self.truncated = true;
+                self.detail.clear();
+            }
+        }
+        self.total.add(fact, rate)
+    }
+}
+
+impl Lifetime {
+    async fn load(tx: &mut sqlx::AnyConnection, scope: &str) -> Result<Self> {
+        let (scanned,invalid,ambiguous,repeats,baselines,last_import):(i64,i64,i64,i64,i64,i64)=sqlx::query_as(
+            "SELECT CAST(COALESCE(SUM(scanned),0) AS BIGINT),CAST(COALESCE(SUM(invalid),0) AS BIGINT),
+            CAST(COALESCE(SUM(ambiguous),0) AS BIGINT),CAST(COALESCE(SUM(repeats),0) AS BIGINT),
+            CAST(COALESCE(SUM(baselines),0) AS BIGINT),COALESCE(MAX(updated),0) FROM aue_sources WHERE scope=$1")
+            .bind(scope).fetch_one(&mut *tx).await?;
+        let queue = "SELECT COUNT(*), MIN(created) FROM aue_outbox WHERE scope=$1";
+        let (pending, oldest): (i64, Option<i64>) = sqlx::query_as(queue)
+            .bind(scope)
+            .fetch_one(&mut *tx)
+            .await?;
+        Ok(Self {
+            scanned: u64::try_from(scanned)?,
+            invalid,
+            ambiguous,
+            repeats,
+            baselines,
+            last_import,
+            pending,
+            oldest,
+            reasons: None,
+        })
+    }
+}
+
+impl View<'_> {
+    async fn events(&mut self, tx: &mut sqlx::AnyConnection, scope: &str) -> Result<()> {
+        let Period { since, until, .. } = self.period;
         let mut after = String::new();
-        let mut unknown_time = 0;
-        let mut conflicts = 0;
-        let mut deleted = 0;
-        let mut sample = Vec::new();
-        let mut boundary = statement::Boundary::default();
         // A cumulative increment ending later can overlap the report.
         // Inspect the suffix only for a statement and keep the event-time
         // selection unchanged for usage, corrections and exclusions.
-        let read_until = if statement.is_some() { i64::MAX } else { until };
+        let read_until = if self.statement.is_some() {
+            i64::MAX
+        } else {
+            until
+        };
         loop {
             let rows:Vec<(String,i64,String,i64,i64)>=sqlx::query_as(
                 "SELECT event_id,revision,payload,conflicted,deleted FROM aue_events WHERE scope=$1 AND event_id>$2
@@ -246,125 +479,60 @@ impl Report {
             for (id, rev, payload, conflict, tombstone) in rows {
                 after = id;
                 let fact: Fact = serde_json::from_str(&payload)?;
-                let rate = prices
+                let rate = self
+                    .prices
                     .as_ref()
                     .and_then(|b| b.rate(fact.agent, fact.model, fact.provider, fact.at));
                 if let Some(end) = fact.at {
-                    if statement.is_some() && statement::crosses(&fact, since, until) {
-                        boundary.count += 1;
-                        // Price only when one rate covers every possible instant.
-                        let mut uncertain = Group::default();
-                        uncertain.add(&fact, rate)?;
-                        if tombstone != 0
-                            || conflict != 0
-                            || uncertain.incomplete_events != 0
-                            || uncertain.unpriced_tokens != 0
-                            || !fact.interval_start.is_some_and(|t| {
-                                t <= end && rate.is_some_and(|r| r.covers_start(t))
-                            })
-                        {
-                            boundary.unpriced = true;
-                        } else {
-                            let bucket = if end < until {
-                                &mut boundary.inside
-                            } else {
-                                &mut boundary.after
-                            };
-                            *bucket = bucket
-                                .checked_add(uncertain.estimated_nano_usd.unwrap_or(0))
-                                .ok_or("boundary overflow")?;
-                        }
-                    } else if statement.is_some()
-                        && end < until
-                        && tombstone == 0
-                        && conflict == 0
-                        && let Some(start) = fact.interval_start
-                        && rate.is_some_and(|r| !r.covers_start(start))
-                    {
-                        // The usage is inside the period, but its units cannot
-                        // be split across price changes or a missing prefix.
-                        // Keep the ordinary completion-time estimate separate.
-                        boundary.unpriced = true;
+                    if self.statement.is_some() {
+                        self.period.check_price(
+                            &mut self.usage.boundary,
+                            &fact,
+                            rate,
+                            end,
+                            tombstone == 0 && conflict == 0,
+                        )?;
                     }
                     if end >= until {
                         continue;
                     }
                 }
-                if bounded && fact.at.is_none() {
-                    unknown_time += i32::from(tombstone == 0 && conflict == 0);
+                if self.period.bounded() && fact.at.is_none() {
+                    self.usage.unknown_time += u64::from(tombstone == 0 && conflict == 0);
                     continue;
                 }
                 if tombstone != 0 {
-                    deleted += 1;
+                    self.usage.deleted += 1;
                     continue;
                 }
-                if explain && sample.len() < 50 {
-                    sample.push(serde_json::json!({"event":after,"agent":fact.agent,"revision":rev,"at":fact.at,"conflict":conflict!=0,"parser":fact.parser,"project":fact.project,"task":fact.task,"workload":fact.workload,"provider":fact.provider}));
+                if self.explain && self.usage.sample.len() < 50 {
+                    self.usage.sample.push(serde_json::json!({"event":after,"agent":fact.agent,"revision":rev,"at":fact.at,"conflict":conflict!=0,"parser":fact.parser,"project":fact.project,"task":fact.task,"workload":fact.workload,"provider":fact.provider}));
                 }
                 if conflict != 0 {
-                    conflicts += 1;
+                    self.usage.conflicts += 1;
                     continue;
                 }
                 if fact.at.is_none() {
-                    unknown_time += 1;
+                    self.usage.unknown_time += 1;
                 }
-                let day = match fact.at {
-                    Some(t) if self.daily => Timestamp::from_second(t)?
-                        .to_zoned_datetime(zone.clone())
-                        .date()
-                        .to_string(),
-                    None if self.daily => "unknown".into(),
-                    _ => "all".into(),
-                };
-                if groups.len() > 50_000 {
-                    return Err("narrow the interval".into());
-                }
-                groups
-                    .entry((day.clone(), fact.agent.name(), fact.model.name()))
-                    .or_default()
-                    .add(&fact, rate)?;
-                corrected_events += u64::from(rev > 1);
-                if self.workloads && !truncated {
-                    // Ordinals are private to this response. Never return a partial group.
-                    let key = DetailKey {
-                        date: day,
-                        agent: fact.agent.name(),
-                        model: fact.model.name(),
-                        project: fact
-                            .project
-                            .as_ref()
-                            .map(|id| ordinal(&mut projects, id.clone())),
-                        session: fact
-                            .span
-                            .as_ref()
-                            .map(|span| ordinal(&mut sessions, span.session)),
-                        workload: fact.workload,
-                    };
-                    let group = detail.entry(key).or_default();
-                    group.usage.add(&fact, rate)?;
-                    group.corrected += u64::from(rev > 1);
-                    if detail.len() > DETAIL_LIMIT {
-                        truncated = true;
-                        detail.clear();
-                    }
-                }
-                total.add(&fact, rate)?;
-                breakdown.add(&after, &fact)?;
+                self.usage
+                    .add(&fact, rate, rev > 1, self.request, &self.period.zone)?;
+                self.breakdown.add(&after, &fact)?;
             }
         }
-        let (scanned,invalid,ambiguous,repeats,baselines,last_import):(i64,i64,i64,i64,i64,i64)=sqlx::query_as(
-            "SELECT CAST(COALESCE(SUM(scanned),0) AS BIGINT),CAST(COALESCE(SUM(invalid),0) AS BIGINT),
-            CAST(COALESCE(SUM(ambiguous),0) AS BIGINT),CAST(COALESCE(SUM(repeats),0) AS BIGINT),
-            CAST(COALESCE(SUM(baselines),0) AS BIGINT),COALESCE(MAX(updated),0) FROM aue_sources WHERE scope=$1")
-            .bind(scope).fetch_one(&mut *tx).await?;
-        let queue = "SELECT COUNT(*), MIN(created) FROM aue_outbox WHERE scope=$1";
-        let (pending, oldest): (i64, Option<i64>) = sqlx::query_as(queue)
-            .bind(scope)
-            .fetch_one(&mut *tx)
-            .await?;
+        Ok(())
+    }
+
+    async fn evidence(
+        &mut self,
+        tx: &mut sqlx::AnyConnection,
+        scope: &str,
+        lifetime: &mut Lifetime,
+    ) -> Result<statement::Evidence> {
+        let Period { since, until, .. } = self.period;
         // Hybrid deliveries and ledger migrations both leave the
         // originating scanner checkpoints and exclusions behind.
-        let local_evidence = statement.is_none()
+        let local_evidence = self.statement.is_none()
             || (sqlx::query_scalar::<_, i64>(
                 "SELECT CAST(1 AS BIGINT) FROM aue_receipts WHERE scope=$1 LIMIT 1",
             )
@@ -375,20 +543,34 @@ impl Report {
         // An equality conflict can dispute the date itself. The selected
         // payload's timestamp cannot exclude the other revision from a bill.
         // Preserve the ordinary report's interval-scoped counters separately.
-        let disputed = if statement.is_some() {
-            statement::disputed(&mut tx, scope, since, until).await?
+        let disputed = if self.statement.is_some() {
+            statement::disputed(tx, scope, since, until).await?
         } else {
             0
         };
-        let mut unresolved_prefixes = baselines as u64;
-        let mut ambiguous_in_period = u64::try_from(ambiguous)?;
+        self.scanners(tx, scope, lifetime, local_evidence, disputed)
+            .await
+    }
+
+    async fn scanners(
+        &mut self,
+        tx: &mut sqlx::AnyConnection,
+        scope: &str,
+        lifetime: &mut Lifetime,
+        local_evidence: bool,
+        disputed: u64,
+    ) -> Result<statement::Evidence> {
+        let storage_scope = self.request.storage_scope();
+        let Period { since, until, .. } = self.period;
+        let mut unresolved_prefixes = u64::try_from(lifetime.baselines)?;
+        let mut ambiguous_in_period = u64::try_from(lifetime.ambiguous)?;
         let mut unsettled = false;
         let mut all_scans_complete = true;
         let mut found_source = false;
         let mut retired_sources = 0;
         let report_time = Timestamp::now().as_second();
         let mut fresh = true;
-        let reasons = if explain || statement.is_some() {
+        let reasons = if self.explain || self.statement.is_some() {
             let mut counts = Exclusions::default();
             let mut last = String::new();
             loop {
@@ -401,7 +583,7 @@ impl Report {
                     last = source;
                     let saved: Checkpoint = serde_json::from_str(&checkpoint)?;
                     counts.add(&saved.counts);
-                    if statement.is_some() {
+                    if self.statement.is_some() {
                         if saved
                             .scan_bounds
                             .is_some_and(|(start, end)| start <= since && until <= end)
@@ -432,7 +614,7 @@ impl Report {
                         }
                         if !unsettled && saved.counts.unfinished > 0 {
                             unsettled = statement::has_unsettled(
-                                &mut tx,
+                                tx,
                                 scope,
                                 storage_scope,
                                 saved.unsettled.as_ref(),
@@ -441,9 +623,7 @@ impl Report {
                             .await?;
                         }
                         for prefix in &saved.prefixes {
-                            if statement::prefix_covered(&mut tx, scope, prefix, since, until)
-                                .await?
-                            {
+                            if statement::prefix_covered(tx, scope, prefix, since, until).await? {
                                 unresolved_prefixes = unresolved_prefixes
                                     .checked_sub(1)
                                     .ok_or("invalid baseline count")?;
@@ -452,45 +632,70 @@ impl Report {
                     }
                 }
             }
-            explain.then(||
-                serde_json::json!({"rows":counts,"legacy_rows_without_detail":(scanned as u64).saturating_sub(counts.rows())}),
+            self.explain.then(||
+                serde_json::json!({"rows":counts,"legacy_rows_without_detail":lifetime.scanned.saturating_sub(counts.rows())}),
             )
         } else {
             None
         };
-        tx.commit().await?;
-        match self.format {
+        lifetime.reasons = reasons;
+        Ok(statement::Evidence {
+            period_ended: until <= report_time,
+            scans_after_period: found_source && fresh,
+            retired_sources,
+            all_scans_complete,
+            unsettled,
+            has_scanner_data: local_evidence && found_source,
+            unresolved_prefixes,
+            missing_quantities: self.usage.total.incomplete_events != 0,
+            unpriced_tokens: self.usage.total.unpriced_tokens != 0,
+            disputed,
+            undated_usage: self.usage.unknown_time != 0,
+            unbounded_exclusions: lifetime.invalid != 0 || ambiguous_in_period != 0,
+            deleted_usage: self.usage.deleted != 0,
+            zero_tokens: self.usage.total.tokens == 0,
+            boundary: std::mem::take(&mut self.usage.boundary),
+        })
+    }
+
+    fn encode(self, lifetime: Lifetime, comparison: Option<serde_json::Value>) -> Result<String> {
+        let storage_scope = self.request.storage_scope();
+        let bounded = self.period.bounded();
+        let Period { start, end, .. } = self.period;
+        let Usage {
+            groups,
+            corrected_events,
+            unknown_time,
+            conflicts,
+            deleted,
+            total,
+            detail,
+            truncated,
+            sample,
+            ..
+        } = self.usage;
+        let Lifetime {
+            scanned,
+            invalid,
+            ambiguous,
+            repeats,
+            baselines,
+            last_import,
+            pending,
+            oldest,
+            reasons,
+        } = lifetime;
+        let breakdown = self.breakdown;
+        match self.request.format {
             Format::Json => {
-                let comparison = statement
-                    .map(|bill| {
-                        let evidence = statement::Evidence {
-                            period_ended: until <= report_time,
-                            scans_after_period: found_source && fresh,
-                            retired_sources,
-                            all_scans_complete,
-                            unsettled,
-                            scanner_evidence: local_evidence && found_source,
-                            unresolved_prefixes,
-                            missing_quantities: total.incomplete_events != 0,
-                            unpriced_tokens: total.unpriced_tokens != 0,
-                            disputed,
-                            undated_usage: unknown_time != 0,
-                            unbounded_exclusions: invalid != 0 || ambiguous_in_period != 0,
-                            deleted_usage: deleted != 0,
-                            zero_tokens: total.tokens == 0,
-                            boundary,
-                        };
-                        bill.compare(&store.secret, &mut total.estimated_nano_usd, evidence)
-                    })
-                    .transpose()?;
                 let rows:Vec<_>=groups.into_iter().map(|((date,agent,model),v)|serde_json::json!({"date":date,"agent":agent,"model":model,"usage":v})).collect();
                 let mut report = serde_json::json!({
                     "unit":"token",
-                    "pricing_version":prices.as_ref().map(|b|b.version),
-                    "zone":self.zone,
+                    "pricing_version":self.prices.as_ref().map(|b|b.version),
+                    "zone":self.request.zone,
                     "since":start.map(|v|v.to_string()),
                     "until":end.map(|v|v.to_string()),
-                    "attribution":if self.storage.account.is_some(){"configured"}else{"unknown"},
+                    "attribution":if self.request.storage.account.is_some(){"configured"}else{"unknown"},
                     "scope":storage_scope,
                     "total":total,
                     "groups":rows,
@@ -521,10 +726,10 @@ impl Report {
                 if let Some(comparison) = comparison {
                     report["financial"] = comparison;
                 }
-                if explain {
+                if self.explain {
                     report["sample"] = serde_json::Value::Array(sample);
                 }
-                if self.workloads {
+                if self.request.workloads {
                     report["detail_truncated"] = truncated.into();
                     let items: Vec<_> = detail
                         .into_iter()
@@ -561,15 +766,7 @@ pub struct Api {
 }
 
 impl Api {
-    pub async fn run(mut self) -> Result<()> {
-        use axum::{
-            Router,
-            http::{HeaderMap, StatusCode, Uri},
-            routing::get,
-        };
-        use std::sync::Arc;
-        use tokio::sync::Semaphore;
-        let token = crate::access::Bearer::read(&self.token_file)?;
+    fn check_selection(&mut self) -> Result<()> {
         if self.report.assignments.is_some() {
             return Err("private assignments are CLI-only".into());
         }
@@ -590,15 +787,29 @@ impl Api {
                 return Err("interval too long".into());
             }
         }
+        Ok(())
+    }
+
+    pub async fn run(mut self) -> Result<()> {
+        use axum::{
+            Router,
+            http::{HeaderMap, StatusCode, Uri},
+            routing::get,
+        };
+        use std::sync::Arc;
+        use tokio::sync::Semaphore;
+        let token = crate::access::Bearer::read(&self.token_file)?;
+        self.check_selection()?;
         let statement = self.report.load_statement()?;
         if self.report.statement.is_some() && statement.is_none() {
-            eprintln!("Statement omitted. Check the configured scope and date interval.");
+            crate::cli::warn("Statement omitted. Check the configured scope and date interval.");
         }
         let report = Arc::new(self.report);
         // Fail before binding for unknown accounts, invalid prices or bad zones.
         let mut store = report.storage.connect(report.fleet, false).await?;
-        TimeZone::get(&report.zone)?;
-        crate::prices::Book::load(report.prices.as_deref())?;
+        TimeZone::get(&report.zone)
+            .map_err(|_| Diagnostic::Report("Use a recognized IANA time zone."))?;
+        crate::prices::Book::load(report.prices.as_deref()).map_err(Diagnostic::Report)?;
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM aue_scopes WHERE scope=$1")
             .bind(&store.scope)
             .fetch_one(&mut store.db)
@@ -622,7 +833,11 @@ impl Api {
                         body,
                     )
                 };
-                if !token.accepts(headers.get("authorization").map(|h| h.as_bytes())) {
+                if !token.accepts(
+                    headers
+                        .get("authorization")
+                        .map(axum::http::HeaderValue::as_bytes),
+                ) {
                     return response(
                         StatusCode::UNAUTHORIZED,
                         r#"{"error":"unauthorized"}"#.into(),
@@ -667,7 +882,10 @@ impl Api {
             app
         };
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", self.port)).await?;
-        println!("http://{}/api/v1/usage/daily", listener.local_addr()?);
+        crate::cli::line(format_args!(
+            "http://{}/api/v1/usage/daily",
+            listener.local_addr()?
+        ))?;
         axum::serve(listener, app)
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;

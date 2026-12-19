@@ -135,7 +135,7 @@ impl Queue {
             if attempt > 0
                 && let Some(m) = self.metrics()
             {
-                m.retry(self.name)
+                m.retry(self.name);
             }
             let result = tokio::time::timeout(TIMEOUT, request.send())
                 .await
@@ -234,7 +234,7 @@ enum Fault {
 }
 
 impl Fault {
-    fn grpc(status: tonic::Status) -> Self {
+    fn grpc(status: &tonic::Status) -> Self {
         // OTLP permits retrying resource exhaustion only when the server
         // explicitly signals recovery via google.rpc.RetryInfo.
         let info = status.get_details_retry_info();
@@ -333,8 +333,8 @@ impl Request<'_> {
             Self::Grpc { client, batch } => client
                 .export(batch.clone())
                 .await
-                .map(|r| r.into_inner())
-                .map_err(Fault::grpc),
+                .map(tonic::Response::into_inner)
+                .map_err(|status| Fault::grpc(&status)),
             Self::Http { client, url, body } => {
                 let mut response = client
                     .post(*url)
@@ -368,7 +368,7 @@ impl Request<'_> {
                     if data.len() + chunk.len() > MAX_ACK {
                         return Err(Fault::Protocol);
                     }
-                    data.extend_from_slice(&chunk)
+                    data.extend_from_slice(&chunk);
                 }
                 Ack::decode(data.as_slice()).map_err(|_| Fault::Protocol)
             }
@@ -399,7 +399,7 @@ impl PushMetricExporter for Sink {
                 } else {
                     "queue_full"
                 };
-                m.drop_points(self.queue.name, reason, points as u64)
+                m.drop_points(self.queue.name, reason, points as u64);
             }
             return Err(unavailable());
         };

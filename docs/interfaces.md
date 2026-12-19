@@ -102,6 +102,10 @@ Storage and collector modes are independent. For a collector, `passive` reads lo
 
 ## Operate and recover
 
+If a pipe closes or the output device fails, the CLI exits with status 1. A message beginning `Operation committed` means the data or configuration was saved before the confirmation failed. Inspect the result before retrying. For example, after `correct --apply`, use `explain` with the same history and scope to check the selected revision and `verify` to check the totals. A preview makes no change. Discard incomplete output and repeat a read-only report with a working destination.
+
+`report` and `explain` identify invalid price tables, statement settings, assignments, output formats and time zones with fixed diagnostics. They omit private paths, aliases and file contents. Check the relevant [history options](history.md) before changing the store.
+
 | Proposed command family | Expected behavior |
 | --- | --- |
 | `status`, `models`, `quota`, `doctor` | Show support by version, coverage, timestamps, destination health and safe remediation |

@@ -1,9 +1,9 @@
+use super::now_nanos;
 use super::{
     AggregationTemporality, Data, Metric, Server, collectors, native_attributes, native_batch,
     post_native, receiver_token, tempdir, tokens,
 };
 use opentelemetry_proto::tonic::metrics::v1::{Histogram, HistogramDataPoint};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const EIGHTY: &str = r#"ai_tokens_total{agent="codex",model="demo",type="output_inclusive"} 80"#;
 
@@ -36,13 +36,6 @@ async fn rejected(port: &str, token: &str, points: Vec<HistogramDataPoint>) -> i
         .map_or(0, |p| p.rejected_data_points)
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64
-}
-
 #[tokio::test]
 async fn empty_baseline_preserves_first_codex_observation() {
     let dir = tempdir().unwrap();
@@ -62,7 +55,7 @@ async fn empty_baseline_preserves_first_codex_observation() {
         ],
         false,
     );
-    let start = now();
+    let start = now_nanos();
     let mut missing = point(start, 0, 0., [0, 0]);
     missing.sum = None;
     let invalid = vec![missing, point(start, 0, 1., [0, 0])];
@@ -95,7 +88,7 @@ async fn cumulative_buckets_cannot_lose_observations() {
     let dir = tempdir().unwrap();
     let token = receiver_token(dir.path());
     let (server, port, _) = Server::native(dir.path(), &["--native-mapping", "codex"], false);
-    let start = now();
+    let start = now_nanos();
     // 40 and 80 tokens. A larger total cannot erase the 40-token observation.
     let baseline = point(start, 1, 120., [1, 1]);
     assert_eq!(rejected(&port, &token, vec![baseline.clone()]).await, 0);

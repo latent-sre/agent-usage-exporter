@@ -1,4 +1,5 @@
 use super::{Server, append, codex, fs, limits, tempdir};
+use std::fmt::Write as _;
 
 #[tokio::test]
 async fn stale_quota_slots_do_not_count_as_accounting_discrepancies() {
@@ -33,7 +34,7 @@ async fn exclusions_partition_accounting_failures_after_commit() {
     let stamped = |ts, n| codex(n, 0).replacen('{', &format!(r#"{{"timestamp":"{ts}","#), 1);
     let header = r#"{"type":"session_meta","payload":{"id":"PRIVATE"}}"#;
     let mut rows = codex(10, 0); // No session yet.
-    rows.push_str(&format!("{header}\n"));
+    writeln!(rows, "{header}").unwrap();
     rows.push_str(&stamped("2026-01-01T00:00:02Z", 100));
     rows.push_str(&stamped("2026-01-01T00:00:01Z", 110));
     rows.push_str(&codex(90, 0));

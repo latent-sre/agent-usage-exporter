@@ -82,7 +82,7 @@ impl Source {
 async fn replacement_between_resume_batches_cannot_claim_another_files_usage() -> crate::Result<()>
 {
     use super::{BATCH, FileRole};
-    use crate::{Agent, Metrics, State};
+    use crate::{metrics::Metrics, provider::Agent, state::State};
     use opentelemetry::metrics::MeterProvider;
     use opentelemetry_sdk::metrics::SdkMeterProvider;
     use prometheus::{Encoder, Registry, TextEncoder};

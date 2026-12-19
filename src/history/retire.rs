@@ -1,6 +1,9 @@
 //! Retirement is a scoped operator attestation. It never changes event
 //! evidence, resolves exclusions or discards the cursor needed for resumption.
-use super::*;
+use super::{
+    Agent, Checkpoint, Inputs, PathBuf, Result, ScanState, Storage, attribution_bounds, hex,
+    input_key, key, reader, within_bounds,
+};
 
 #[derive(clap::Args)]
 pub struct RetireSource {
@@ -91,10 +94,10 @@ impl RetireSource {
             }
             writer.commit().await?;
         }
-        println!(
-            "{}",
-            serde_json::json!({"agent":agent,"effective_at":at,"examined":saved.counts.rows(),"applied":self.apply,"confirmation":(!self.apply).then_some(confirmation)})
-        );
+        crate::cli::receipt(
+            self.apply,
+            serde_json::json!({"agent":agent,"effective_at":at,"examined":saved.counts.rows(),"applied":self.apply,"confirmation":(!self.apply).then_some(confirmation)}),
+        )?;
         Ok(())
     }
 }

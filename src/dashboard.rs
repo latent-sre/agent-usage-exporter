@@ -13,7 +13,11 @@ const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; c
 
 pub fn live(app: Router, registry: Registry, auth: crate::access::Bearer) -> Router {
     let usage = get(move |headers: HeaderMap, uri: Uri| async move {
-        if !auth.accepts(headers.get("authorization").map(|h| h.as_bytes())) {
+        if !auth.accepts(
+            headers
+                .get("authorization")
+                .map(axum::http::HeaderValue::as_bytes),
+        ) {
             return Err(StatusCode::UNAUTHORIZED);
         }
         if uri.query().is_some() {

@@ -1,4 +1,4 @@
-use super::*;
+use super::{Agent, Applied, Fact, Result, Storage, recovery, store};
 use sqlx::Connection;
 
 #[derive(clap::Args)]
@@ -68,14 +68,14 @@ impl Correct {
         .fetch_one(&mut *w.tx)
         .await?;
         if self.apply {
-            w.commit().await?
+            w.commit().await?;
         } else {
-            w.tx.rollback().await?
+            w.tx.rollback().await?;
         }
-        println!(
-            "{}",
-            serde_json::json!({"applied":self.apply,"revision":revision,"at":at,"deleted":fact.deleted,"before":before,"after":fact.tokens})
-        );
+        crate::cli::receipt(
+            self.apply,
+            serde_json::json!({"applied":self.apply,"revision":revision,"at":at,"deleted":fact.deleted,"before":before,"after":fact.tokens}),
+        )?;
         Ok(())
     }
 }
@@ -102,7 +102,7 @@ impl Sync {
             return Err("scope changed".into());
         }
         let result = deliver(&mut local, &mut remote, self.batch_size).await?;
-        println!("{result}");
+        crate::cli::receipt(true, result)?;
         Ok(())
     }
 }
@@ -146,7 +146,7 @@ pub(super) async fn deliver(
             .bind(&local.delivery)
             .bind(seq)
             .bind(digest)
-            .bind(crate::now() as i64)
+            .bind(i64::try_from(crate::now())?)
             .execute(&mut *w.tx)
             .await?;
             if receipt.rows_affected() == 0 {

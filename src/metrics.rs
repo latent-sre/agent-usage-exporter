@@ -9,6 +9,32 @@ use opentelemetry::{
     metrics::{Counter, Gauge, Meter},
 };
 
+/// Largest integer distinguishable from both adjacent counts by an OTLP double or JavaScript.
+pub(crate) const MAX_EXACT_COUNT: u64 = (1_u64 << 53) - 1;
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "The inclusive limit is representable exactly and the guard requires a nonnegative integer"
+)]
+pub(crate) fn exact_count(value: f64) -> Option<u64> {
+    if (0.0..=MAX_EXACT_COUNT as f64).contains(&value) && value.fract() == 0.0 {
+        Some(value as u64)
+    } else {
+        None
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Only the live dollar counter is approximate. Historical prices use exact nanodollars"
+)]
+fn dollars(nano: u64) -> f64 {
+    nano as f64 / 1e9
+}
+
+#[derive(Clone, Copy)]
 pub enum Activity {
     Session,
     Turn,
@@ -126,7 +152,7 @@ impl Metrics {
             self.enabled.record(
                 u64::from(on),
                 &[labels[0].clone(), KeyValue::new("feature", feature)],
-            )
+            );
         };
         // Native counters are independent streams without per-request alignment.
         if agent == Agent::Claude {
@@ -229,7 +255,7 @@ impl Metrics {
         self.tracked.record(tracked, &labels);
         self.discovered.record(discovered, &labels);
         if !native {
-            self.feature(agent, "tokens", up && valid)
+            self.feature(agent, "tokens", up && valid);
         }
         if agent == Agent::Codex
             && let Ok(checks) = self.codex.lock()
@@ -244,9 +270,9 @@ impl Metrics {
                 self.feature(agent, "quota", up && valid);
             }
         }
-        self.up.record(up as u64, &labels);
+        self.up.record(u64::from(up), &labels);
         if up {
-            self.success.record(now(), &labels)
+            self.success.record(now(), &labels);
         }
     }
     pub fn scan(
@@ -276,7 +302,7 @@ impl Metrics {
     }
     pub fn usage(&self, agent: Agent, u: &Usage, credit: Credit) {
         let live = credit == Credit::Live;
-        let provider = u.provider.map(|p| p.name());
+        let provider = u.provider.map(super::provider::Service::name);
         let label = KeyValue::new("agent", agent.name());
         // Once an input class is missing, the cumulative denominator stays
         // incomplete until these counters reset, even if later rows are complete.
@@ -291,7 +317,8 @@ impl Metrics {
         if u.model == Model::Unknown {
             self.unknown.add(1, std::slice::from_ref(&label));
         }
-        if let Some(time) = u.time.filter(|t| live && *t >= 0)
+        if live
+            && let Some(time) = u.time.and_then(|t| u64::try_from(t).ok())
             && let Ok(mut latest) = self.latest.lock()
         {
             let last = match agent {
@@ -300,8 +327,8 @@ impl Metrics {
                 Agent::Agy => &mut latest[2],
                 Agent::Opencode => &mut latest[3],
             };
-            *last = (*last).max(time as u64);
-            self.event.record(*last, std::slice::from_ref(&label))
+            *last = (*last).max(time);
+            self.event.record(*last, std::slice::from_ref(&label));
         }
         let model = KeyValue::new("model", u.model.name());
         let rate = self
@@ -317,7 +344,7 @@ impl Metrics {
                 match rate.and_then(|r| r.estimate(kind, n)) {
                     Some(nano) => self
                         .estimated
-                        .add(if live { nano as f64 / 1e9 } else { 0.0 }, &labels),
+                        .add(if live { dollars(nano) } else { 0.0 }, &labels),
                     None => unpriced += n,
                 }
                 if let Some(provider) = provider {
@@ -335,7 +362,7 @@ impl Metrics {
         }
         let labels = [label, model];
         if self.prices.is_some() && live && unpriced > 0 {
-            self.unpriced.add(unpriced, &labels)
+            self.unpriced.add(unpriced, &labels);
         }
         if let Some(n) = u.tokens.reported {
             self.reported.add(if live { n } else { 0 }, &labels);

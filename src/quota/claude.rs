@@ -78,6 +78,10 @@ impl status::Snapshot for Snapshot {
             .filter(|limits| limits.five_hour.is_some() || limits.seven_day.is_some()))
     }
 
+    #[expect(
+        clippy::float_cmp,
+        reason = "Only an identical provider percentage and reset preserve the original observation time"
+    )]
     fn merge(&mut self, limits: Limits, observed_ns: i64) -> Result<status::Merge> {
         let mut changed = false;
         for (slot, value) in [

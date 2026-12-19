@@ -10,6 +10,7 @@ use std::{
     io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 const HISTORY_FILE: &str = "observations.jsonl";
@@ -83,39 +84,8 @@ impl Sample {
         u128::from(self.at) * NANOS_PER_SECOND + u128::from(self.subsec_ns)
     }
 
-    fn reset_limit(&self) -> Option<u64> {
-        let matches = |(bucket, window, duration): (&str, &str, u64)| {
-            (self.bucket == bucket && self.window == window).then_some(duration)
-        };
-        match self.agent {
-            Agent::Agy => super::agy::SLOTS.into_iter().find_map(matches),
-            Agent::Claude => super::claude::SLOTS.into_iter().find_map(matches),
-            Agent::Codex => {
-                let bucket = self.bucket.as_str();
-                if !super::CODEX_BUCKETS.contains(&bucket)
-                    && !super::SPARK_BUCKETS.contains(&bucket)
-                {
-                    return None;
-                }
-                super::CODEX_WINDOWS
-                    .into_iter()
-                    .find_map(|(minutes, name)| {
-                        (self.window == name).then_some(u64::from(minutes) * 60)
-                    })
-            }
-            // Permit replay of normalized Go recordings even in builds
-            // without the Go adapter. Monthly has a ceiling, no fixed length.
-            Agent::Opencode => [
-                ("go_rolling", "five_hour", 5 * HOUR),
-                ("go_weekly", "weekly", 168 * HOUR),
-                ("go_monthly", "monthly", 31 * 24 * HOUR),
-            ]
-            .into_iter()
-            .find_map(matches),
-        }
-    }
     fn valid(&self) -> bool {
-        let Some(max) = self.reset_limit() else {
+        let Some(max) = reset_limit(self.agent, &self.bucket, &self.window) else {
             return false;
         };
         u128::from(self.subsec_ns) < NANOS_PER_SECOND
@@ -216,7 +186,7 @@ impl Recorder {
             .create(true)
             .append(true)
             .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .custom_flags(i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits())?)
             .open(path)?;
         let m = out.metadata()?;
         if m.nlink() != 1
@@ -249,20 +219,23 @@ impl Recorder {
             .lock()
             .map_err(|_| "quota unavailable")?
             .values()
-            .map(|r| Sample {
-                agent: r.agent,
-                bucket: r.bucket.into(),
-                window: r.window.into(),
-                at: r.observed.unix_timestamp() as u64,
-                subsec_ns: r.observed.nanosecond(),
-                reset: r.reset,
-                dispute: None,
-                remaining: match r.balance {
-                    Balance::Ratio(n) => Some(n),
-                    _ => None,
-                },
+            .map(|r| {
+                Some(Sample {
+                    agent: r.agent,
+                    bucket: r.bucket.into(),
+                    window: r.window.into(),
+                    at: r.observed_seconds()?,
+                    subsec_ns: r.observed.nanosecond(),
+                    reset: r.reset,
+                    dispute: None,
+                    remaining: match r.balance {
+                        Balance::Ratio(n) => Some(n),
+                        _ => None,
+                    },
+                })
             })
-            .collect();
+            .collect::<Option<_>>()
+            .ok_or("invalid observation timestamp")?;
         let mut buf = Vec::new();
         for r in current {
             let prior = self
@@ -343,10 +316,13 @@ fn rate(rows: &[Sample]) -> std::result::Result<Pace, Withheld> {
     }
     let consumed = first.remaining.ok_or(Withheld::MissingRatio)?
         - last.remaining.ok_or(Withheld::MissingRatio)?;
+    // The continuous suffix is at most six hours, including fractional seconds.
+    let duration =
+        Duration::from_nanos(u64::try_from(elapsed).map_err(|_| Withheld::Discontinuous)?);
     Ok(Pace {
-        speed: consumed * 100.0 * HOUR_NS as f64 / elapsed as f64,
+        speed: consumed * 100.0 * 3600.0 / duration.as_secs_f64(),
         observations: recent.len(),
-        span_seconds: (elapsed / NANOS_PER_SECOND) as u64,
+        span_seconds: duration.as_secs(),
     })
 }
 
@@ -361,7 +337,8 @@ fn exhaustion(at: u64, remaining: f64, rate: f64, reset: u64) -> Option<u64> {
     if rate <= 0.0 {
         return None;
     }
-    let t = at.saturating_add((remaining * 100.0 * HOUR as f64 / rate).round() as u64);
+    let wait = Duration::try_from_secs_f64((remaining * 100.0 * 3600.0 / rate).round()).ok()?;
+    let t = at.checked_add(wait.as_secs())?;
     (t < reset).then_some(t)
 }
 
@@ -374,12 +351,12 @@ struct Score {
     timed: usize,
     absolute_error_seconds: u64,
     // Distinct windows supporting the most recently issued prediction.
-    support_windows: u64,
+    support_windows: u32,
 }
 
 struct Prediction {
     at: Option<u64>,
-    support_windows: u64,
+    support_windows: u32,
 }
 impl Score {
     fn record(&mut self, prediction: Option<Prediction>, actual: Option<u64>) {
@@ -405,11 +382,12 @@ impl Score {
 struct Weekday {
     sum: f64,
     max: f64,
-    count: u64,
+    // The complete history fits in four MiB, even with one row per window.
+    count: u32,
 }
 impl Weekday {
     fn mean(&self) -> Option<f64> {
-        (self.count >= 2).then(|| self.sum / self.count as f64)
+        (self.count >= 2).then(|| self.sum / f64::from(self.count))
     }
 }
 
@@ -519,7 +497,7 @@ fn projection(
         return Err(Withheld::Stale);
     }
     let pace = rate(current)?;
-    let hours = (reset - last.at) as f64 / HOUR as f64;
+    let hours = Duration::from_secs(reset - last.at).as_secs_f64() / 3600.0;
     let sustainable = 100.0 * left / hours;
     let deadline = exhaustion(last.at, left, pace.speed, reset);
     if deadline.is_some_and(|t| t <= as_of && left > 0.0) {
@@ -599,9 +577,9 @@ impl Forecast {
             self.quota_ttl,
         )?;
         if self.pretty {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            crate::cli::line(serde_json::to_string_pretty(&report)?)?;
         } else {
-            println!("{report}");
+            crate::cli::line(report)?;
         }
         Ok(())
     }
@@ -609,22 +587,59 @@ impl Forecast {
 fn committed(text: &str) -> (&str, &str) {
     text.split_at(text.rfind('\n').map_or(0, |i| i + 1))
 }
+fn reset_limit(agent: Agent, bucket: &str, window: &str) -> Option<u64> {
+    let matches = |(slot, period, duration): (&str, &str, u64)| {
+        (slot == bucket && period == window).then_some(duration)
+    };
+    match agent {
+        Agent::Agy => super::agy::SLOTS.into_iter().find_map(matches),
+        Agent::Claude => super::claude::SLOTS.into_iter().find_map(matches),
+        Agent::Codex => {
+            if !super::CODEX_BUCKETS.contains(&bucket) && !super::SPARK_BUCKETS.contains(&bucket) {
+                return None;
+            }
+            super::CODEX_WINDOWS
+                .into_iter()
+                .find_map(|(minutes, name)| (window == name).then_some(u64::from(minutes) * 60))
+        }
+        // Permit replay of normalized Go recordings even in builds
+        // without the Go adapter. Monthly has a ceiling, no fixed length.
+        Agent::Opencode => [
+            ("go_rolling", "five_hour", 5 * HOUR),
+            ("go_weekly", "weekly", 168 * HOUR),
+            ("go_monthly", "monthly", 31 * 24 * HOUR),
+        ]
+        .into_iter()
+        .find_map(matches),
+    }
+}
+
+// On a malformed row accept only an unambiguous top-level timestamp
+// for replay filtering. An unreadable or repeated field cannot prove
+// the damage happened after the cutoff.
+#[derive(Deserialize)]
+struct Timestamp {
+    at: u64,
+}
+
+// Recover only a unique, supported meter from a malformed observation.
+// Deserializing into a map would silently choose the last duplicate key.
+#[derive(Deserialize)]
+struct MeterId {
+    agent: Agent,
+    bucket: String,
+    window: String,
+}
+
 pub fn report(directory: &Path, as_of: u64, ttl: u64) -> Result<Value> {
     let text = access::private_text(&directory.join(HISTORY_FILE), MAX_HISTORY_BYTES)?;
     let mut groups = BTreeMap::new();
     let (prefix, tail) = committed(&text);
-    // On a malformed row accept only an unambiguous top-level timestamp
-    // for replay filtering. An unreadable or repeated field cannot prove
-    // the damage happened after the cutoff.
-    #[derive(Deserialize)]
-    struct Timestamp {
-        at: u64,
-    }
     let mut invalid = 0u64;
     for line in prefix.lines() {
         let row = match serde_json::from_str::<Sample>(line) {
             Ok(row) if row.at > as_of => continue,
-            Ok(row) if row.valid() && row.at <= i64::MAX as u64 => row,
+            Ok(row) if row.valid() && i64::try_from(row.at).is_ok() => row,
             Err(_) if serde_json::from_str::<Timestamp>(line).is_ok_and(|r| r.at > as_of) => {
                 continue;
             }
@@ -632,14 +647,10 @@ pub fn report(directory: &Path, as_of: u64, ttl: u64) -> Result<Value> {
                 invalid += 1;
                 // Do not bridge a damaged record. Preserve other meters
                 // when the affected slot is identifiable.
-                if let Ok(value) = serde_json::from_str::<Value>(line)
-                    && let (Some(agent), Some(bucket), Some(window)) = (
-                        value["agent"].as_str(),
-                        value["bucket"].as_str(),
-                        value["window"].as_str(),
-                    )
+                if let Ok(id) = serde_json::from_str::<MeterId>(line)
+                    && reset_limit(id.agent, &id.bucket, &id.window).is_some()
                 {
-                    groups.remove(&(agent.to_owned(), bucket.to_owned(), window.to_owned()));
+                    groups.remove(&(id.agent.name(), id.bucket, id.window));
                 } else {
                     groups.clear();
                 }
@@ -647,11 +658,7 @@ pub fn report(directory: &Path, as_of: u64, ttl: u64) -> Result<Value> {
             }
         };
         groups
-            .entry((
-                row.agent.name().to_owned(),
-                row.bucket.clone(),
-                row.window.clone(),
-            ))
+            .entry((row.agent.name(), row.bucket.clone(), row.window.clone()))
             .or_insert_with(Vec::new)
             .push(row);
     }
@@ -677,7 +684,11 @@ pub fn route(app: axum::Router, dir: PathBuf, auth: access::Bearer, ttl: u64) ->
             let slots = slots.clone();
             let dir = dir.clone();
             async move {
-                if !auth.accepts(headers.get("authorization").map(|h| h.as_bytes())) {
+                if !auth.accepts(
+                    headers
+                        .get("authorization")
+                        .map(axum::http::HeaderValue::as_bytes),
+                ) {
                     return Err(StatusCode::UNAUTHORIZED);
                 }
                 if uri.query().is_some() {

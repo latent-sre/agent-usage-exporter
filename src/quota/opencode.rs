@@ -1,4 +1,4 @@
-//! OpenCode Go usage response supplied on stdin. No API key or provider call.
+//! `OpenCode` Go usage response supplied on stdin. No API key or provider call.
 use super::{Balance, Reading, status};
 use crate::{Result, provider::Agent};
 use serde::{Deserialize, Serialize};
@@ -54,7 +54,7 @@ const WINDOWS: [Window; 3] = [
     Window {
         bucket: "go_weekly",
         name: "weekly",
-        duration: Some(604800),
+        duration: Some(604_800),
     },
     Window {
         bucket: "go_monthly",

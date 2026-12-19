@@ -129,10 +129,10 @@ impl Upgrade {
             }
         }
         tx.commit().await?;
-        println!(
-            "{}",
-            serde_json::json!({"current":current.schema, "target":CURRENT.schema, "changed":changed})
-        );
+        crate::cli::receipt(
+            changed,
+            serde_json::json!({"current":current.schema, "target":CURRENT.schema, "changed":changed}),
+        )?;
         Ok(())
     }
 }

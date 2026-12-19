@@ -1,6 +1,11 @@
 use super::*;
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader};
 use std::process::Stdio;
+
+#[path = "../common/process.rs"]
+mod guard;
+use guard::Process;
 
 const SCOPE: &[&str] = &["--account", "demo"];
 const PERIOD: &[&str] = &[
@@ -42,10 +47,11 @@ async fn a_closed_month_needs_an_idle_scan_after_period_end_on_every_source() {
         report(root)["estimate_minus_net_nano_usd"],
         -20_000_000_000_i64
     );
-    let usage=(1..=31).map(|d|{
-        let event=json!({"type":"assistant","timestamp":format!("2026-03-{d:02}T12:00:00Z"),"requestId":format!("r{d}"),"message":{"id":"m","model":"demo","usage":{"input_tokens":400,"cache_read_input_tokens":600,"cache_creation_input_tokens":0,"output_tokens":80}}});
-        format!("{event}\n")
-    }).collect::<String>();
+    let mut usage = String::new();
+    for d in 1..=31 {
+        let event = json!({"type":"assistant","timestamp":format!("2026-03-{d:02}T12:00:00Z"),"requestId":format!("r{d}"),"message":{"id":"m","model":"demo","usage":{"input_tokens":400,"cache_read_input_tokens":600,"cache_creation_input_tokens":0,"output_tokens":80}}});
+        writeln!(usage, "{event}").unwrap();
+    }
     fs::write(root.join("month"), usage).unwrap();
     run(root, SCOPE, &["import", "--claude", "month"]);
     // 31 * (400 * 2500 + 600 * 250 + 80 * 12500) minus a $20 plan.
@@ -114,13 +120,6 @@ async fn api_statement_is_fixed_at_startup_and_cannot_hide_usage() {
             .status
             .success()
     );
-    struct Process(std::process::Child);
-    impl Drop for Process {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     for matches in [true, false] {
         private(
             root,
@@ -184,7 +183,7 @@ fn covered_zero_agrees_with_the_difference_and_identifies_its_evidence() {
     setup(other.path());
     assert_ne!(*id, report(other.path())["statement_fingerprint"]);
     // Compare an estimated $3,000 with a $200 plan. Never imply cash savings.
-    let row = json!({"type":"assistant","timestamp":START,"requestId":"r","message":{"id":"m","model":"demo","usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":240000000}}});
+    let row = json!({"type":"assistant","timestamp":START,"requestId":"r","message":{"id":"m","model":"demo","usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":240_000_000}}});
     fs::write(root.join("source"), format!("{row}\n")).unwrap();
     run(root, SCOPE, &["import", "--claude", "source"]);
     private(root, "bill", &BILL.replace("20000000000", "200000000000"));
@@ -217,7 +216,7 @@ async fn retiring_a_missing_source_is_explicit_scoped_and_reversible() {
     assert!(full["financial"]["estimate_minus_net_nano_usd"].is_null());
     let selector = ["retire-source", "--claude", name];
     let preview = run(root, SCOPE, &selector);
-    assert_eq!(preview["effective_at"], 1772236800);
+    assert_eq!(preview["effective_at"], 1_772_236_800);
     assert_eq!(preview["applied"], false);
     assert_eq!(report(root)["scans_after_period"], false);
     let apply = [
@@ -420,7 +419,7 @@ fn corrected_boundary(uri: Option<&str>) {
                 time,
                 json!({"input_tokens":0,"output_tokens":0,"total_tokens":0}),
                 json!({"input_tokens":40,"output_tokens":10,"total_tokens":50}),
-            )
+            );
         };
         supply("first", "2026-03-01T00:01:00Z");
         let event = run(root, &store, &["explain"]);
@@ -694,19 +693,19 @@ fn migration_retains_missing_scanner_provenance_in_both_directions() {
 
 #[test]
 fn sparse_comparison_stays_unknown_until_reconciled() {
-    sparse_comparison(None)
+    sparse_comparison(None);
 }
 #[test]
 fn corrected_boundary_preserves_earliest_start() {
-    corrected_boundary(None)
+    corrected_boundary(None);
 }
 #[tokio::test]
 async fn reopened_step_needs_its_own_completion() {
-    reopened_step(None).await
+    reopened_step(None).await;
 }
 #[tokio::test]
 async fn dated_exclusions_respect_the_billing_window() {
-    dated_exclusions(None).await
+    dated_exclusions(None).await;
 }
 
 #[tokio::test]
@@ -909,6 +908,6 @@ fn correcting_a_disputed_claude_quantity_does_not_resolve_the_date() {
         let bill = report(root);
         assert_eq!(bill["uncertain_intervals"], 1);
         assert!(bill["estimate_minus_net_nano_usd"].is_null());
-        assert_eq!(output["at"], 1772323203);
+        assert_eq!(output["at"], 1_772_323_203);
     }
 }

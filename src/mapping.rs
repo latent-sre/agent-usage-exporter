@@ -117,7 +117,7 @@ impl Kind {
         match self {
             Self::Claude(k) => {
                 if let Some(field) = t.claude_field(k) {
-                    *field = Some(n)
+                    *field = Some(n);
                 }
             }
             Self::Input => t.input_inclusive = Some(n),
@@ -127,10 +127,6 @@ impl Kind {
         }
         t
     }
-}
-fn integer(v: f64) -> Option<u64> {
-    // Beyond this range a double cannot distinguish adjacent token totals.
-    (v >= 0. && v < (1_u64 << 53) as f64 && v.fract() == 0.).then_some(v as u64)
 }
 fn fields<'a, const N: usize>(
     attrs: &'a [KeyValue],
@@ -199,7 +195,7 @@ impl Mapping {
         }
         let value = match p.value? {
             Value::AsInt(v) => u64::try_from(v).ok()?,
-            Value::AsDouble(v) => integer(v)?,
+            Value::AsDouble(v) => crate::metrics::exact_count(v)?,
         };
         let interval = Interval {
             start: p.start_time_unix_nano,
@@ -254,7 +250,7 @@ impl Mapping {
         if self != Self::Codex || !self.recognizes(name) || !unit.is_empty() || p.flags != 0 {
             return None;
         }
-        let value = integer(p.sum?)?;
+        let value = crate::metrics::exact_count(p.sum?)?;
         // An explicit empty cumulative baseline lets us count the first turn.
         if p.count == 0 && (value != 0 || temporality != AggregationTemporality::Cumulative) {
             return None;

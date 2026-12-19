@@ -85,6 +85,7 @@ impl Assignments {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Resolution<'a> {
     Absent,
     Outside,
@@ -179,8 +180,8 @@ impl<'a> Breakdown<'a> {
             Ok((map, group))
         };
         Ok(Self {
-            provider: Default::default(),
-            model: Default::default(),
+            provider: BTreeMap::new(),
+            model: BTreeMap::new(),
             account,
             current: pair(current)?,
             proposed: proposed.map(|p| pair(Some(p))).transpose()?,
