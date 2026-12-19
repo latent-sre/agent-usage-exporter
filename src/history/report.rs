@@ -72,6 +72,7 @@ impl Fact {
             Agent::Opencode => split_input && t.cache_write.is_some() && split_output,
             Agent::Agy => split_input && (split_output || t.output_inclusive.is_some()),
             Agent::Codex => t.has_codex_parents(),
+            Agent::Gemini => false, // Native points cannot establish complete historical requests.
         }
     }
 }

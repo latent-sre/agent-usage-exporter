@@ -44,7 +44,7 @@ fn standard_root(agent: Agent) -> Option<PathBuf> {
             .or_else(|| Some(home()?.join(".codex")))?
             .join("sessions"),
         Agent::Agy => home()?.join(".gemini/antigravity-cli/brain"),
-        Agent::Opencode => return None,
+        Agent::Opencode | Agent::Gemini => return None,
     };
     path.is_absolute().then_some(path)
 }
@@ -95,6 +95,7 @@ impl Roots {
             Agent::Claude => &mut self.claude_root,
             Agent::Codex => &mut self.codex_root,
             Agent::Agy => &mut self.agy_root,
+            Agent::Gemini => return Err("Gemini requires native OTLP."),
             Agent::Opencode => return Err("Use opencode_db to select an explicit database."),
         };
         if slot.is_some() {

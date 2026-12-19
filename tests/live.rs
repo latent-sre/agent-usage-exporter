@@ -2307,3 +2307,113 @@ async fn quota_health_follows_the_last_eligible_row_across_poll_boundaries() {
             .await;
     }
 }
+
+fn gemini_batch(start: u64, end: u64, live: bool) -> Batch {
+    let mut batch = native(start, start + end, 0, AggregationTemporality::Cumulative);
+    let metric = &mut batch.resource_metrics[0].scope_metrics[0].metrics[0];
+    metric.name = "gemini_cli.token.usage".into();
+    metric.unit.clear();
+    let Some(Data::Sum(sum)) = &mut metric.data else {
+        panic!()
+    };
+    let template = sum.data_points.pop().unwrap();
+    for (kind, increment) in [
+        ("input", 1000),
+        ("cache", 600),
+        ("thought", 30),
+        ("output", 50),
+        ("tool", 7),
+    ] {
+        let mut point = template.clone();
+        point.value = Some(Value::AsInt(if live { 120 + increment } else { 120 }));
+        point.attributes = native_attributes(&[
+            ("type", kind),
+            ("model", "gemini-2.5-pro"),
+            ("session.id", "PRIVATE-session"),
+            ("installation.id", "PRIVATE-machine"),
+            ("user.email", "PRIVATE-email"),
+        ]);
+        sum.data_points.push(point);
+    }
+    batch
+}
+
+#[tokio::test]
+async fn gemini_cli_counts_only_disjoint_categories_across_cumulative_retries() {
+    let dir = tempdir().unwrap();
+    let auth = receiver_token(dir.path());
+    let Capture {
+        port: output,
+        batches: mut rx,
+        task: relay,
+    } = grpc_collector().await;
+    let (server, port, _) = Server::native(
+        dir.path(),
+        &[
+            "--native-mapping",
+            "gemini",
+            "--otlp-grpc",
+            &output,
+            "--export-ms",
+            "100",
+        ],
+        false,
+    );
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let send = async |batch: &Batch| {
+        post_native(&client, &port, &auth, batch)
+            .await
+            .partial_success
+            .is_none()
+    };
+    let start = now_nanos();
+    let usage = |end, live| gemini_batch(start, end, live);
+    let mut bad = usage(1, false);
+    let metric = &mut bad.resource_metrics[0].scope_metrics[0].metrics[0];
+    metric.unit = "bytes".into();
+    assert!(!send(&bad).await);
+    let metric = &mut bad.resource_metrics[0].scope_metrics[0].metrics[0];
+    metric.unit.clear();
+    let Some(Data::Sum(points)) = &mut metric.data else {
+        panic!()
+    };
+    for p in &mut points.data_points {
+        p.attributes.retain(|a| a.key != "session.id");
+    }
+    assert!(!send(&bad).await);
+    assert!(send(&usage(2, false)).await);
+    let live = usage(3, true);
+    assert!(send(&live).await && send(&live).await);
+    let body=server.expect(&[
+        r#"ai_tokens_total{agent="gemini",model="gemini-2.5-pro",type="input_inclusive"} 1000"#,
+        r#"ai_included_tokens_total{agent="gemini",model="gemini-2.5-pro",type="cache_read"} 600"#,
+        r#"ai_tokens_total{agent="gemini",model="gemini-2.5-pro",type="reasoning"} 30"#,
+        r#"ai_tokens_total{agent="gemini",model="gemini-2.5-pro",type="tool_input"} 7"#,
+        r#"ai_tokens_total{agent="gemini",model="gemini-2.5-pro",type="output"} 50"#,
+        r#"ai_otlp_duplicate_points_total{transport="http"} 5"#,
+    ]).await;
+    assert!(!body.contains("PRIVATE"));
+    assert_eq!(
+        body.lines()
+            .filter(|s| s.starts_with("ai_tokens_total{"))
+            .count(),
+        4
+    );
+    tokens(
+        &mut rx,
+        &[
+            (
+                "ai_tokens",
+                "gemini",
+                "gemini-2.5-pro",
+                "input_inclusive",
+                1000,
+            ),
+            ("ai_tokens", "gemini", "gemini-2.5-pro", "output", 50),
+            ("ai_tokens", "gemini", "gemini-2.5-pro", "reasoning", 30),
+            ("ai_tokens", "gemini", "gemini-2.5-pro", "tool_input", 7),
+        ],
+    )
+    .await;
+    relay.abort();
+}

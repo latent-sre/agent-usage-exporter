@@ -22,6 +22,7 @@ pub enum Mapping {
     GenaiClaude,
     GenaiCodex,
     GenaiAgy,
+    Gemini,
 }
 
 /// Bound retained state to at most 129 bucket counts per native stream.
@@ -109,6 +110,9 @@ pub enum Kind {
     Input,
     Output,
     Reported,
+    Candidate,
+    Thought,
+    ToolInput,
     Subtotal(&'static str),
 }
 impl Kind {
@@ -122,6 +126,9 @@ impl Kind {
             }
             Self::Input => t.input_inclusive = Some(n),
             Self::Output => t.output_inclusive = Some(n),
+            Self::Candidate => t.output = Some(n),
+            Self::Thought => t.reasoning = Some(n),
+            Self::ToolInput => t.tool_input = Some(n),
             Self::Reported => t.reported = Some(n),
             Self::Subtotal(_) => {}
         }
@@ -168,6 +175,7 @@ fn genai_kind(name: &str) -> Option<Kind> {
 impl Mapping {
     pub fn recognizes(self, name: &str) -> bool {
         match self {
+            Self::Gemini => name == "gemini_cli.token.usage",
             Self::Claude => name == "claude_code.token.usage",
             Self::Codex => name == "codex.turn.token_usage",
             Self::GenaiClaude | Self::GenaiCodex | Self::GenaiAgy => genai_kind(name).is_some(),
@@ -179,6 +187,7 @@ impl Mapping {
             Self::Claude | Self::GenaiClaude => Agent::Claude,
             Self::Codex | Self::GenaiCodex => Agent::Codex,
             Self::GenaiAgy => Agent::Agy,
+            Self::Gemini => Agent::Gemini,
         }
     }
 
@@ -205,6 +214,25 @@ impl Mapping {
             distribution: None,
         };
         let (id, model, kind) = match self {
+            Self::Gemini if self.recognizes(name) && unit.is_empty() => {
+                let tags = fields(
+                    &p.attributes,
+                    ["session.id", "installation.id", "model", "type"],
+                )?;
+                tags[0]?;
+                tags[2]?;
+                // Gemini's prompt count includes the cache. Tool-use prompts,
+                // thoughts and candidate output are separate quantities.
+                let kind = match tags[3]? {
+                    "input" => Kind::Input,
+                    "cache" => Kind::Subtotal("cache_read"),
+                    "output" => Kind::Candidate,
+                    "thought" => Kind::Thought,
+                    "tool" => Kind::ToolInput,
+                    _ => return None,
+                };
+                (stream(secret, name, tags), tags[2], kind)
+            }
             Self::Claude if self.recognizes(name) && unit == "tokens" => {
                 let tags = fields(
                     &p.attributes,

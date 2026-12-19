@@ -610,6 +610,7 @@ impl Configure {
                         }
                         current.inputs.claude.push(source);
                     }
+                    Agent::Gemini => return Err("Gemini requires native OTLP.".into()),
                     Agent::Opencode => return Err("Select an explicit database".into()),
                     Agent::Codex => current.inputs.codex = Some(source),
                     Agent::Agy => {
