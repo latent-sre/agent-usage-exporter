@@ -363,7 +363,8 @@ pub struct Writer<'a> {
     available: &'a mut Option<i64>,
     secret: &'a Key,
     local: bool,
-    appends: Appends,
+    // None means the transaction has not loaded a usable working set yet.
+    appends: Option<Appends>,
 }
 impl Store {
     pub async fn writer(&mut self) -> Result<Writer<'_>> {
@@ -390,7 +391,7 @@ impl Store {
             available: &mut self.available,
             secret: &self.secret,
             local: self.local_lock.is_some(),
-            appends: Appends::default(),
+            appends: None,
         })
     }
 }
@@ -454,6 +455,7 @@ async fn reserve(
     appends: &mut Appends,
 ) -> Result<bool> {
     // The scope lock keeps same-basis and cross-basis evidence stable.
+    let appends = appends.session(span.session);
     if !appends.extend(span) {
         let next = next_guard(db, scope, span).await?;
         let check = if next.is_none() {
@@ -566,10 +568,10 @@ struct Previous {
 
 impl Writer<'_> {
     pub(super) async fn commit(mut self) -> Result<()> {
-        if self.local {
-            self.appends
-                .save(&mut self.tx, self.scope, self.secret)
-                .await?;
+        if self.local
+            && let Some(appends) = self.appends
+        {
+            appends.save(&mut self.tx, self.scope, self.secret).await?;
         }
         self.tx.commit().await?;
         *self.available = self.remaining;
@@ -582,14 +584,6 @@ impl Writer<'_> {
         if fact.agent == Agent::Codex && !fact.deleted && fact.span.is_none() {
             return Err("missing Codex interval".into());
         }
-        // A replay, enrichment or correction can change earlier evidence.
-        // Carry the shortcut only between consecutive fresh observations.
-        let mut previous = std::mem::take(&mut self.appends);
-        if self.local && previous.is_empty() && revision == 1 && fact.span.is_some() {
-            // Load under the writer lock, before the insert invalidates the
-            // cache. Only a successful fresh reservation can publish it again.
-            previous = Appends::load(&mut self.tx, self.scope, self.secret).await?;
-        }
         let Some(prepared) = self.prepare(id, revision, fact).await? else {
             return Ok(Applied::Older);
         };
@@ -597,6 +591,9 @@ impl Writer<'_> {
         let db = &mut *self.tx;
         // Even a losing or retried suppression binds its retained evidence.
         // A conflicting owner must leave the entire delivery unacknowledged.
+        if fact.retained.is_some() {
+            self.appends = None;
+        }
         for span in fact.retained.iter().flatten() {
             if !recovery::covered(db, self.scope, id, span).await?
                 && !reserve(db, self.scope, id, span, &mut Appends::default()).await?
@@ -618,26 +615,35 @@ impl Writer<'_> {
         if insert.rows_affected() == 0 {
             return Ok(Applied::Repeat);
         }
+        // The SQLite triggers invalidate the whole scope on any projection
+        // change, even from an older writer. Under this transaction's lock
+        // we can carry unrelated sessions through a known new event.
+        let candidate = revision == 1 && !fact.deleted && fact.retained.is_none();
+        if self.local && candidate && self.appends.is_none() {
+            self.appends = Some(Appends::load(db, self.scope, self.secret).await?);
+        }
         let mut result = self.project(id, &prepared, fact.deleted).await?;
+        let fresh = candidate && matches!(result, Applied::New);
+        let mut appends = if fresh {
+            self.appends.take().unwrap_or_default()
+        } else {
+            Appends::default()
+        };
         // Different machines can observe different intermediate totals. Keep
         // prior credits and quarantine overlapping or contradictory usage.
         if let Some(span) = &fact.span
             && matches!(result, Applied::New | Applied::Revised)
             && !fact.deleted
+            && !reserve(&mut self.tx, self.scope, id, span, &mut appends).await?
         {
-            let fresh = matches!(result, Applied::New) && fact.retained.is_none();
-            let mut appends = if fresh { previous } else { Appends::default() };
-            if !reserve(&mut self.tx, self.scope, id, span, &mut appends).await? {
-                sqlx::query("UPDATE aue_events SET conflicted=1 WHERE scope=$1 AND event_id=$2")
-                    .bind(self.scope)
-                    .bind(id)
-                    .execute(&mut *self.tx)
-                    .await?;
-                result = Applied::Conflict;
-            } else if fresh {
-                self.appends = appends;
-            }
+            sqlx::query("UPDATE aue_events SET conflicted=1 WHERE scope=$1 AND event_id=$2")
+                .bind(self.scope)
+                .bind(id)
+                .execute(&mut *self.tx)
+                .await?;
+            result = Applied::Conflict;
         }
+        self.appends = (fresh && matches!(result, Applied::New)).then_some(appends);
         self.enqueue(id, &prepared, now).await?;
         Ok(result)
     }
