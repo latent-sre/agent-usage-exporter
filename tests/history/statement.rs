@@ -100,9 +100,12 @@ async fn a_closed_month_needs_an_idle_scan_after_period_end_on_every_source() {
             "2099-04-01",
             "--statement",
             "bill",
+            "--budget-nano-usd",
+            "1",
         ],
     );
     assert_eq!(future["financial"]["period_ended"], false);
+    assert_eq!(future["financial"].get("over_budget"), Some(&Value::Null));
     assert!(future["financial"]["estimate_minus_net_nano_usd"].is_null());
 }
 
@@ -135,6 +138,7 @@ async fn api_statement_is_fixed_at_startup_and_cannot_hide_usage() {
                 .args(["api", "--token-file", "auth", "--port", "0"])
                 .args(SCOPE)
                 .args(PERIOD)
+                .args(["--budget-nano-usd", "19000000000"])
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap(),
@@ -156,6 +160,7 @@ async fn api_statement_is_fixed_at_startup_and_cannot_hide_usage() {
         assert_eq!(r.get("financial").is_some(), matches);
         if matches {
             assert_eq!(r["financial"]["net_nano_usd"], 20_000_000_000_i64);
+            assert_eq!(r["financial"]["over_budget"], true);
         }
     }
 }

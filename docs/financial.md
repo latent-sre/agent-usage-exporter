@@ -124,6 +124,8 @@ The [JSON contract](openapi.json) lists the values of `financial.comparison_gaps
 
 Add `--budget-nano-usd 20000000000` to the fixed-interval [statement report](#check-a-closed-period-locally) to check a USD 20 budget. The optional `financial.over_budget` field is true only when observed net charges exceed the limit, false at or below the limit, and null for an open period or missing charges, subscriptions or credits. Payments never increase usage cost. Unpriced tokens can prevent a price comparison without invalidating the observed statement.
 
+The [private report endpoint](history.md#private-report-endpoint) accepts the same budget flag at startup. With `--dashboard`, open **Costs** to see the decision. Reset any filters to view the entire statement period. A missing or mismatched statement supplies no budget decision.
+
 For a local notification, filter a successful JSON report before handing it to any recipient. This example prints only the decision.
 
 ```bash

@@ -205,6 +205,13 @@ function statement(bill, fullScope) {
   table('Recorded cash flows', ['Measure','USD'], categories.map(key => [key, usd(bill[key + '_nano_usd'])]),
     period + ' · Payments are separate from net. Filters cannot allocate these amounts.')
   if (!fullScope) return section('Comparison hidden', 'Reset the filters to compare the full statement period.')
+  if (bill.over_budget !== undefined) {
+    const decision = bill.over_budget == null ? 'Budget unknown' :
+      bill.over_budget ? 'Statement budget exceeded' : 'Within statement budget'
+    section(decision, bill.over_budget == null
+      ? 'Check that the period has ended and charges, subscriptions and credits are complete.'
+      : 'Based on net charges for the full statement period. Payments are separate.')
+  }
   const gaps = bill.comparison_gaps ?? []
   if (gaps.length) {
     const reasons = {

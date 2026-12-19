@@ -370,7 +370,7 @@ nano_usd={input_inclusive=1,output_inclusive=2}
 """)
     scope = ["--account", "demo"]
     command = ["api", "--token-file", "auth", *scope, "--since", "2026-03-01", "--until", "2026-04-01",
-               "--statement", "bill", "--prices", "rates"]
+               "--statement", "bill", "--budget-nano-usd", "19000000000", "--prices", "rates"]
     source = root / "codex"
     source.write_text("")
     ingest = [binary, "import", *scope, "--codex", "codex"]
@@ -385,10 +385,12 @@ nano_usd={input_inclusive=1,output_inclusive=2}
         estimate = page.locator(".stat b").last
         assert estimate.text_content() == "$0.00"
         assert "$-20.00" in page.locator("#content").text_content()
+        assert "Statement budget exceeded" in page.locator("#content").text_content()
         page.locator("#through").fill("2026-03-08")
         page.locator("#through").dispatch_event("change")
         assert estimate.text_content() == "Unknown"
         assert "Comparison hidden" in page.locator("#content").text_content()
+        assert "Statement budget exceeded" not in page.locator("#content").text_content()
         assert "$-20.00" not in page.locator("#content").text_content()
         page.locator("#reset").click()
         assert estimate.text_content() == "$0.00"
@@ -415,6 +417,7 @@ nano_usd={input_inclusive=1,output_inclusive=2}
         page.get_by_role("button", name="Costs").click()
         content = page.locator("#content").text_content()
         assert "Comparison withheld" in content and "effective prices" in content
+        assert "Statement budget exceeded" in content
         assert "API estimate minus net" not in content
 
     # A change in effective rates inside March can invalidate a comparison
