@@ -2,6 +2,36 @@
 
 Unless dated separately, the synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The [installed CLI checks](#installed-cli-checks) and [earlier Antigravity check](#antigravity-cli-provider-check) used real clients. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
 
+## Sparse Codex accounting
+
+On 2026-12-19 the [counter tests](../src/tokens/tests.rs) exercised all 21,952 triples of valid field selections across five independently omitted counters. Cache writes stayed at zero. On the earlier build a contradictory partial snapshot displaced the baseline and the [synthetic import](../tests/history/reconciliation.rs) retained 20 of 120 tokens. The corrected import retained 80 inclusive output and 40 unclassified. Two separate 30-token claims with overlapping input previously added 60. Both import orders now retain the first 30 and flag the other claim. Three separately imported segments proving 100 uncached, 20 cached, then 110 inclusive input were each compatible in pairs. Together they require at least 120 input. All six import orders flag the last contradictory claim and all six accept exactly 120, both with a single primary counter and with a change from output to total. The PostgreSQL tests also exercise all six delivery orders of an original, a correction and a suppression with lost acknowledgments.
+
+An upgrade test used the release binary from `a3ea577` to create each ledger in both arrival orders. The [verifier](../src/history/intervals/mixed.rs) flagged the 60-token projection with overlapping input and a 50-token projection on different primary counters that combined 90 input and at least 50 output into 120 total. It accepted the same 50 credited tokens with a consistent total of 140. All six reports stayed unchanged.
+
+The [sparse stack check](../examples/README.md#sparse-codex-counters) matched 1,151 reported before the offline replay and 1,231 after the duplicated 80-token append. The ledger, raw scrape, Prometheus, Grafana query and decoded OTLP HTTP and gRPC outputs agreed. A separate restart from `a3ea577` recovered 1,105 Claude, 37 Codex and 531 agy tokens with zero live credit. These are synthetic results.
+
+The [paired SQLite trial](../examples/README.md#sparse-codex-counters) compared Linux amd64 release builds of `a3ea577` and the [ordered reservation checks](../src/history/intervals/append.rs) using Rust 1.100.1 on the VM described above. Each median covers six fresh processes per phase and revision, alternating build order with synthetic data and warm OS caches. Times include process startup. Each import counted 81,920 tokens for 4,096 increments or 24,000 for 1,200 increments. Idle runs read zero new rows.
+
+| Field coverage | Increments | Import before → after (ms) | Verify before → after (ms) | Idle import before → after (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Detailed | 4,096 | 1,450.4 → 671.0 | 104.2 → 107.8 | 16.3 → 8.8 |
+| Alternating input coverage | 4,096 | 1,451.0 → 671.6 | 105.4 → 107.8 | 16.0 → 5.0 |
+| Total only | 4,096 | 1,145.0 → 660.4 | 99.7 → 99.1 | 10.3 → 8.6 |
+| Total and output only | 4,096 | 1,456.3 → 662.9 | 100.9 → 97.7 | 8.4 → 10.3 |
+| Mixed primary counters | 1,200 | 1,423.7 → 217.9 | 28.7 → 33.8 | 10.7 → 2.5 |
+
+The writer reuses ordered evidence only within the transaction holding the account lock. Each pair of mixed intervals requires a shared increasing counter and compatible bounds. Verification took an additional 5.1 ms on the mixed fixture to check active intervals across counters. Short idle timings varied in both directions. Returning fields, out-of-order observations and disputed intervals can still require more database pages. These local measurements do not establish PostgreSQL or remote performance.
+
+A separate [incremental trial](../examples/README.md#sparse-codex-counters) with a temporary memory filesystem measured the partial-counter regression identified during review of `3ec1303`. The old lookup kept reading earlier pages for fields the session never supplied. With only total and output present, one preceding endpoint now suffices. A returning input counter still requires checking earlier evidence. The [regression test](../src/history/intervals/append.rs) checks both cases.
+
+| Prior increments | Median single append before → after (ms) | Separate append before → after (`pread64` calls) |
+| ---: | ---: | ---: |
+| 1,024 | 10.74 → 3.02 | 340 → 36 |
+| 4,096 | 28.02 → 2.95 | 1,261 → 38 |
+| 16,384 | 108.84 → 2.98 | 13,075 → 42 |
+
+The counts include all positional reads by the process. SQLite page layout and caching can change the exact numbers. The [hybrid test](../tests/history/reconciliation.rs) also verified 774 intervals across all three primary counters. Local SQLite and PostgreSQL agreed on 11,610 tokens after 127-entry deliveries. A second sync acknowledged zero.
+
 ## Native cumulative input after RC3 preparation
 
 On 2026-12-19, synthetic Linux amd64 tests with Rust 1.100.1 reproduced three failures on `cf2605a`. The [histogram tests](../tests/live/histogram.rs) observed zero output tokens after an empty baseline and an 80-token observation, and 180 unexpected tokens when the sum rose from 120 to 300 while one bucket lost an observation. The [counter test](../tests/live.rs) also showed that a zero-duration baseline of 100 could be replaced by 90 with the same start.

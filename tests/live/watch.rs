@@ -542,3 +542,36 @@ async fn materialized_subagent_ignores_parent_quota_and_counts_the_child_once() 
     append(&file, &own);
     server.expect(&[total,r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.75"#]).await;
 }
+
+#[path = "../common/sparse.rs"]
+mod sparse;
+
+#[tokio::test]
+async fn sparse_counter_rejection_preserves_the_live_baseline_after_restart() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    let rows = sparse::session();
+    fs::write(&path, rows[..3].concat()).unwrap();
+    let args = ["--codex", "session"];
+    let up = r#"ai_collector_up{agent="codex"} 1"#;
+    let server = Server::start(dir.path(), &args);
+    server.expect(&[up]).await;
+    drop(server);
+    let server = Server::start(dir.path(), &args);
+    server.expect(&[up]).await;
+    append(&path, &rows[3..].concat());
+    let scrape = server
+        .expect(&[r#"ai_collector_records_processed_total{agent="codex"} 3"#])
+        .await;
+    for sample in [
+        r#"ai_collector_accounting_exclusions_total{agent="codex",reason="invalid_total"} 1"#,
+        r#"ai_unclassified_tokens_total{agent="codex",model="unknown"} 30"#,
+        r#"ai_reported_tokens_total{agent="codex",model="unknown"} 110"#,
+        r#"ai_tokens_total{agent="codex",model="unknown",type="output_inclusive"} 80"#,
+    ] {
+        assert!(
+            scrape.lines().any(|line| line == sample),
+            "missing {sample}"
+        );
+    }
+}

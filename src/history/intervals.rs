@@ -1,6 +1,10 @@
 //! Compare copies that use different primary cumulative fields.
 use super::{AnyConnection, Fact, Result, hex};
+mod append;
+mod mixed;
 use crate::tokens::Span;
+pub(super) use append::{Appends, Tail};
+pub(super) use mixed::{ordered_credits, selects};
 use tokio_stream::StreamExt;
 
 fn coordinates(span: &Span) -> impl Iterator<Item = (i64, i64, i64)> + '_ {
@@ -9,7 +13,8 @@ fn coordinates(span: &Span) -> impl Iterator<Item = (i64, i64, i64)> + '_ {
 
 // A common subtotal or stationary field cannot prove two copies are disjoint.
 fn ranges(span: &Span) -> impl Iterator<Item = (i64, i64, i64)> + '_ {
-    coordinates(span).filter(|&(basis, start, end)| basis <= 2 && start >= 0 && end > start)
+    coordinates(span)
+        .filter(|&(basis, start, end)| (0..=2).contains(&basis) && start >= 0 && end > start)
 }
 
 fn reservation<'a>(fact: &'a Fact, span: &Span, bounds: (i64, i64, i64)) -> Option<&'a Span> {
@@ -21,32 +26,49 @@ fn reservation<'a>(fact: &'a Fact, span: &Span, bounds: (i64, i64, i64)) -> Opti
         })
 }
 
-// Disjoint endpoints on a shared field establish separation. Without
-// comparable evidence we cannot safely credit a second copy.
-fn overlaps(a: &Span, b: &Span) -> bool {
+enum First {
+    Left,
+    Right,
+}
+
+// Disjoint endpoints on a shared field establish order only if every
+// other known counter, including each residual, respects that order.
+fn first(a: &Span, b: &Span) -> Option<First> {
     for (basis, start, end) in ranges(a) {
         if let Some((_, lo, hi)) = ranges(b).find(|r| r.0 == basis) {
-            if start < hi && lo < end {
-                return true;
-            }
-            // This shared range orders the two observations. Every other
-            // known counter, including each residual, must respect that order.
-            let (earlier, later) = if end <= lo { (a, b) } else { (b, a) };
-            return bounds(earlier)
-                .into_iter()
-                .zip(bounds(later))
-                .any(|((_, end), (start, _))| exceeds(end, start));
+            let (first, earlier, later) = if end <= lo {
+                (First::Left, a, b)
+            } else if hi <= start {
+                (First::Right, b, a)
+            } else {
+                return None;
+            };
+            let old = earlier.bounds();
+            let consistent = later.fits_after(old.map(|(a, b)| b.or(a)))
+                && old
+                    .into_iter()
+                    .zip(later.bounds())
+                    .all(|((lo, hi), (start, end))| !exceeds(hi.or(lo), start.or(end)));
+            return consistent.then_some(first);
         }
     }
-    true
+    None
 }
 
 // Admission honors every prior reservation. When verifying two existing
 // events, a quarantined neighbor cannot invalidate the surviving credit.
 #[derive(Clone, Copy)]
 pub(super) enum Check {
+    /// The primary index has no later reservation.
+    Append,
     Admission,
     Verification,
+}
+
+impl Check {
+    fn include_conflicts(self) -> i64 {
+        i64::from(!matches!(self, Self::Verification))
+    }
 }
 
 pub(super) async fn conflicts(
@@ -56,17 +78,19 @@ pub(super) async fn conflicts(
     span: &Span,
     check: Check,
 ) -> Result<bool> {
-    Ok(adjacent_conflict(db, scope, id, span, check).await?
-        || cross_basis_overlap(db, scope, id, span, check).await?)
+    Ok(compare(db, scope, id, span, check).await?.is_none())
 }
 
-async fn cross_basis_overlap(
+pub(super) async fn compare(
     db: &mut AnyConnection,
     scope: &str,
     id: &str,
     span: &Span,
     check: Check,
-) -> Result<bool> {
+) -> Result<Option<append::Evidence>> {
+    let Some(tail) = ordered(db, scope, id, span, check).await? else {
+        return Ok(None);
+    };
     // The normal single-basis case only probes two empty index ranges.
     // Stream the exceptional mixed case to bound memory on long sessions.
     let session = hex(span.session);
@@ -74,6 +98,7 @@ async fn cross_basis_overlap(
         .get(usize::try_from(span.basis)?)
         .copied()
         .ok_or("unknown basis")?;
+    let mut mixed: Option<append::Earlier> = None;
     let mut rows = sqlx::query_as::<_, (i64, i64, i64, String)>(
         "SELECT s.basis,s.begin_at,s.finish,e.payload FROM aue_spans s
          JOIN aue_events e ON e.scope=s.scope AND e.event_id=s.event_id
@@ -84,26 +109,38 @@ async fn cross_basis_overlap(
     .bind(other.0)
     .bind(other.1)
     .bind(id)
-    .bind(i64::from(matches!(check, Check::Admission)))
-    .fetch(db);
+    .bind(check.include_conflicts())
+    .fetch(&mut *db);
     while let Some(row) = rows.next().await {
         let (basis, begin, end, payload) = row?;
         let fact: Fact = serde_json::from_str(&payload)?;
         let prior = reservation(&fact, span, (basis, begin, end));
-        // A guard from an older revision may lack comparable coordinates.
-        // Its primary coordinates remain authoritative for this interval.
-        if let Some(prior) = prior {
-            if overlaps(span, prior) {
-                return Ok(true);
-            }
-        } else if ranges(span)
-            .find(|r| r.0 == basis)
-            .is_none_or(|(_, a, b)| a < end && begin < b)
-        {
-            return Ok(true);
+        // Older revisions can lack secondary coordinates. The reserved
+        // primary range still constrains the next observation.
+        let primary = Span {
+            session: span.session,
+            basis,
+            start: begin,
+            end,
+            comparable: Vec::new(),
+            recovered: false,
+        };
+        let prior = prior.unwrap_or(&primary);
+        if first(span, prior).is_none() {
+            return Ok(None);
         }
+        mixed.get_or_insert_default().add(prior);
     }
-    Ok(false)
+    drop(rows);
+    if let Some(summary) = &mut mixed {
+        // Pairwise reservations can agree even when three partial
+        // observations together imply an impossible input or output.
+        let Some(active) = ordered_credits(db, scope, &session, Some((id, span))).await? else {
+            return Ok(None);
+        };
+        summary.include(active);
+    }
+    Ok(Some(append::Evidence { tail, mixed }))
 }
 
 pub(super) enum Coverage {
@@ -113,29 +150,14 @@ pub(super) enum Coverage {
     Conflict,
 }
 
-// The two residuals are cumulative too. Cache reads cannot advance faster
-// than input, and reasoning cannot advance faster than output. Missing
-// operands give no evidence. Derived fields never become reservation keys.
-fn bounds(span: &Span) -> [(i64, i64); 8] {
-    let mut fields = [(-1, -1); 8];
-    fields[..6].copy_from_slice(&span.endpoints());
-    let residual = |parent: i64, part: i64| {
-        if parent >= part && part >= 0 {
-            parent - part
-        } else {
-            -1
-        }
-    };
-    for (parent, part, target) in [(2, 3, 6), (1, 5, 7)] {
-        let (a, b) = fields[parent];
-        let (c, d) = fields[part];
-        fields[target] = (residual(a, c), residual(b, d));
-    }
-    fields
+fn exceeds(left: Option<u64>, right: Option<u64>) -> bool {
+    left.zip(right).is_some_and(|(a, b)| a > b)
 }
 
-fn exceeds(left: i64, right: i64) -> bool {
-    right >= 0 && left > right
+// A fixed total fixes every component. A fixed input or output only fixes
+// that parent's own subtotals and remainder. Independent fields can grow.
+fn fixed(basis: i64, field: usize) -> bool {
+    basis == 0 || matches!((basis, field), (1, 5 | 7) | (2, 3 | 4 | 6))
 }
 
 // Compare all pairs of observed endpoints in their primary counter order.
@@ -144,14 +166,19 @@ fn exceeds(left: i64, right: i64) -> bool {
 // candidate on every known coordinate.
 pub(super) fn inconsistent(a: &Span, b: &Span) -> bool {
     let exact = (a.start, a.end) == (b.start, b.end);
-    bounds(a)
-        .into_iter()
-        .zip(bounds(b))
+    let left = a.bounds();
+    let right = b.bounds();
+    if a.end <= b.start && !b.fits_after(left.map(|(lo, hi)| hi.or(lo)))
+        || b.end <= a.start && !a.fits_after(right.map(|(lo, hi)| hi.or(lo)))
+    {
+        return true;
+    }
+    left.into_iter()
+        .zip(right)
         .enumerate()
         .any(|(field, ((lo, hi), (start, end)))| {
-            let shared =
-                a.basis == 0 || exact || matches!((a.basis, field), (1, 5 | 7) | (2, 3 | 4 | 6));
-            let disagrees = |x: i64, y: i64, u: i64, v: i64| {
+            let shared = exact || fixed(a.basis, field);
+            let disagrees = |x, y, u, v| {
                 (x < y || x == y && shared) && exceeds(u, v)
                     || (x > y || x == y && shared) && exceeds(v, u)
             };
@@ -164,10 +191,12 @@ pub(super) fn inconsistent(a: &Span, b: &Span) -> bool {
         })
 }
 
-fn outside_reservation(span: &Span, prior: &Span, first: bool, last: bool) -> bool {
-    bounds(span)
+fn outside_reservation(span: &Span, prior: &Span, cursor: i64) -> bool {
+    let first = cursor == span.start;
+    let last = prior.end >= span.end;
+    span.bounds()
         .into_iter()
-        .zip(bounds(prior))
+        .zip(prior.bounds())
         .any(|((lo, hi), (start, end))| first && exceeds(start, lo) || last && exceeds(hi, end))
 }
 
@@ -296,44 +325,106 @@ pub(super) fn merge_span(a: &Span, b: &Span) -> Option<Span> {
     Some(span)
 }
 
-// Independent import windows and offline writers have separate checkpoints.
-// Their first shared view of a boundary can be the reservation transaction.
-// Guards are disjoint and indexed by finish, so at most two rows can touch.
-async fn adjacent_conflict(
+// Gather the most recent evidence for each field, then replay from the
+// insertion point until every affected field has been seen again. This uses
+// the same ordered check as verification, even for an out-of-order replica.
+async fn ordered(
     db: &mut AnyConnection,
     scope: &str,
     id: &str,
     span: &Span,
     check: Check,
-) -> Result<bool> {
-    if span.comparable.is_empty() {
-        return Ok(false);
+) -> Result<Option<Tail>> {
+    if matches!(check, Check::Append) && span.comparable.is_empty() {
+        // The new primary range lies beyond all earlier ones. It supplies
+        // no additional fields. A later richer candidate must look again.
+        return Ok(Some(Tail::new(span)));
     }
-    let neighbors: Vec<(i64, i64, String)> = sqlx::query_as(
-        "SELECT s.begin_at,s.finish,e.payload FROM aue_spans s
+    let mut tail = Tail::before(span);
+    let session = hex(span.session);
+    let before = "SELECT s.begin_at,s.finish,e.payload FROM aue_spans s
          JOIN aue_events e ON e.scope=s.scope AND e.event_id=s.event_id
-         WHERE s.scope=$1 AND s.session_id=$2 AND s.basis=$3 AND s.finish>=$4 AND s.event_id<>$5 AND e.conflicted<=$6
-         ORDER BY s.finish LIMIT 2",
-    )
-    .bind(scope)
-    .bind(hex(span.session))
-    .bind(span.basis)
-    .bind(span.start)
-    .bind(id)
-    .bind(i64::from(matches!(check, Check::Admission)))
-    .fetch_all(db)
-    .await?;
-    for (start, end, payload) in neighbors {
-        if end == span.start || start == span.end {
-            let fact: Fact = serde_json::from_str(&payload)?;
-            if reservation(&fact, span, (span.basis, start, end))
-                .is_some_and(|other| inconsistent(span, other))
-            {
-                return Ok(true);
+         WHERE s.scope=$1 AND s.session_id=$2 AND s.basis=$3 AND s.finish<=$4 AND s.event_id<>$5 AND e.conflicted<=$6
+         ORDER BY s.finish DESC LIMIT $7";
+    let after = "SELECT s.begin_at,s.finish,e.payload FROM aue_spans s
+         JOIN aue_events e ON e.scope=s.scope AND e.event_id=s.event_id
+         WHERE s.scope=$1 AND s.session_id=$2 AND s.basis=$3 AND s.finish>$4 AND s.event_id<>$5 AND e.conflicted<=$6
+         ORDER BY s.finish LIMIT $7";
+    let mut needed = span.bounds().map(|(a, b)| a.is_some() || b.is_some());
+    enum Side {
+        Before,
+        After,
+    }
+    for (sql, mut edge, side) in [
+        (before, span.start, Side::Before),
+        (after, span.end, Side::After),
+    ] {
+        if matches!(side, Side::After) {
+            if !tail.extend(span) {
+                return Ok(None);
+            }
+            if matches!(check, Check::Append) {
+                break;
             }
         }
+        // Page past sparse guards without materializing a session.
+        let mut limit = 1_i64;
+        'pages: loop {
+            let rows: Vec<(i64, i64, String)> = sqlx::query_as(sql)
+                .bind(scope)
+                .bind(&session)
+                .bind(span.basis)
+                .bind(edge)
+                .bind(id)
+                .bind(check.include_conflicts())
+                .bind(limit)
+                .fetch_all(&mut *db)
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            let complete = rows.len() < limit as usize;
+            for (start, end, payload) in rows {
+                if start >= end {
+                    return Err("invalid interval guard".into());
+                }
+                edge = match side {
+                    Side::Before => start,
+                    Side::After => end,
+                };
+                let fact: Fact = serde_json::from_str(&payload)?;
+                let Some(other) = reservation(&fact, span, (span.basis, start, end)) else {
+                    continue;
+                };
+                match side {
+                    Side::Before => {
+                        tail.include_earlier(other);
+                        if tail.complete()
+                            || matches!(check, Check::Append) && tail.covers_append(other, span)
+                        {
+                            break 'pages;
+                        }
+                    }
+                    Side::After => {
+                        if !tail.extend(other) {
+                            return Ok(None);
+                        }
+                        for (required, (lo, hi)) in needed.iter_mut().zip(other.bounds()) {
+                            *required &= lo.is_none() && hi.is_none();
+                        }
+                        if !needed.contains(&true) {
+                            break 'pages;
+                        }
+                    }
+                }
+            }
+            if complete {
+                break;
+            }
+            limit = 64;
+        }
     }
-    Ok(false)
+    Ok(Some(tail))
 }
 
 // Follow consecutive reservations by their indexed right endpoints. A
@@ -388,8 +479,7 @@ pub(super) async fn coverage(
         // Corrections can replace the original breakdown. Deletions retain
         // only interval evidence. Neither is a source for class arithmetic.
         if let Some(prior) = reservation(&fact, span, (span.basis, begin, end))
-            && (inconsistent(span, prior)
-                || outside_reservation(span, prior, cursor == span.start, end >= span.end))
+            && (inconsistent(span, prior) || outside_reservation(span, prior, cursor))
         {
             return Ok(Coverage::Conflict);
         }

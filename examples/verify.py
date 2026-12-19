@@ -792,6 +792,32 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
                                       ("agy", agy_model, None): agy_total})
     check(9, "ai_sessions_started", {("codex",): 1}, ("agent",))
     check(10, "ai_turns", {("codex",): 1}, ("agent",))
+    if args.codex_gaps:
+        # The last detailed reading included 201 output. Even after a total-
+        # only update, 1,600 input cannot fit in 1,770 reported tokens.
+        with sources[1].open("a") as out:
+            for row in [codex(input_tokens=1600, total_tokens=1770),
+                        codex(input_tokens=1530, output_tokens=241, total_tokens=1771)]:
+                print(json.dumps(row), file=out)
+        check(21, "ai_collector_accounting_exclusions",
+              {("codex", "counter_regression"): 1, ("codex", "invalid_total"): 1}, by_reason)
+        totals(1151, 70, live=True)
+
+        def ledger(*command):
+            return json.loads(subprocess.check_output([initial, *command], cwd=work))
+
+        assert ledger("import", "--codex", "codex")["ambiguous"] == 2
+        assert ledger("import", "--codex", "codex")["rows"] == 0
+        assert ledger("verify")["tokens"] == 1151
+        with sources[1].open("a") as out:
+            for _ in range(2):
+                print(json.dumps(codex(input_tokens=1530, output_tokens=321, total_tokens=1851)), file=out)
+        keys.extend([("codex", "gpt-5", "input_inclusive"), ("codex", "gpt-5", "output_inclusive")])
+        usage([400, 600, 25, 80, 400, 600, 51, 30, 0, 80], live=True)
+        totals(1231, 70, live=True)
+        assert ledger("import", "--codex", "codex")["accepted"] == 1
+        assert ledger("verify")["tokens"] == 1231
+        print("Verified Codex +80 after sparse recovery and replay, 1,231 reported.", flush=True)
     def coverage(value):
         check(None, "ai_input_breakdown_complete", {("claude",): value}, ("agent",), gauge=True)
 
@@ -825,6 +851,8 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
              for name in ("http", "grpc")}
     check(None, "ai_exporter_snapshot_points", sizes, ("destination",), gauge=True)
     amount = "1080" if codex_native else "1117 (37 unclassified)"
+    if args.codex_gaps:
+        amount = "1230 (70 unclassified)"
     print(f"Verified Claude +1105, Codex +{amount}, agy +{agy_total}", ui + "/d/agent-live", flush=True)
     if args.recovery:
         # Exercise the actual restart path. Reuse the collectors, dashboard,
@@ -929,6 +957,8 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, default=HERE.parent / "target/release/agent-usage-exporter")
     parser.add_argument("--grafana-home", type=Path, required=True)
     parser.add_argument("--alloy", action="store_true")
+    parser.add_argument("--codex-gaps", action="store_true",
+                        help="check sparse Codex counters, history replay and the next live increment")
     parser.add_argument("--forecast", action="store_true",
                         help="verify forecast recorder health before and after reaching the file cap")
     parser.add_argument("--headless", action="store_true")
@@ -947,6 +977,8 @@ if __name__ == "__main__":
     parser.add_argument("--upgrade-from", type=Path,
                         help="start recovery test with a previous executable before switching to --binary")
     args = parser.parse_args()
+    if args.codex_gaps and (args.opencode or args.native or args.recovery or args.hold):
+        parser.error("--codex-gaps requires the automated three-agent file test without restart")
     if args.codex_spawn and (not args.opencode or args.upgrade_from):
         parser.error("--codex-spawn requires --opencode and a single build with subagent support")
     if args.check_activity and (not args.opencode or args.upgrade_from):
