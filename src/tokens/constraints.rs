@@ -165,3 +165,32 @@ impl Totals {
         })
     }
 }
+
+impl super::Span {
+    /// Test complementary counters from independently imported segments.
+    /// An input-only endpoint must still leave room for all earlier output.
+    pub(crate) fn fits_after(&self, prior: [Option<u64>; super::COUNTERS]) -> bool {
+        let mut floor = Remainders {
+            uncached: prior[6].unwrap_or(0),
+            visible: prior[7].unwrap_or(0),
+            ..Remainders::default()
+        };
+        for (min, value) in floor.outside.iter_mut().zip(&prior[8..]) {
+            *min = value.unwrap_or(0);
+        }
+        let fields = self.endpoints();
+        [fields.map(|(a, _)| a), fields.map(|(_, b)| b)]
+            .into_iter()
+            .all(|values| {
+                let point = Totals::from_coordinates(values);
+                let high = Totals {
+                    output_tokens: point.output_tokens.max(prior[1]),
+                    input_tokens: point.input_tokens.max(prior[2]),
+                    cached_input_tokens: point.cached_input_tokens.max(prior[3]),
+                    reasoning_output_tokens: point.reasoning_output_tokens.max(prior[5]),
+                    ..point
+                };
+                floor.validate(point, high).is_ok()
+            })
+    }
+}

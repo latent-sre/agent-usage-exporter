@@ -1,6 +1,8 @@
 //! Compare copies that use different primary cumulative fields.
 use super::{AnyConnection, Fact, Result, hex};
-use crate::tokens::{COUNTERS, Span};
+mod append;
+use crate::tokens::Span;
+pub(super) use append::{Appends, Tail};
 use tokio_stream::StreamExt;
 
 fn coordinates(span: &Span) -> impl Iterator<Item = (i64, i64, i64)> + '_ {
@@ -32,11 +34,12 @@ fn overlaps(a: &Span, b: &Span) -> bool {
             // This shared range orders the two observations. Every other
             // known counter, including each residual, must respect that order.
             let (earlier, later) = if end <= lo { (a, b) } else { (b, a) };
-            return earlier
-                .bounds()
-                .into_iter()
-                .zip(later.bounds())
-                .any(|((lo, hi), (start, end))| exceeds(hi.or(lo), start.or(end)));
+            let old = earlier.bounds();
+            return !later.fits_after(old.map(|(a, b)| b.or(a)))
+                || old
+                    .into_iter()
+                    .zip(later.bounds())
+                    .any(|((lo, hi), (start, end))| exceeds(hi.or(lo), start.or(end)));
         }
     }
     true
@@ -58,7 +61,7 @@ pub(super) async fn conflicts(
     check: Check,
 ) -> Result<bool> {
     Ok(matches!(
-        compare(db, scope, id, span, check).await?,
+        compare(db, scope, id, span, check, None).await?,
         Placement::Conflict
     ))
 }
@@ -75,6 +78,7 @@ pub(super) async fn compare(
     id: &str,
     span: &Span,
     check: Check,
+    appends: Option<&mut Appends>,
 ) -> Result<Placement> {
     if ordered_conflict(db, scope, id, span, check).await? {
         return Ok(Placement::Conflict);
@@ -87,6 +91,13 @@ pub(super) async fn compare(
         .get(usize::try_from(span.basis)?)
         .copied()
         .ok_or("unknown basis")?;
+    if appends
+        .as_ref()
+        .is_some_and(|a| a.ordered_across_bases(span))
+    {
+        return Ok(Placement::MixedBasis);
+    }
+    let mut earlier = appends.as_ref().map(|_| append::Earlier::new());
     let mut rows = sqlx::query_as::<_, (i64, i64, i64, String)>(
         "SELECT s.basis,s.begin_at,s.finish,e.payload FROM aue_spans s
          JOIN aue_events e ON e.scope=s.scope AND e.event_id=s.event_id
@@ -110,12 +121,21 @@ pub(super) async fn compare(
             if overlaps(span, prior) {
                 return Ok(Placement::Conflict);
             }
-        } else if ranges(span)
-            .find(|r| r.0 == basis)
-            .is_none_or(|(_, a, b)| a < end && begin < b)
-        {
-            return Ok(Placement::Conflict);
+            if let Some(summary) = &mut earlier {
+                summary.add(prior);
+            }
+        } else {
+            earlier = None;
+            if ranges(span)
+                .find(|r| r.0 == basis)
+                .is_none_or(|(_, a, b)| a < end && begin < b)
+            {
+                return Ok(Placement::Conflict);
+            }
         }
+    }
+    if let (Placement::MixedBasis, Some(cache), Some(summary)) = (&placement, appends, earlier) {
+        cache.remember(span, summary);
     }
     Ok(placement)
 }
@@ -137,72 +157,21 @@ fn fixed(basis: i64, field: usize) -> bool {
     basis == 0 || matches!((basis, field), (1, 5 | 7) | (2, 3 | 4 | 6))
 }
 
-// Last known value of each counter in an ordered run of reservations. Keep
-// the position as well as the value so touching endpoints must agree.
-pub(super) struct Tail {
-    session: crate::provider::Key,
-    basis: i64,
-    end: i64,
-    last: [Option<(i64, u64)>; COUNTERS],
-}
-
-impl Tail {
-    pub(super) fn new(span: &Span) -> Self {
-        Self {
-            session: span.session,
-            basis: span.basis,
-            end: span.end,
-            last: span.bounds().map(|(lo, hi)| {
-                hi.map(|n| (span.end, n))
-                    .or_else(|| lo.map(|n| (span.start, n)))
-            }),
-        }
-    }
-
-    pub(super) fn same_series(&self, span: &Span) -> bool {
-        self.session == span.session && self.basis == span.basis
-    }
-
-    // A verifier has seen every preceding guard, whereas the import shortcut
-    // only covers counters seen since its last full database comparison.
-    pub(super) fn extend(&mut self, span: &Span, check: Check) -> bool {
-        if !self.same_series(span) || span.start < self.end {
-            return false;
-        }
-        let mut last = self.last;
-        for (field, (lo, hi)) in span.bounds().into_iter().enumerate() {
-            let Some(first) = lo.or(hi) else {
-                continue;
-            };
-            if let Some((position, value)) = self.last[field] {
-                if value > first
-                    || position == span.start
-                        && lo.is_some()
-                        && fixed(span.basis, field)
-                        && value != first
-                {
-                    return false;
-                }
-            } else if matches!(check, Check::Admission) {
-                return false;
-            }
-            last[field] = Some(hi.map_or((span.start, first), |n| (span.end, n)));
-        }
-        self.end = span.end;
-        self.last = last;
-        true
-    }
-}
-
 // Compare all pairs of observed endpoints in their primary counter order.
 // At a component plateau independent counters can advance between adjacent
 // intervals. Inside a reservation, the outside edges must still enclose the
 // candidate on every known coordinate.
 pub(super) fn inconsistent(a: &Span, b: &Span) -> bool {
     let exact = (a.start, a.end) == (b.start, b.end);
-    a.bounds()
-        .into_iter()
-        .zip(b.bounds())
+    let left = a.bounds();
+    let right = b.bounds();
+    if a.end <= b.start && !b.fits_after(left.map(|(lo, hi)| hi.or(lo)))
+        || b.end <= a.start && !a.fits_after(right.map(|(lo, hi)| hi.or(lo)))
+    {
+        return true;
+    }
+    left.into_iter()
+        .zip(right)
         .enumerate()
         .any(|(field, ((lo, hi), (start, end)))| {
             let shared = exact || fixed(a.basis, field);

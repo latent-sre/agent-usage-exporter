@@ -2,6 +2,22 @@
 
 Unless dated separately, the synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The [installed CLI checks](#installed-cli-checks) and [earlier Antigravity check](#antigravity-cli-provider-check) used real clients. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
 
+## Sparse Codex accounting
+
+On 2026-12-19 the [counter tests](../src/tokens/tests.rs) exercised all 21,952 triples of valid field selections across five independently omitted counters. Cache writes stayed at zero. On the earlier build a contradictory partial snapshot displaced the baseline and the [synthetic import](../tests/history/reconciliation.rs) retained 20 of 120 tokens. The corrected import retained 80 inclusive output and 40 unclassified. Two separate 30-token claims with overlapping input previously added 60. Both import orders now retain the first 30 and flag the other claim. The PostgreSQL tests also exercise all six delivery orders of an original, a correction and a suppression with lost acknowledgments.
+
+The [sparse stack check](../examples/README.md#sparse-codex-counters) matched 1,151 reported before the offline replay and 1,231 after the duplicated 80-token append. The ledger, raw scrape, Prometheus, Grafana query and decoded OTLP HTTP and gRPC outputs agreed. A separate restart from `a3ea577` recovered 1,105 Claude, 37 Codex and 531 agy tokens with zero live credit. These are synthetic results.
+
+The [paired SQLite trial](../examples/README.md#sparse-codex-counters) compared Linux amd64 release builds of `a3ea577` and the [ordered reservation checks](../src/history/intervals/append.rs) using Rust 1.100.1 on the VM described above. Each median covers six fresh processes per phase and revision, alternating build order with synthetic data and warm OS caches. Times include process startup. Each import counted 81,920 tokens for 4,096 increments or 24,000 for 1,200 increments. Idle runs read zero new rows.
+
+| Field coverage | Increments | Import before → after (ms) | Verify before → after (ms) | Idle import before → after (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Detailed | 4,096 | 1,442.7 → 671.1 | 103.3 → 102.3 | 9.7 → 7.1 |
+| Alternating input coverage | 4,096 | 1,440.9 → 668.8 | 99.5 → 101.6 | 7.7 → 6.9 |
+| Mixed primary counters | 1,200 | 1,450.6 → 437.2 | 31.0 → 29.0 | 10.4 → 6.4 |
+
+The writer reuses ordered evidence only within the transaction holding the account lock. Mixed streams require a shared increasing counter and compatible bounds. Incomparable, out-of-order and disputed intervals still need database checks. These local measurements do not establish PostgreSQL or remote performance.
+
 ## Native cumulative input after RC3 preparation
 
 On 2026-12-19, synthetic Linux amd64 tests with Rust 1.100.1 reproduced three failures on `cf2605a`. The [histogram tests](../tests/live/histogram.rs) observed zero output tokens after an empty baseline and an 80-token observation, and 180 unexpected tokens when the sum rose from 120 to 300 while one bucket lost an observation. The [counter test](../tests/live.rs) also showed that a zero-duration baseline of 100 could be replaced by 90 with the same start.

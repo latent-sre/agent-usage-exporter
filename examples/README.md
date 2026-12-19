@@ -32,6 +32,12 @@ Run with `--native codex` or `--native codex --alloy` for the [post-RC3 histogra
 
 The [Antigravity status line fixture](../docs/preview.md#antigravity-cli-quota) adds an exhausted Gemini five-hour bucket, 93.78% weekly remaining, a disabled third-party five-hour bucket and 12.5 weekly units. Check the **Local quota remaining**, **Absolute quota remaining**, **Quota available** and **Quota bucket status** panels. The disabled bucket stays out of the stale quota alert. The harness compares all three providers in one snapshot, including the reset, duration and exhaustion gauges.
 
+### Sparse Codex counters
+
+Run the file test with `--codex-gaps --alloy` using the source build after PR #41. After a total-only reading, the test offers input that would displace previously measured output. Expect one `invalid_total` exclusion, followed by a valid increase of 33. Import the same session twice while collection continues. The next duplicated append adds 80 inclusive output once. The scrape, Prometheus, Grafana and both Collector pipelines should agree with the ledger on 1,231 reported tokens, including the warm-up token and 70 unclassified tokens.
+
+To compare the [historical checks](../docs/qualification.md#sparse-codex-accounting) offline, run `python3 examples/codex-load.py BEFORE_BINARY AFTER_BINARY`. Use two release builds with the same Rust toolchain. The script creates a fresh SQLite directory per measurement, alternates build order and checks the imported total and idle replay before reporting timings. The mixed case changes which counter advances. A comparison across different primary counters can require scanning earlier reservations.
+
 ### Health and freshness
 
 Compare source availability, token collection health, the last successful scan and the age of dated usage. A working reader can be quiet or lack any timestamped events. A source can also be readable while the token format fails validation. Check scrape health separately if the entire exporter disappears.

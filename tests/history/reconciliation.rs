@@ -52,20 +52,23 @@ fn missing_middle_counters_cannot_separate_overlapping_input() {
             row["payload"]["info"]["total_token_usage"]["total_tokens"] = Value::Null;
             row
         };
-        segment(root, "middle", &[output(2, 20), output(3, 25)]);
+        // Cross multiple lookup pages and a verification page. Earlier
+        // input must still constrain the next observation after the gap.
+        let middle = (20..=280).map(|n| output(2, n)).collect::<Vec<_>>();
+        segment(root, "middle", &middle);
         segment(
             root,
             "tail",
-            &[input_output(3, 110, 25), input_output(4, 130, 35)],
+            &[input_output(3, 110, 280), input_output(4, 130, 290)],
         );
         for (day, name) in order.iter().enumerate() {
             let since = format!("2025-12-0{}", day + 1);
             run(root, &[], &["import", "--codex", name, "--since", &since]);
         }
         let report = run(root, &[], &["report"]);
-        assert_eq!(report["total"]["tokens"], 35, "{order:?}");
+        assert_eq!(report["total"]["tokens"], 260 + 30, "{order:?}");
         assert_eq!(report["conflicts"], 1);
-        assert_eq!(run(root, &[], &["verify"])["tokens"], 35);
+        assert_eq!(run(root, &[], &["verify"])["tokens"], 260 + 30);
     }
 }
 
@@ -193,6 +196,80 @@ fn delivery_order_cannot_replay_corrected_or_suppressed_intervals() {
             fs::write(&pending, saved).unwrap();
             assert_eq!(run(root, &store, &["sync"])["duplicate_receipts"], count);
             assert_eq!(run(root, &store[..8], &["verify"]), verified);
+        }
+    }
+}
+
+#[test]
+fn complementary_parent_counts_must_fit_in_the_later_total() {
+    for order in [["head", "tail"], ["tail", "head"]] {
+        for input in [50, 60] {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            segment(root, "head", &[breakdown(1, 70, 40), breakdown(2, 100, 60)]);
+            let input_only = |second, total, value| {
+                let mut row = point(second, total);
+                row["payload"]["info"]["total_token_usage"] =
+                    json!({"total_tokens":total,"input_tokens":value});
+                row
+            };
+            segment(
+                root,
+                "tail",
+                &[input_only(3, 110, input), input_only(4, 140, input + 30)],
+            );
+            run(root, &[], &["import", "--codex", order[0]]);
+            run(
+                root,
+                &[],
+                &["import", "--codex", order[1], "--since", "2026-01-01"],
+            );
+            let view = run(root, &[], &["verify"]);
+            // The previous 60 output leave at most 50 possible input.
+            assert_eq!(
+                view["tokens"],
+                if input == 50 { 60 } else { 30 },
+                "{order:?} input={input}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mixed_counter_imports_require_a_shared_increasing_field_in_every_batch() {
+    // The second and fourth intervals have flat output. A later interval
+    // with only output growth cannot establish separation from those two.
+    let rows = [(0, 0), (10, 10), (20, 10), (30, 20), (40, 20), (50, 30)];
+    for last_input in [50, 60] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let points: Vec<_> = rows
+            .into_iter()
+            .chain([(last_input, 40)])
+            .enumerate()
+            .map(|(n, (i, o))| input_output(n as u8, i, o))
+            .collect();
+        segment(root, "combined", &points);
+        let import = ["import", "--codex", "combined"];
+        run(root, &[], &import);
+        assert_eq!(run(root, &[], &import)["rows"], 0);
+        // Each separate invocation must take the database path with no
+        // in-memory proof of any earlier reservation.
+        let split = ["--profile", "separate"];
+        for (i, pair) in points.windows(2).enumerate() {
+            let name = format!("split-{i}");
+            segment(root, &name, pair);
+            let since = format!("2025-12-0{}", i + 1);
+            run(
+                root,
+                &split,
+                &["import", "--codex", &name, "--since", &since],
+            );
+        }
+        for store in [&[][..], &split[..]] {
+            let manifest = run(root, store, &["verify"]);
+            assert_eq!(manifest["tokens"], if last_input == 50 { 80 } else { 100 });
+            assert_eq!(manifest["conflicts"], u64::from(last_input == 50));
         }
     }
 }

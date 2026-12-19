@@ -1,7 +1,7 @@
 //! The same transaction and revision rules apply to local and shared stores.
 use super::*;
 use crate::tokens::Span;
-use intervals::{Check, Placement, Tail};
+use intervals::{Appends, Check, Placement, Tail};
 use sqlx::{
     Connection,
     any::AnyConnectOptions,
@@ -350,7 +350,7 @@ pub struct Writer<'a> {
     remaining: Option<i64>,
     available: &'a mut Option<i64>,
     secret: &'a Key,
-    tail: Option<Tail>,
+    appends: Appends,
 }
 impl Store {
     pub async fn writer(&mut self) -> Result<Writer<'_>> {
@@ -376,7 +376,7 @@ impl Store {
             remaining: self.available,
             available: &mut self.available,
             secret: &self.secret,
-            tail: None,
+            appends: Appends::default(),
         })
     }
 }
@@ -437,16 +437,18 @@ async fn reserve(
     scope: &str,
     id: &str,
     span: &Span,
-    tail: &mut Option<Tail>,
+    appends: &mut Appends,
 ) -> Result<bool> {
     // Only an ordered append after a single-basis tail can skip the index
     // probes. The scope lock keeps the evidence stable within this transaction.
-    if !tail
+    if !appends
+        .tail
         .as_mut()
         .is_some_and(|t| t.extend(span, Check::Admission))
     {
-        *tail = None;
-        let placement = intervals::compare(db, scope, id, span, Check::Admission).await?;
+        appends.tail = None;
+        let placement =
+            intervals::compare(db, scope, id, span, Check::Admission, Some(appends)).await?;
         if matches!(placement, Placement::Conflict) {
             return Ok(false);
         }
@@ -464,7 +466,9 @@ async fn reserve(
                     return Ok(false);
                 }
             }
-            None if matches!(placement, Placement::SingleBasis) => *tail = Some(Tail::new(span)),
+            None if matches!(placement, Placement::SingleBasis) => {
+                appends.tail = Some(Tail::new(span))
+            }
             _ => {}
         }
     }
@@ -484,6 +488,7 @@ async fn reserve(
     if guard.rows_affected() != 1 {
         return Err("guard owner mismatch".into());
     }
+    appends.inserted(span);
     Ok(true)
 }
 
@@ -533,7 +538,7 @@ impl Writer<'_> {
         }
         // A replay, enrichment or correction can change earlier evidence.
         // Carry the shortcut only between consecutive fresh observations.
-        let previous_tail = self.tail.take();
+        let previous = std::mem::take(&mut self.appends);
         let mut payload = serde_json::to_string(fact)?;
         let mut digest = fingerprint(self.secret, id, revision, &payload);
         enum Enrichment {
@@ -735,7 +740,7 @@ impl Writer<'_> {
         // A conflicting owner must leave the entire delivery unacknowledged.
         for span in fact.retained.iter().flatten() {
             if !recovery::covered(db, self.scope, id, span).await?
-                && !reserve(db, self.scope, id, span, &mut None).await?
+                && !reserve(db, self.scope, id, span, &mut Appends::default()).await?
             {
                 return Err("cannot preserve retained interval".into());
             }
@@ -801,8 +806,8 @@ impl Writer<'_> {
             && !fact.deleted
         {
             let fresh = matches!(result, Applied::New) && fact.retained.is_none();
-            let mut tail = previous_tail.filter(|_| fresh);
-            if !reserve(db, self.scope, id, span, &mut tail).await? {
+            let mut appends = if fresh { previous } else { Appends::default() };
+            if !reserve(db, self.scope, id, span, &mut appends).await? {
                 sqlx::query("UPDATE aue_events SET conflicted=1 WHERE scope=$1 AND event_id=$2")
                     .bind(self.scope)
                     .bind(id)
@@ -810,7 +815,7 @@ impl Writer<'_> {
                     .await?;
                 result = Applied::Conflict;
             } else if fresh {
-                self.tail = tail;
+                self.appends = appends;
             }
         }
         if let Some(remaining) = &mut self.remaining {
