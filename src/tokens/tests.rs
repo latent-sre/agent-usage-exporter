@@ -1,6 +1,7 @@
 //! Check the accounting rules against independently generated usage, including
 //! omissions that break a class baseline without making that class zero.
 use super::*;
+mod allocations;
 
 const TOTAL: u8 = 1;
 const INPUT: u8 = 2;

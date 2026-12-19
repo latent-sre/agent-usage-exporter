@@ -602,3 +602,33 @@ async fn interrupted_input_cannot_displace_the_live_baseline() {
     }
     assert!(!scrape.contains(r#"reason="counter_regression""#));
 }
+
+#[tokio::test]
+async fn separate_component_bounds_survive_a_live_restart() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("source");
+    let rows = sparse::separate_components();
+    fs::write(&path, rows[..4].concat()).unwrap();
+    let args = ["--codex", "source"];
+    let up = r#"ai_collector_up{agent="codex"} 1"#;
+    let first = Server::start(tmp.path(), &args);
+    first.expect(&[up]).await;
+    drop(first);
+    let server = Server::start(tmp.path(), &args);
+    server.expect(&[up]).await;
+    append(&path, &rows[4..].concat());
+    let scrape = server
+        .expect(&[r#"ai_collector_records_processed_total{agent="codex"} 3"#])
+        .await;
+    for sample in [
+        r#"ai_collector_accounting_exclusions_total{agent="codex",reason="invalid_total"} 1"#,
+        r#"ai_tokens_total{agent="codex",model="unknown",type="output_inclusive"} 30"#,
+        r#"ai_reported_tokens_total{agent="codex",model="unknown"} 10"#,
+    ] {
+        assert!(
+            scrape.lines().any(|line| line == sample),
+            "missing {sample}"
+        );
+    }
+    assert!(!scrape.contains(r#"reason="counter_regression""#));
+}

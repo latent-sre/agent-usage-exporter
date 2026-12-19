@@ -34,3 +34,17 @@ pub fn interrupted() -> [String; 9] {
         row(&json!({"total_tokens":160, "input_tokens":70, "output_tokens":60})),
     ]
 }
+
+// At total 100, input was at most 50 and output at most 20. Those two
+// bounds come from different rows. A return at 60 and 30 needs at least 120.
+pub fn separate_components() -> [String; 7] {
+    [
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"separate\"}}\n".into(),
+        row(&json!({"total_tokens":100})),
+        row(&json!({"input_tokens":50})),
+        row(&json!({"output_tokens":20})),
+        row(&json!({"total_tokens":110, "input_tokens":60, "output_tokens":30})),
+        row(&json!({"total_tokens":120, "input_tokens":50, "output_tokens":40})),
+        row(&json!({"total_tokens":130, "input_tokens":50, "output_tokens":50})),
+    ]
+}

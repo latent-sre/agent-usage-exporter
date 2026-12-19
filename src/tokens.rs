@@ -200,9 +200,11 @@ impl Baseline {
             return Err(Failure::Excluded(Exclusion::OutOfOrder));
         }
         let increment = next.difference(self.last)?;
-        let high = self.high.advance_floor(self.last, next, &increment)?;
         let mut remainders = self.remainders;
-        remainders.include(self.last, self.high);
+        // The first snapshot and older checkpoints can still need their
+        // last observation folded into the retained bounds.
+        let prior = remainders.constrain(self.last, self.high)?;
+        let high = prior.advance_floor(self.last, next, &increment)?;
         let high = remainders.constrain(next, high)?;
         let tokens = increment.classify(next.cache_write_input_tokens)?;
         *self = Self {

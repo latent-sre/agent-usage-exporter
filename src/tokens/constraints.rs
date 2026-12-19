@@ -31,6 +31,10 @@ fn subsets(
 pub(super) struct Remainders {
     uncached: u64,
     visible: u64,
+    // A lower bound on uncached input plus visible output can survive
+    // even when neither component has a positive minimum on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uncached_and_visible: Option<u64>,
     outside: [u64; 8],
 }
 
@@ -44,31 +48,159 @@ pub(crate) struct CounterFloor {
 
 impl Totals {
     pub(super) fn remainders(self) -> [Option<u64>; 10] {
-        self.minimum_remainders(self)
-    }
-
-    // A lower bound on a parent minus an observed child is a safe lower
-    // bound. Subtracting an inferred child could overstate the remainder.
-    fn minimum_remainders(self, high: Self) -> [Option<u64>; 10] {
         let remainder = |whole: Option<u64>, part: Option<u64>| whole?.checked_sub(part?);
         let mut values = [None; 10];
-        values[0] = remainder(
-            self.input_tokens.or(high.input_tokens),
-            self.cached_input_tokens,
-        );
-        values[1] = remainder(
-            self.output_tokens.or(high.output_tokens),
-            self.reasoning_output_tokens,
-        );
+        values[0] = remainder(self.input_tokens, self.cached_input_tokens);
+        values[1] = remainder(self.output_tokens, self.reasoning_output_tokens);
         let included = subsets(
             self.input_tokens,
             self.cached_input_tokens,
             self.output_tokens,
             self.reasoning_output_tokens,
         );
-        let total = self.total_tokens.or(high.total_tokens);
-        values[2..].copy_from_slice(&included.map(|n| remainder(total, n)));
+        values[2..].copy_from_slice(&included.map(|n| remainder(self.total_tokens, n)));
         values
+    }
+}
+
+// Each observed counter fixes both ends of a range for this snapshot.
+// An omitted counter keeps its minimum and can still grow. Only minima
+// survive to the next snapshot. None of these ranges identify a credit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Range {
+    min: u64,
+    max: u64,
+}
+
+impl Range {
+    // Two representable maxima always fit when added as u64.
+    const MAX: u64 = i64::MAX as u64;
+
+    fn at_least(min: u64) -> Self {
+        Self {
+            min,
+            max: Self::MAX,
+        }
+    }
+
+    fn reading(seen: Option<u64>, high: Option<u64>) -> Self {
+        Self {
+            min: high.max(seen).unwrap_or(0),
+            max: seen.map_or(Self::MAX, |n| n.min(Self::MAX)),
+        }
+    }
+
+    fn narrow(&mut self, min: u64, max: u64) -> Result<(), Failure> {
+        self.min = self.min.max(min);
+        self.max = self.max.min(max);
+        if self.min > self.max {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+
+    // Whole = left + right. To bound a missing part from below, subtract
+    // the largest possible sibling. A negative lower bound adds no evidence.
+    fn split(&mut self, left: &mut Self, right: &mut Self) -> Result<(), Failure> {
+        self.narrow(
+            left.min.checked_add(right.min).ok_or(INVALID)?,
+            left.max + right.max,
+        )?;
+        left.narrow(self.min.saturating_sub(right.max), self.max - right.min)?;
+        right.narrow(self.min.saturating_sub(left.max), self.max - left.min)
+    }
+
+    // Two pair totals can imply more than either pair alone. For example,
+    // (uncached + visible) + (uncached + other) - (visible + other)
+    // equals twice the uncached input. Tokens are integers.
+    fn overlap(&mut self, a: Self, b: Self, opposite: Self) -> Result<(), Failure> {
+        self.narrow(
+            (a.min + b.min).saturating_sub(opposite.max).div_ceil(2),
+            (a.max + b.max).checked_sub(opposite.min).ok_or(INVALID)? / 2,
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Snapshot {
+    total: Range,
+    input: Range,
+    output: Range,
+    cache: Range,
+    reasoning: Range,
+    uncached: Range,
+    visible: Range,
+    uncached_and_visible: Range,
+    outside: [Range; 8],
+}
+
+impl Snapshot {
+    // Propagate changes across the 16 ranges. A bound on one branch can
+    // tighten another branch on the next pass. Never accept an unresolved
+    // reading or do work proportional to an incoming token count.
+    fn resolve(&mut self) -> Result<(), Failure> {
+        for _ in 0..16 {
+            let before = *self;
+            self.refine()?;
+            if *self == before {
+                return Ok(());
+            }
+        }
+        Err(INVALID)
+    }
+
+    fn refine(&mut self) -> Result<(), Failure> {
+        let Self {
+            total,
+            input,
+            output,
+            cache,
+            reasoning,
+            uncached,
+            visible,
+            uncached_and_visible,
+            outside,
+        } = self;
+        // Same order as subsets(). Other is the part outside both parents.
+        let [
+            no_input,
+            no_cache,
+            no_output,
+            no_reasoning,
+            other,
+            visible_other,
+            uncached_other,
+            without_subtotals,
+        ] = outside;
+        input.split(cache, uncached)?;
+        output.split(reasoning, visible)?;
+        total.split(input, no_input)?;
+        total.split(output, no_output)?;
+        total.split(cache, no_cache)?;
+        total.split(reasoning, no_reasoning)?;
+
+        // A previous total minus input still includes output, even if the
+        // two were observed on different rows. The same applies to subtotals.
+        no_input.split(output, other)?;
+        no_input.split(reasoning, visible_other)?;
+        no_output.split(input, other)?;
+        no_output.split(cache, uncached_other)?;
+        no_cache.split(uncached, no_input)?;
+        no_cache.split(output, uncached_other)?;
+        no_cache.split(reasoning, without_subtotals)?;
+        no_reasoning.split(visible, no_output)?;
+        no_reasoning.split(input, visible_other)?;
+        no_reasoning.split(cache, without_subtotals)?;
+
+        uncached_and_visible.split(uncached, visible)?;
+        uncached_other.split(uncached, other)?;
+        visible_other.split(visible, other)?;
+        without_subtotals.split(uncached_and_visible, other)?;
+        without_subtotals.split(uncached, visible_other)?;
+        without_subtotals.split(visible, uncached_other)?;
+        uncached.overlap(*uncached_and_visible, *uncached_other, *visible_other)?;
+        visible.overlap(*uncached_and_visible, *visible_other, *uncached_other)?;
+        other.overlap(*uncached_other, *visible_other, *uncached_and_visible)
     }
 }
 
@@ -77,51 +209,38 @@ impl Remainders {
         self == &Self::default()
     }
 
-    pub(super) fn include(&mut self, last: Totals, high: Totals) {
-        let values = last.minimum_remainders(high);
-        self.uncached = self.uncached.max(values[0].unwrap_or(0));
-        self.visible = self.visible.max(values[1].unwrap_or(0));
-        for (floor, value) in self.outside.iter_mut().zip(&values[2..]) {
-            *floor = (*floor).max(value.unwrap_or(0));
-        }
-    }
+    pub(super) fn constrain(&mut self, next: Totals, mut high: Totals) -> Result<Totals, Failure> {
+        let mut bounds = Snapshot {
+            total: Range::reading(next.total_tokens, high.total_tokens),
+            input: Range::reading(next.input_tokens, high.input_tokens),
+            output: Range::reading(next.output_tokens, high.output_tokens),
+            cache: Range::reading(next.cached_input_tokens, high.cached_input_tokens),
+            reasoning: Range::reading(next.reasoning_output_tokens, high.reasoning_output_tokens),
+            uncached: Range::at_least(self.uncached),
+            visible: Range::at_least(self.visible),
+            uncached_and_visible: Range::at_least(self.uncached_and_visible.unwrap_or(0)),
+            outside: self.outside.map(Range::at_least),
+        };
 
-    // A returning child can raise a known parent's minimum even with
-    // no consecutive readings. Carry that increase across further gaps.
-    pub(super) fn constrain(self, next: Totals, mut high: Totals) -> Result<Totals, Failure> {
-        let cache = high.cached_input_tokens.unwrap_or(0);
-        let reasoning = high.reasoning_output_tokens.unwrap_or(0);
-        let input = high
-            .input_tokens
-            .unwrap_or(0)
-            .max(cache.checked_add(self.uncached).ok_or(INVALID)?);
-        let output = high
-            .output_tokens
-            .unwrap_or(0)
-            .max(reasoning.checked_add(self.visible).ok_or(INVALID)?);
-        if next.input_tokens.is_some_and(|n| n < input)
-            || next.output_tokens.is_some_and(|n| n < output)
-            || input > i64::MAX as u64
-            || output > i64::MAX as u64
-        {
-            return Err(INVALID);
+        if high.total_tokens.or(next.total_tokens).is_some() {
+            bounds.resolve()?;
+            self.outside = bounds.outside.map(|r| r.min);
+            self.uncached_and_visible = (bounds.uncached_and_visible.min
+                > bounds.uncached.min + bounds.visible.min)
+                .then_some(bounds.uncached_and_visible.min);
+        } else {
+            bounds
+                .input
+                .split(&mut bounds.cache, &mut bounds.uncached)?;
+            bounds
+                .output
+                .split(&mut bounds.reasoning, &mut bounds.visible)?;
         }
-        if let Some(n) = &mut high.input_tokens {
-            *n = input;
-        }
-        if let Some(n) = &mut high.output_tokens {
-            *n = output;
-        }
-        if let Some(total) = &mut high.total_tokens {
-            let included = subsets(Some(input), Some(cache), Some(output), Some(reasoning));
-            for (floor, used) in self.outside.into_iter().zip(included) {
-                let minimum = used.and_then(|n| n.checked_add(floor)).ok_or(INVALID)?;
-                *total = (*total).max(minimum);
-            }
-            if next.total_tokens.is_some_and(|n| n < *total) || *total > i64::MAX as u64 {
-                return Err(INVALID);
-            }
-        }
+        self.uncached = bounds.uncached.min;
+        self.visible = bounds.visible.min;
+        high.input_tokens = high.input_tokens.map(|_| bounds.input.min);
+        high.output_tokens = high.output_tokens.map(|_| bounds.output.min);
+        high.total_tokens = high.total_tokens.map(|_| bounds.total.min);
         Ok(high)
     }
 }
@@ -220,30 +339,29 @@ impl super::Span {
             .high
             .advance_floor(start, start, &super::Increment(Totals::default()))?;
         let base = floor.remainders.constrain(start, base)?;
-        floor.remainders.include(start, base);
         let next = base.advance_floor(start, end, &end.difference(start)?)?;
         floor.high = floor.remainders.constrain(end, next)?;
-        floor.remainders.include(end, floor.high);
         Ok(floor)
     }
 
     /// Test complementary counters from independently imported segments.
     /// An input-only endpoint must still leave room for all earlier output.
     pub(crate) fn fits_after(&self, prior: [Option<u64>; super::COUNTERS]) -> bool {
-        let mut floor = Remainders::default();
-        floor.include_bounds(prior);
         let fields = self.endpoints();
         [fields.map(|(a, _)| a), fields.map(|(_, b)| b)]
             .into_iter()
             .all(|values| {
                 let point = Totals::from_coordinates(values);
                 let high = Totals {
+                    total_tokens: point.total_tokens.max(prior[0]),
                     output_tokens: point.output_tokens.max(prior[1]),
                     input_tokens: point.input_tokens.max(prior[2]),
                     cached_input_tokens: point.cached_input_tokens.max(prior[3]),
                     reasoning_output_tokens: point.reasoning_output_tokens.max(prior[5]),
                     ..point
                 };
+                let mut floor = Remainders::default();
+                floor.include_bounds(prior);
                 floor.constrain(point, high).is_ok()
             })
     }

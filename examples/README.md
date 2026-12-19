@@ -34,7 +34,9 @@ The [Antigravity status line fixture](../docs/preview.md#antigravity-cli-quota) 
 
 ### Sparse Codex counters
 
-Run the file test with `--codex-gaps --alloy` using the source build after PR #41. After a total-only reading, the test offers input that would displace previously measured output. Expect one `invalid_total` exclusion, followed by a valid increase of 33. Import the same session twice while collection continues. The next duplicated append adds 80 inclusive output once. The scrape, Prometheus, Grafana and both Collector pipelines should agree with the ledger on 1,231 reported tokens, including the warm-up token and 70 unclassified tokens.
+Run the file test with `--codex-gaps --alloy` using the matching source build. After a total-only reading, the test offers input that would displace previously measured output. Expect one `invalid_total` exclusion, followed by a valid increase of 33. Import the same session twice while collection continues. The next duplicated append adds 80 inclusive output once. The scrape, Prometheus, Grafana and both Collector pipelines should agree with the ledger on 1,231 reported tokens, including the warm-up token and 70 unclassified tokens.
+
+The test then rotates to a session with [separate input and output readings](../docs/metrics.md#implemented-coverage-with-synthetic-fixtures). It waits for a second `invalid_total` exclusion before appending live output. The next two readings add 30 output tokens. Only the last ten have adjacent totals. Expect 1,261 accounted tokens, 1,241 reported tokens and zero new rows on replay.
 
 To compare the [historical checks](../docs/qualification.md#sparse-codex-accounting) offline, run `python3 examples/codex-load.py BEFORE_BINARY AFTER_BINARY`. Use two release builds with the same Rust toolchain. The script creates a fresh SQLite directory per measurement, alternates build order and checks the imported total and idle replay before reporting timings. The mixed case changes which counter advances. A comparison across different primary counters can require scanning earlier reservations.
 
