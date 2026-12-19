@@ -364,7 +364,7 @@ impl Storage {
                 FAILED
             }
         })?;
-        println!("{}", serde_json::to_string(&manifest).map_err(|_| FAILED)?);
+        crate::cli::line(serde_json::to_string(&manifest).map_err(|_| FAILED)?)?;
         Ok(())
     }
 }
@@ -419,7 +419,7 @@ impl Backup {
         if verify(&mut scratch, false).await? != expected {
             return Err("backup mismatch".into());
         }
-        println!("{}", serde_json::to_string(&expected)?);
+        crate::cli::receipt(true, serde_json::to_string(&expected)?)?;
         Ok(())
     }
 }
@@ -569,7 +569,7 @@ impl Migrate {
         let expected = manifest(&mut tx, &scope, &secret).await?;
         if !self.apply {
             tx.commit().await?;
-            println!("{}", serde_json::json!({"applied":false,"source":expected}));
+            crate::cli::line(serde_json::json!({"applied":false,"source":expected}))?;
             return Ok(());
         }
         let mut dest = self.storage.open(to_pg).await?;
@@ -625,10 +625,10 @@ impl Migrate {
         } else {
             writer.tx.rollback().await?;
         }
-        println!(
-            "{}",
-            serde_json::json!({"applied":matched,"matched":matched,"source":expected,"destination":actual})
-        );
+        crate::cli::receipt(
+            matched,
+            serde_json::json!({"applied":matched,"matched":matched,"source":expected,"destination":actual}),
+        )?;
         if !matched {
             return Err("discrepancy".into());
         }
@@ -845,10 +845,10 @@ impl Retention {
         } else {
             writer.tx.rollback().await?
         }
-        println!(
-            "{}",
-            serde_json::json!({"eligible":eligible,"held_pending":held,"applied":self.apply,"discarded_revisions":removed})
-        );
+        crate::cli::receipt(
+            self.apply,
+            serde_json::json!({"eligible":eligible,"held_pending":held,"applied":self.apply,"discarded_revisions":removed}),
+        )?;
         Ok(())
     }
 }

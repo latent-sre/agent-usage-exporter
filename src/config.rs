@@ -206,16 +206,16 @@ pub fn init(
     out.write_all(contents.as_bytes())
         .and_then(|()| out.sync_all())
         .map_err(|_| "Could not write config.")?;
-    println!("Created private configuration. Check the sources and run doctor.");
+    crate::cli::receipt(
+        true,
+        "Created private configuration. Check the sources and run doctor.",
+    )?;
     Ok(())
 }
 
 pub fn schema() -> Check<()> {
     let schema = schemars::schema_for!(Serve);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&schema).map_err(|_| "Cannot encode schema.")?
-    );
+    crate::cli::line(serde_json::to_string_pretty(&schema).map_err(|_| "Cannot encode schema.")?)?;
     Ok(())
 }
 
@@ -409,15 +409,13 @@ impl Serve {
     pub async fn doctor(self) -> Check<()> {
         let access = self.validate()?;
         let mut ok = true;
-        println!(
-            "config valid=true scrape_auth={} native_writer={}",
-            access.scrape.is_some(),
-            access.receiver.map_or("disabled", |_| self
-                .native_mapping
-                .unwrap_or_default()
-                .agent()
-                .name())
-        );
+        let native = access.receiver.map_or("disabled", |_| {
+            self.native_mapping.unwrap_or_default().agent().name()
+        });
+        crate::cli::line(format_args!(
+            "config valid=true scrape_auth={} native_writer={native}",
+            access.scrape.is_some()
+        ))?;
         let preview = crate::state::State::preview(&self.state_dir).await;
         let state = match &preview {
             Ok(Some(_)) => "private-v1",
@@ -427,7 +425,7 @@ impl Serve {
                 "unsafe-or-incompatible"
             }
         };
-        println!("state={state}");
+        crate::cli::line(format_args!("state={state}"))?;
         if let Some(dir) = &self.forecast_dir {
             let valid = preview.is_ok_and(|secret| {
                 crate::quota::forecast::Recorder::preview(
@@ -437,32 +435,41 @@ impl Serve {
                 )
                 .is_ok()
             });
-            println!("forecast compatible={valid}");
+            crate::cli::line(format_args!("forecast compatible={valid}"))?;
             ok &= valid;
         }
         for source in crate::quota::status::sources(&self) {
             let valid = source.readable();
-            println!("{} quota readable={valid}", source.agent.name());
+            crate::cli::line(format_args!(
+                "{} quota readable={valid}",
+                source.agent.name()
+            ))?;
             ok &= valid;
         }
         if let Some(db) = &self.opencode_db {
             let status = crate::opencode::inspect(db).await;
-            println!("opencode database status={status}");
+            crate::cli::line(format_args!("opencode database status={status}"))?;
             ok &= status == "supported";
         }
         for (agent, path) in self.watch.selected() {
             let check = crate::watch::inspect(agent, path);
             match check {
-                Ok(count) => println!("{} root readable=true files={count}", agent.name()),
+                Ok(count) => crate::cli::line(format_args!(
+                    "{} root readable=true files={count}",
+                    agent.name()
+                ))?,
                 Err(status) => {
-                    println!("{} root readable=false status={status}", agent.name());
+                    crate::cli::line(format_args!(
+                        "{} root readable=false status={status}",
+                        agent.name()
+                    ))?;
                     ok = false;
                 }
             }
         }
         for (agent, path, _) in self.inputs.paths() {
             let readable = reader::open(&path).is_ok();
-            println!("{} readable={readable}", agent.name());
+            crate::cli::line(format_args!("{} readable={readable}", agent.name()))?;
             ok &= readable;
         }
         for (name, port) in [("http", self.otlp_http), ("grpc", self.otlp_grpc)] {
@@ -475,7 +482,7 @@ impl Serve {
                     .await,
                     Ok(Ok(_))
                 );
-                println!("destination={name} tcp_reachable={reachable}");
+                crate::cli::line(format_args!("destination={name} tcp_reachable={reachable}"))?;
                 ok &= reachable;
             }
         }
@@ -619,11 +626,11 @@ impl Configure {
                 dir.sync_all()?;
             }
         }
-        println!(
-            "{}",
+        crate::cli::receipt(
+            self.apply,
             serde_json::json!({"agent":self.agent,"mode":"passive","action":action,
-            "applied":self.apply,"provider_settings_changed":false,"restart_required":self.apply})
-        );
+            "applied":self.apply,"provider_settings_changed":false,"restart_required":self.apply}),
+        )?;
         Ok(())
     }
 }

@@ -72,10 +72,10 @@ impl Correct {
         } else {
             w.tx.rollback().await?
         }
-        println!(
-            "{}",
-            serde_json::json!({"applied":self.apply,"revision":revision,"at":at,"deleted":fact.deleted,"before":before,"after":fact.tokens})
-        );
+        crate::cli::receipt(
+            self.apply,
+            serde_json::json!({"applied":self.apply,"revision":revision,"at":at,"deleted":fact.deleted,"before":before,"after":fact.tokens}),
+        )?;
         Ok(())
     }
 }
@@ -102,7 +102,7 @@ impl Sync {
             return Err("scope changed".into());
         }
         let result = deliver(&mut local, &mut remote, self.batch_size).await?;
-        println!("{result}");
+        crate::cli::receipt(true, result)?;
         Ok(())
     }
 }

@@ -284,7 +284,8 @@ impl Import {
         Ok(paths)
     }
     pub async fn run(self, scan: bool) -> Result<()> {
-        println!("{}", serde_json::to_string(&self.execute(scan).await?)?);
+        let summary = self.execute(scan).await?;
+        crate::cli::receipt(!scan, serde_json::to_string(&summary)?)?;
         Ok(())
     }
     async fn execute(&self, scan: bool) -> Result<Summary> {

@@ -1,10 +1,17 @@
 // Source data and exporter failures must not panic the long-running process.
 #![cfg_attr(
     not(test),
-    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::print_stdout,
+        clippy::print_stderr
+    )
 )]
 
 mod access;
+mod cli;
 mod config;
 mod dashboard;
 mod history;
@@ -160,131 +167,121 @@ async fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) if !e.use_stderr() => {
-            let _ = e.print();
-            return ExitCode::SUCCESS;
+            return match e.print() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    cli::warn(cli::Diagnostic::Write(error).into());
+                    ExitCode::FAILURE
+                }
+            };
         }
         Err(_) => {
-            eprintln!("Invalid arguments. See agent-usage-exporter --help.");
+            cli::warn("Invalid arguments. See agent-usage-exporter --help.");
             return ExitCode::FAILURE;
         }
     };
     match run(cli.command).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(reason) => {
-            eprintln!("{reason}");
+            cli::warn(reason);
             ExitCode::FAILURE
         }
     }
 }
 async fn run(command: Command) -> std::result::Result<(), &'static str> {
-    let mut args = match command {
-        Command::Forecast(args) => return args.run().map_err(|_| "Check private forecast history and observation fields."),
-        Command::Correct(args) => {
-            return args.run().await.map_err(|_| {
-                "Check event reference, current revision and correction."
-            });
-        }
-        Command::Sync(args) => {
-            return args.run().await.map_err(|_| {
-                "Sync incomplete. Check hybrid settings, schema, receipts and destination. Retry to drain pending work."
-            });
-        }
-        Command::UpgradeHistory(args) => {
-            return args.run().await.map_err(|_| "Upgrade failed. Check the existing store and both version markers.");
-        }
-        Command::Verify(args) => return args.verify().await,
-        Command::Backup(args)|Command::Restore(args) => {
-            return args.run().await.map_err(|_| {
-                "Snapshot failed. Use a private empty destination and verify source history."
-            });
-        }
-        Command::Migrate(args) => {
-            return args.run().await.map_err(|_| {
-                "Migration incomplete. Keep the original writer and compare the selected scopes before retrying."
-            });
-        }
-        Command::RetireSource(args) => {
-            return args.run().await.map_err(|_| "Check the original scope, exact source selection, complete scan and retirement preview.");
-        }
-        Command::Retention(args) => {
-            return args.run().await.map_err(|_| {
-                "Retention failed. Check scope, storage space and pending deliveries."
-            });
-        }
-        Command::Api(args) => {
-            return args.run().await.map_err(|_| {
-                "Check the private report token, scope, history and date range of 1 to 31 days."
-            });
-        }
-        Command::Openapi => {
-            print!("{}",include_str!("../docs/openapi.json"));
-            return Ok(());
-        }
-        Command::TrustDataLicense => {
-            print!("{}", include_str!("history/webpki-roots.LICENSE"));
-            return Ok(());
-        }
-        Command::Demo{directory} => {
-            return history::demo(directory).await.map_err(|_| {
-                "Demo failed. Use a new private directory with sufficient space."
-            });
-        }
-        Command::Import(args) => return args.run(false).await.map_err(
-            |_| "Import stopped. Check whole-second time bounds, source access, protected history, queue capacity, credentials and schema.",
+    use cli::finish;
+    const REPORT: &str = "Check history access, schema, time zone and interval.";
+    match command {
+        Command::Forecast(args) => finish(
+            args.run(),
+            "Check private forecast history and observation fields.",
         ),
-        Command::Scan(args) => {
-            return args
-                .run(true)
-                .await
-                .map_err(|_| "Check whole-second time bounds, source selection and access.");
-        }
-        Command::Report(args) => {
-            return args
-                .run(false)
-                .await
-                .map_err(|_| "Check history access, schema, time zone and interval.");
-        }
-        Command::Explain(args) => {
-            return args
-                .run(true)
-                .await
-                .map_err(|_| "Check history access, schema, time zone and interval.");
-        }
+        Command::Correct(args) => finish(
+            args.run().await,
+            "Check event reference, current revision and correction.",
+        ),
+        Command::Sync(args) => finish(
+            args.run().await,
+            "Sync incomplete. Check hybrid settings, schema, receipts and destination. Retry to drain pending work.",
+        ),
+        Command::UpgradeHistory(args) => finish(
+            args.run().await,
+            "Upgrade failed. Check the existing store and both version markers.",
+        ),
+        Command::Verify(args) => args.verify().await,
+        Command::Backup(args) | Command::Restore(args) => finish(
+            args.run().await,
+            "Snapshot failed. Use a private empty destination and verify source history.",
+        ),
+        Command::Migrate(args) => finish(
+            args.run().await,
+            "Migration incomplete. Keep the original writer and compare the selected scopes before retrying.",
+        ),
+        Command::RetireSource(args) => finish(
+            args.run().await,
+            "Check the original scope, exact source selection, complete scan and retirement preview.",
+        ),
+        Command::Retention(args) => finish(
+            args.run().await,
+            "Retention failed. Check scope, storage space and pending deliveries.",
+        ),
+        Command::Api(args) => finish(
+            args.run().await,
+            "Check the private report token, scope, history and date range of 1 to 31 days.",
+        ),
+        Command::Openapi => cli::text(include_str!("../docs/openapi.json")).map_err(Into::into),
+        Command::TrustDataLicense => cli::text(include_str!("history/webpki-roots.LICENSE")).map_err(Into::into),
+        Command::Demo{directory} => finish(
+            history::demo(directory).await,
+            "Demo failed. Use a new private directory with sufficient space.",
+        ),
+        Command::Import(args) => finish(
+            args.run(false).await,
+            "Import stopped. Check whole-second time bounds, source access, protected history, queue capacity, credentials and schema.",
+        ),
+        Command::Scan(args) => finish(
+            args.run(true).await,
+            "Check whole-second time bounds, source selection and access.",
+        ),
+        Command::Report(args) => finish(args.run(false).await,REPORT),
+        Command::Explain(args) => finish(args.run(true).await,REPORT),
         Command::Discover { defaults, inputs } => {
             if defaults {
-                watch::discover();
-                return Ok(());
+                return watch::discover();
             }
             let paths = inputs.paths();
             let mut ok = !paths.is_empty();
             for (agent, path, _) in paths {
                 let readable = reader::open(&path).is_ok();
-                println!("{} readable={readable}", agent.name());
+                cli::line(format_args!("{} readable={readable}", agent.name()))?;
                 ok &= readable;
             }
-            return ok
-                .then_some(())
-                .ok_or("Select readable regular files without symlinks.");
+            ok.then_some(()).ok_or("Select readable regular files without symlinks.")
         }
-        Command::Init { config, watch, inputs, opencode_db } => return config::init(&config, inputs, watch, opencode_db),
-        Command::Configure(args) => {
-            return args.run().map_err(|_| {
-                "Check source, provider mode and private config. Preserve existing rollback and concurrent edits."
-            });
-        }
-        Command::ClaudeQuota {directory} => return quota::status::capture::<quota::claude::Snapshot>(&directory,None)
+        Command::Init { config, watch, inputs, opencode_db } => config::init(&config, inputs, watch, opencode_db),
+        Command::Configure(args) => finish(
+            args.run(),
+            "Check source, provider mode and private config. Preserve existing rollback and concurrent edits.",
+        ),
+        Command::ClaudeQuota {directory} => quota::status::capture::<quota::claude::Snapshot>(&directory,None)
             .map_err(|_| "Check Claude status line input and private quota directory."),
-        Command::AgyQuota {directory} => return quota::status::capture::<quota::agy::Snapshot>(&directory,None)
+        Command::AgyQuota {directory} => quota::status::capture::<quota::agy::Snapshot>(&directory,None)
             .map_err(|_| "Check Antigravity status line input and private quota directory."),
-        Command::OpencodeQuota {directory, observed_at} => return quota::status::capture::<quota::opencode::Snapshot>(&directory,Some(&observed_at))
+        Command::OpencodeQuota {directory, observed_at} => quota::status::capture::<quota::opencode::Snapshot>(&directory,Some(&observed_at))
             .map_err(|_| "Check Go input, observation time and private directory. Valid meters may have updated."),
-        Command::ConfigSchema => return config::schema(),
-        Command::Doctor { config } => return config::load(&config)?.doctor().await,
-        Command::Serve(args) => match &args.config {
-            Some(path) => config::load(path)?,
-            None => *args,
-        },
-    };
+        Command::ConfigSchema => config::schema(),
+        Command::Doctor { config } => config::load(&config)?.doctor().await,
+        Command::Serve(args) => {
+            let settings = match &args.config {
+                Some(path) => config::load(path)?,
+                None => *args,
+            };
+            serve(settings).await
+        }
+    }
+}
+
+async fn serve(mut args: Serve) -> std::result::Result<(), &'static str> {
     let access = args.validate()?;
     let paths = std::mem::take(&mut args.inputs).paths();
     let ports = [args.receive_http, args.receive_grpc];
@@ -455,7 +452,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
         };
         let _ = axum::serve(listener, app).await;
     });
-    println!("http://{addr}/metrics");
+    cli::line(format_args!("http://{addr}/metrics"))?;
     let mut next_discovery = std::time::Instant::now();
     let mut recovering = true;
     loop {
@@ -469,8 +466,8 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             if let (Some(out), Some(quota)) = (&mut recorder, &metrics.quota)
                 && tokio::task::block_in_place(|| out.record(quota)).is_err()
             {
-                eprintln!(
-                    "Quota history stopped. Check permissions, free space and the 4 MiB limit."
+                cli::warn(
+                    "Quota history stopped. Check permissions, free space and the 4 MiB limit.",
                 );
                 recording.record(0, &[]);
                 recorder = None;

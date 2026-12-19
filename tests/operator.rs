@@ -813,3 +813,117 @@ fn copied_codex_context_cannot_assign_the_parent_route_or_identity() {
     assert_eq!(report["detail"][0]["usage"]["tokens"], 93);
     assert!(report["detail"][0]["session"].is_number());
 }
+
+fn closed_output(root: &Path, args: &[&str]) -> Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
+        .args(args)
+        .current_dir(root)
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn closed_output_reports_whether_the_change_committed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("source"),concat!(r#"{"type":"assistant","requestId":"PRIVATE","message":{"id":"PRIVATE","usage":{"output_tokens":80}}}"#,"\n")).unwrap();
+    let import = ["import", "--claude", "source"];
+    let result = closed_output(root, &import);
+    let view =
+        || serde_json::from_slice::<serde_json::Value>(&run(root, &["explain"]).stdout).unwrap();
+    let before = view();
+    assert_eq!(before["total"]["tokens"], 80);
+    let id = before["sample"][0]["event"].as_str().unwrap();
+    let proposal = [
+        "correct",
+        "--event",
+        id,
+        "--revision",
+        "1",
+        "--output",
+        "81",
+    ];
+    let preview = closed_output(root, &proposal);
+    assert_eq!(view()["total"]["tokens"], 80);
+    let mut applied = proposal.to_vec();
+    applied.push("--apply");
+    let correction = closed_output(root, &applied);
+    let after = view();
+    assert_eq!(after["total"]["tokens"], 81);
+    assert_eq!(after["sample"][0]["revision"], 2);
+    assert!(!run(root, &applied).status.success());
+    for (out, committed) in [
+        (result, true),
+        (correction, true),
+        (preview, false),
+        (closed_output(root, &["verify"]), false),
+        (closed_output(root, &["report"]), false),
+        (closed_output(root, &["openapi"]), false),
+        (closed_output(root, &["config-schema"]), false),
+        (closed_output(root, &["--help"]), false),
+        (
+            closed_output(root, &["init", "--config", "example.toml"]),
+            true,
+        ),
+    ] {
+        assert_eq!(out.status.code(), Some(1));
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(error.contains("standard output"), "{error}");
+        assert_eq!(error.contains("committed"), committed, "{error}");
+        assert!(!error.contains("panicked") && !error.contains("PRIVATE") && !error.contains(id));
+    }
+    let replay = run(root, &import);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&replay.stdout).unwrap()["accepted"],
+        0
+    );
+}
+
+#[test]
+fn report_preserves_actionable_diagnostics_without_echoing_private_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("source"), "").unwrap();
+    assert!(
+        run(root, &["import", "--claude", "source"])
+            .status
+            .success()
+    );
+    let bad_price = root.join("PRIVATE-price");
+    for (text, expected) in [
+        (None, "private price file"),
+        (Some("PRIVATE contents"), "Invalid offline price table"),
+        (Some("version=0\ncurrency='USD'\nrates=[]\n"), "version"),
+    ] {
+        if let Some(text) = text {
+            fs::write(&bad_price, text).unwrap();
+            fs::set_permissions(&bad_price, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        for action in ["report", "explain"] {
+            let out = run(root, &[action, "--prices", "PRIVATE-price"]);
+            assert_eq!(out.status.code(), Some(1));
+            let reason = String::from_utf8(out.stderr).unwrap();
+            assert!(reason.contains(expected), "{reason}");
+            assert!(!reason.contains("history access"));
+        }
+    }
+    for (flags, hint) in [
+        (vec!["--statement", "PRIVATE"], "statement"),
+        (vec!["--assignments", "PRIVATE"], "assignment"),
+        (vec!["--workloads", "--format", "csv"], "JSON"),
+        (vec!["--zone", "PRIVATE"], "time zone"),
+    ] {
+        let mut args = vec!["report"];
+        args.extend(flags);
+        let out = run(root, &args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            String::from_utf8(out.stderr).unwrap().contains(hint),
+            "{args:?}"
+        );
+    }
+}

@@ -1,4 +1,5 @@
 use super::*;
+use crate::cli::Diagnostic;
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use std::collections::BTreeMap;
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -143,9 +144,9 @@ impl Report {
 
     pub async fn run(self, explain: bool) -> Result<()> {
         if self.workloads && matches!(self.format, Format::Csv) {
-            return Err("workloads require JSON".into());
+            return Err(Diagnostic::Report("Use JSON for a workload report.").into());
         }
-        println!("{}", self.render(explain).await?);
+        crate::cli::line(self.render(explain).await?)?;
         Ok(())
     }
     fn load_statement(&self) -> Result<Option<statement::StatementTotals>> {
@@ -158,7 +159,10 @@ impl Report {
             || self.since.is_none()
             || self.until.is_none()
         {
-            return Err("statements require a fixed JSON account and date interval".into());
+            return Err(Diagnostic::Report(
+                "Use a fixed JSON account and date interval with a statement.",
+            )
+            .into());
         }
         statement::StatementTotals::load(
             path,
@@ -168,11 +172,17 @@ impl Report {
             self.since,
             self.until,
         )
+        .map_err(|_| {
+            Diagnostic::Report("Check the private statement file, format and entries.").into()
+        })
     }
     async fn render(&self, explain: bool) -> Result<String> {
         let statement = self.load_statement()?;
         if self.statement.is_some() && statement.is_none() {
-            return Err("statement mismatch".into());
+            return Err(Diagnostic::Report(
+                "Check the statement account, scope, time zone and dates.",
+            )
+            .into());
         }
         self.render_with(explain, statement).await
     }
@@ -182,15 +192,18 @@ impl Report {
         statement: Option<statement::StatementTotals>,
     ) -> Result<String> {
         if self.assignments.is_some() && !matches!(self.format, Format::Json) {
-            return Err("use JSON for assignments".into());
+            return Err(Diagnostic::Report("Use JSON with assignments.").into());
         }
         let mut breakdown = attribution::Breakdown::new(
             self.storage.account.as_deref(),
             self.assignments.as_deref(),
             self.preview_assignments.as_deref(),
-        )?;
-        let prices = crate::prices::Book::load(self.prices.as_deref())?;
-        let zone = TimeZone::get(&self.zone)?;
+        )
+        .map_err(|_| Diagnostic::Report("Check the private assignment files and account scope."))?;
+        let prices =
+            crate::prices::Book::load(self.prices.as_deref()).map_err(Diagnostic::Report)?;
+        let zone = TimeZone::get(&self.zone)
+            .map_err(|_| Diagnostic::Report("Use a recognized IANA time zone."))?;
         let today = Timestamp::now().to_zoned_datetime(zone.clone()).date();
         let (start, end) = if self.today {
             (Some(today), Some(today.tomorrow()?))
@@ -205,7 +218,7 @@ impl Report {
         let since = start.map(bound).transpose()?.unwrap_or(i64::MIN);
         let until = end.map(bound).transpose()?.unwrap_or(i64::MAX);
         if since >= until {
-            return Err("bad interval".into());
+            return Err(Diagnostic::Report("Choose a start date before the end date.").into());
         }
         let bounded = start.is_some() || end.is_some();
         let storage_scope = self.storage_scope();
@@ -317,7 +330,10 @@ impl Report {
                     _ => "all".into(),
                 };
                 if groups.len() > 50_000 {
-                    return Err("narrow the interval".into());
+                    return Err(Diagnostic::Report(
+                        "Narrow the report interval to reduce the number of groups.",
+                    )
+                    .into());
                 }
                 groups
                     .entry((day.clone(), fact.agent.name(), fact.model.name()))
@@ -592,13 +608,14 @@ impl Api {
         }
         let statement = self.report.load_statement()?;
         if self.report.statement.is_some() && statement.is_none() {
-            eprintln!("Statement omitted. Check the configured scope and date interval.");
+            crate::cli::warn("Statement omitted. Check the configured scope and date interval.");
         }
         let report = Arc::new(self.report);
         // Fail before binding for unknown accounts, invalid prices or bad zones.
         let mut store = report.storage.connect(report.fleet, false).await?;
-        TimeZone::get(&report.zone)?;
-        crate::prices::Book::load(report.prices.as_deref())?;
+        TimeZone::get(&report.zone)
+            .map_err(|_| Diagnostic::Report("Use a recognized IANA time zone."))?;
+        crate::prices::Book::load(report.prices.as_deref()).map_err(Diagnostic::Report)?;
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM aue_scopes WHERE scope=$1")
             .bind(&store.scope)
             .fetch_one(&mut store.db)
@@ -667,7 +684,10 @@ impl Api {
             app
         };
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", self.port)).await?;
-        println!("http://{}/api/v1/usage/daily", listener.local_addr()?);
+        crate::cli::line(format_args!(
+            "http://{}/api/v1/usage/daily",
+            listener.local_addr()?
+        ))?;
         axum::serve(listener, app)
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;

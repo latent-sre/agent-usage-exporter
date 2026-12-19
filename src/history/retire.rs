@@ -91,10 +91,10 @@ impl RetireSource {
             }
             writer.commit().await?;
         }
-        println!(
-            "{}",
-            serde_json::json!({"agent":agent,"effective_at":at,"examined":saved.counts.rows(),"applied":self.apply,"confirmation":(!self.apply).then_some(confirmation)})
-        );
+        crate::cli::receipt(
+            self.apply,
+            serde_json::json!({"agent":agent,"effective_at":at,"examined":saved.counts.rows(),"applied":self.apply,"confirmation":(!self.apply).then_some(confirmation)}),
+        )?;
         Ok(())
     }
 }

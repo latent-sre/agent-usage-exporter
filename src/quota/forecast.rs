@@ -568,9 +568,9 @@ impl Forecast {
             self.quota_ttl,
         )?;
         if self.pretty {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            crate::cli::line(serde_json::to_string_pretty(&report)?)?;
         } else {
-            println!("{report}");
+            crate::cli::line(report)?;
         }
         Ok(())
     }

@@ -152,9 +152,9 @@ conversation = "example"
     if summary.tokens != 33511 || summary.events != 32 {
         return Err("unexpected demo total".into());
     }
-    println!(
-        "{}",
-        json!({"synthetic":true,"days":30,"installations":2,"deliveries":delivered,"events":summary.events,"tokens":summary.tokens,"kept":directory.is_some()})
-    );
+    crate::cli::receipt(
+        directory.is_some(),
+        json!({"synthetic":true,"days":30,"installations":2,"deliveries":delivered,"events":summary.events,"tokens":summary.tokens,"kept":directory.is_some()}),
+    )?;
     Ok(())
 }
