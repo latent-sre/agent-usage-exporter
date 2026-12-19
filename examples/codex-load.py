@@ -1,4 +1,4 @@
-"""Compare two release binaries against identical disposable Codex sessions."""
+"""Compare release binaries or check one build against a SQLite read budget."""
 import argparse
 import json
 import shutil
@@ -65,7 +65,10 @@ def measure_append(command, store, trace):
     if not trace:
         return elapsed
     lines = Path(store, "calls").read_text().splitlines()
-    return int(next(line.split()[3] for line in lines if line.endswith("pread64")))
+    for line in lines:
+        if line.rstrip().endswith("pread64"):
+            return int(line.split()[3])
+    raise RuntimeError("strace did not report pread64 calls")
 
 
 def incremental(binary, steps, rounds, pattern):
@@ -98,7 +101,8 @@ def multi_source(binaries, steps, rounds, pattern):
     """Alternate two independent sessions and make an unrelated write in the same scope."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
-        stores = [root / "before", root / "after"]
+        order = list(range(len(binaries)))
+        stores = [root / f"history-{i}" for i in order]
         stores[0].mkdir()
         sources = [root / "a.jsonl", root / "b.jsonl"]
         streams = []
@@ -111,14 +115,14 @@ def multi_source(binaries, steps, rounds, pattern):
                 [binaries[0], "import", "--codex", source], cwd=stores[0])
             assert json.loads(result)["accepted"] == steps
         # Same initial history, sources, page layout and checkpoints for each build.
-        shutil.copytree(stores[0], stores[1])
-        order = [0, 1]
+        for store in stores[1:]:
+            shutil.copytree(stores[0], store)
 
         def advance(index, trace=False):
             source = sources[index]
             with source.open("a") as out:
                 out.write(next(streams[index]))
-            costs = [None, None]
+            costs = [None] * len(stores)
             for i in order:
                 costs[i] = measure_append([binaries[i], "import", "--codex", source], stores[i], trace)
             return costs
@@ -147,24 +151,51 @@ def multi_source(binaries, steps, rounds, pattern):
             idle = subprocess.check_output([binary, "import", "--codex-root", root], cwd=store)
             assert json.loads(idle)["rows"] == 0
             elapsed = statistics.median(pair[i] for pair in samples)
-            print(pattern, steps, ("before", "after")[i], "alternating median ms", round(elapsed, 2),
+            label = ("before", "after")[i] if len(binaries) == 2 else "check"
+            print(pattern, steps, label, "alternating median ms", round(elapsed, 2),
                   "pread64 same / switch / after Claude", same[i], switched[i], after_claude[i],
                   "verified", expected, flush=True)
+        return list(zip(same, switched, after_claude, strict=True))
+
+
+def check_reads(binary, rounds):
+    # A healthy append used about 50 reads in qualification. Allow for page
+    # layout and startup variation, while catching a rescan of either session.
+    limit = 256
+    failures = []
+    for pattern in ("output", "steady", "once"):
+        counts, = multi_source([binary], 4096, rounds, pattern)
+        for phase, calls in zip(("same session", "session switch", "after Claude"), counts, strict=True):
+            if not 0 < calls <= limit:
+                failures.append(f"{pattern}, {phase} used {calls} pread64 calls (expected 1–{limit})")
+    if failures:
+        raise SystemExit("\n".join(failures))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("before", type=Path)
-    parser.add_argument("after", type=Path)
+    parser.add_argument("before", type=Path, help="baseline executable or the build to check")
+    parser.add_argument("after", type=Path, nargs="?", help="second executable for comparisons")
     parser.add_argument("--rounds", type=int, default=6)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-reads", action="store_true",
+                      help="check one executable with two 4,096-increment sessions (Linux strace)")
     mode.add_argument("--multi-source", type=int, metavar="STEPS",
                       help="alternate two sessions with STEPS initial increments per session (Linux strace)")
     mode.add_argument("--incremental", action="store_true",
                       help="time single-row imports and count positional reads with Linux strace")
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("the accounting checks require Python assertions")
     if args.rounds < 1:
         parser.error("at least one round is required")
+    if args.check_reads:
+        if args.after is not None:
+            parser.error("--check-reads takes a single executable")
+        check_reads(args.before.resolve(), args.rounds)
+        raise SystemExit(0)
+    if args.after is None:
+        parser.error("comparison requires two executables")
     binaries = [args.before.resolve(), args.after.resolve()]
     if args.multi_source is not None:
         if args.multi_source < 3:

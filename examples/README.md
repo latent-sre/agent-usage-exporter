@@ -44,6 +44,12 @@ Add `--incremental` on Linux with `strace` installed to test a single append aft
 
 Use `--multi-source 4096 --rounds 8` on Linux with `strace` to alternate between two independent sessions sharing one SQLite history. Pass `--multi-source 16384` for the larger fixture. The two builds start with copies of the same ledger created by the first binary. The script prints the median alternating append time and separate `pread64` observations for the same session, a session switch and a Codex append after an unrelated 80-token Claude import. Each run verifies totals, conflicts and idle replay. Compare the [measurements](../docs/qualification.md#alternating-sqlite-sessions) on the same machine. The automated Rust tests check evidence reuse without depending on host timing.
 
+### SQLite read regression check
+
+Run `python3 examples/codex-load.py --check-reads target/release/agent-usage-exporter` on Linux with `strace` installed and Python assertions enabled. The full amd64 workflow uses the static executable. The check starts two sessions with 4,096 increments each, then tests one append to the same session, one after switching sessions and one after an unrelated Claude credit. It repeats those checks with total and output, steady input and output, and a single early change of primary counter.
+
+Each of the nine appends must make 1–256 process-wide `pread64` calls. The [qualification trial](../docs/qualification.md#sqlite-read-budget) explains the limit. A failure identifies the input pattern, the transition and the observed count. Compare both builds with `--multi-source` before changing the limit. Timings are informational. Each run also checks the expected tokens, zero conflicts and an idle replay.
+
 ### Health and freshness
 
 Compare source availability, token collection health, the last successful scan and the age of dated usage. A working reader can be quiet or lack any timestamped events. A source can also be readable while the token format fails validation. Check scrape health separately if the entire exporter disappears.

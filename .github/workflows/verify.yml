@@ -101,7 +101,7 @@ jobs:
         if: steps.scope.outputs.mode == 'full'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends musl-tools skopeo umoci postgresql
+          sudo apt-get install -y --no-install-recommends musl-tools skopeo umoci postgresql strace
 
       - name: Replay shared and hybrid accounting on an isolated PostgreSQL cluster
         if: steps.scope.outputs.mode == 'full'
@@ -110,6 +110,10 @@ jobs:
       - name: Test the static executable and build the Docker archive
         if: steps.scope.outputs.mode == 'full'
         run: ./ci/package-linux
+
+      - name: Check SQLite reads across Codex sessions and Claude imports
+        if: steps.scope.outputs.mode == 'full'
+        run: python3 examples/codex-load.py --check-reads target/x86_64-unknown-linux-musl/release/agent-usage-exporter
 
       - name: Smoke test the packaged image without networking
         if: steps.scope.outputs.mode == 'full'
