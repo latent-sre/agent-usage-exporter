@@ -13,7 +13,7 @@ use std::{
 };
 
 mod gauges;
-pub use gauges::Gauges;
+pub use gauges::{Gauges, Published};
 
 const FILE: &str = "sessions.json";
 const MAX_BYTES: u64 = 4 * 1024 * 1024;

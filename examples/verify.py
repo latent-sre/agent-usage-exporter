@@ -725,7 +725,7 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
         for i in range(2):
             values = []
             end = str(time.time_ns())
-            for kind, seconds in [("cli", 1.25), ("user", 3.5)]:
+            for kind, seconds in [("cli", 60.25), ("user", 3.5)]:
                 attrs = [dict(key=k, value=dict(stringValue=v)) for k, v in
                          [("session.id", "one"), ("type", kind)]]
                 values.append(dict(attributes=attrs, asDouble=10 + i * seconds,
@@ -734,7 +734,7 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
                           sum=dict(isMonotonic=True, aggregationTemporality=2, dataPoints=values))
             batch = dict(resourceMetrics=[dict(scopeMetrics=[dict(metrics=[metric])])])
             read(f"http://{LOCAL}:{ingest}/v1/metrics", batch)
-            check(35, "ai_active_time_seconds", {("claude", "cli"): 1.25 if i else 0, ("claude", "user"): 3.5 if i else 0},
+            check(35, "ai_active_time_seconds", {("claude", "cli"): 60.25 if i else 0, ("claude", "user"): 3.5 if i else 0},
                   ("agent", "type"))
         for panel, suffix, value in [(36, "utilization_ratio", .65), (37, "window_tokens", 100000),
                                      (38, "used_tokens", 65000), (39, "remaining_tokens", 35000)]:

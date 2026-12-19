@@ -48,7 +48,13 @@ enum Outcome {
     Invalid,
 }
 
-fn advance(streams: &mut HashMap<Key, Interval>, id: Key, next: Interval, started: u64) -> Outcome {
+fn advance(
+    streams: &mut HashMap<Key, Interval>,
+    id: Key,
+    next: Interval,
+    started: u64,
+    kind: &Kind,
+) -> Outcome {
     // A zero-duration cumulative point supplies a baseline after an unknown start.
     let reset = next.temporality == Temp::Cumulative && next.start == next.end;
     if next.start == 0
@@ -89,7 +95,12 @@ fn advance(streams: &mut HashMap<Key, Interval>, id: Key, next: Interval, starte
     };
     // Bound individual credits, not long-lived cumulative totals. A rejected
     // jump must not replace the baseline for the next valid observation.
-    if delta > u64::from(u32::MAX) {
+    let limit = match kind {
+        // Activity is tracked in nanoseconds until the final conversion to seconds.
+        Kind::Active(_) => crate::metrics::MAX_EXACT_COUNT,
+        _ => u64::from(u32::MAX),
+    };
+    if delta > limit {
         return Outcome::Invalid;
     }
     let gap = previous.is_some_and(|p| next.start > p.end);
@@ -174,7 +185,7 @@ impl Receiver {
             return Outcome::Invalid;
         };
         let end = interval.end;
-        let result = advance(&mut streams, id, interval, self.0.started);
+        let result = advance(&mut streams, id, interval, self.0.started, &kind);
         if let Outcome::Credit { value, .. } = result {
             if let Kind::Active(name) = kind {
                 self.0.active.add(

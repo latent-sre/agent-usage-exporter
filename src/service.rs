@@ -363,7 +363,10 @@ pub(crate) async fn serve(mut args: Serve) -> ServiceResult<()> {
         .map_err(|_| "Scrape port unavailable.")?;
     let addr = listener.local_addr().map_err(|_| "No listener.")?;
     let registry = Registry::new();
-    let observer = output::Observer::default();
+    let mut contexts =
+        crate::sessions::Gauges::configure(&registry, args.claude_session_dir.clone())
+            .map_err(|_| "Cannot configure context gauges.")?;
+    let observer = output::Observer::new(contexts.as_ref().map(|(_, g)| g.values.clone()));
     let sdk = outputs(&args, addr.port(), &registry, &observer)?;
     let meter = sdk.meter("agent-usage-exporter");
     let metrics = Arc::new(Metrics::new(
@@ -394,10 +397,6 @@ pub(crate) async fn serve(mut args: Serve) -> ServiceResult<()> {
     }
     let mut readers = Readers::new(&mut args, sources, native, &metrics);
     let ready = Arc::new(AtomicBool::default());
-    let mut contexts = args
-        .claude_session_dir
-        .clone()
-        .map(|dir| (dir, crate::sessions::Gauges::register(&meter)));
     let mut recording = Recording::open(&args, &state, &meter)?;
     let app = routes(registry, ready.clone(), access.scrape, &mut args);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())

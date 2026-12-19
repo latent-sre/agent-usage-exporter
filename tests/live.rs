@@ -993,13 +993,15 @@ async fn active_seconds_do_not_change_token_coverage_or_double_count_retries() {
     assert!(!send(&active(1, "cli", -1.)).await);
     assert!(send(&active(2, "cli", 10.)).await);
     assert!(send(&active(2, "user", 20.)).await);
+    assert!(send(&active(3, "cli", 15.)).await);
+    assert!(!send(&active(4, "cli", 10_000_000.)).await);
     for _ in 0..2 {
-        assert!(send(&active(3, "cli", 11.25)).await);
+        assert!(send(&active(5, "cli", 75.25)).await);
         assert!(send(&active(3, "user", 23.5)).await);
     }
     let body = server
         .expect(&[
-            r#"ai_active_time_seconds_total{agent="claude",type="cli"} 1.25"#,
+            r#"ai_active_time_seconds_total{agent="claude",type="cli"} 65.25"#,
             r#"ai_active_time_seconds_total{agent="claude",type="user"} 3.5"#,
             r#"ai_otlp_duplicate_points_total{transport="http"} 2"#,
         ])
