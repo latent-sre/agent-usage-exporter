@@ -114,7 +114,6 @@ fn replica_gaps_must_preserve_known_output_even_when_the_tail_omits_it() {
 
 #[tokio::test]
 async fn verify_rejects_previously_credited_overlap_beyond_a_gap() {
-    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     segment(
@@ -127,6 +126,70 @@ async fn verify_rejects_previously_credited_overlap_beyond_a_gap() {
         "tail",
         &[input_output(3, 110, 25), input_output(4, 130, 35)],
     );
+    check_older_projection(root, 60).await;
+}
+
+#[tokio::test]
+async fn verify_checks_older_claims_on_different_primary_counters() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    // The first segment is ordered by output. The second is ordered by
+    // total. Its 90 input cannot fit beside the known 50 output in 120.
+    segment(
+        root,
+        "head",
+        &[input_output(1, 60, 40), input_output(2, 80, 50)],
+    );
+    let partial = |second, total, input| {
+        let mut row = point(second, total);
+        row["payload"]["info"]["total_token_usage"] =
+            json!({"total_tokens":total,"input_tokens":input});
+        row
+    };
+    segment(root, "tail", &[partial(3, 120, 90), partial(4, 140, 100)]);
+    check_older_projection(root, 50).await;
+}
+
+#[test]
+fn different_pairs_can_establish_order_on_different_counters() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let partial = |second, total, input: Option<u64>, output: Option<u64>| {
+        let mut row = point(second, total);
+        row["payload"]["info"]["total_token_usage"] =
+            json!({"total_tokens":total, "input_tokens":input, "output_tokens":output});
+        row
+    };
+    // The last interval shares input with the first and output with the
+    // second. There is no increasing field available in all three.
+    segment(
+        root,
+        "input",
+        &[partial(1, 0, Some(0), None), partial(2, 10, Some(10), None)],
+    );
+    segment(
+        root,
+        "output",
+        &[
+            partial(3, 10, None, Some(0)),
+            partial(4, 20, None, Some(10)),
+        ],
+    );
+    segment(
+        root,
+        "both",
+        &[input_output(5, 10, 10), input_output(6, 20, 20)],
+    );
+    for (index, name) in ["input", "output", "both"].iter().enumerate() {
+        let since = format!("2025-12-0{}", index + 1);
+        let stats = run(root, &[], &["import", "--codex", name, "--since", &since]);
+        assert_eq!(stats["accepted"], 1, "{name}");
+    }
+    assert_eq!(run(root, &[], &["verify"])["tokens"], 40);
+}
+
+async fn check_older_projection(root: &Path, stored: u64) {
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
     run(root, &[], &["import", "--codex", "head"]);
     // Reconstruct the older ledger with two independently admitted intervals.
     // Leave every signed payload, revision and reference intact.
@@ -150,11 +213,14 @@ async fn verify_rejects_previously_credited_overlap_beyond_a_gap() {
         .await
         .unwrap();
     db.close().await.unwrap();
-    assert_eq!(run(root, &[], &["report"])["total"]["tokens"], 60);
+    assert_eq!(run(root, &[], &["report"])["total"]["tokens"], stored);
     let check = command(root, &[], &["verify"]);
-    assert!(!check.status.success(), "reused input in old ledger");
+    assert!(
+        !check.status.success(),
+        "contradictory counters in old ledger"
+    );
     assert!(String::from_utf8_lossy(&check.stderr).contains("overlapping Codex counters"));
-    assert_eq!(run(root, &[], &["report"])["total"]["tokens"], 60);
+    assert_eq!(run(root, &[], &["report"])["total"]["tokens"], stored);
 }
 
 #[test]

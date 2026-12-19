@@ -6,18 +6,20 @@ Unless dated separately, the synthetic benchmarks below ran on a Linux x86-64 VM
 
 On 2026-12-19 the [counter tests](../src/tokens/tests.rs) exercised all 21,952 triples of valid field selections across five independently omitted counters. Cache writes stayed at zero. On the earlier build a contradictory partial snapshot displaced the baseline and the [synthetic import](../tests/history/reconciliation.rs) retained 20 of 120 tokens. The corrected import retained 80 inclusive output and 40 unclassified. Two separate 30-token claims with overlapping input previously added 60. Both import orders now retain the first 30 and flag the other claim. Three separately imported segments proving 100 uncached, 20 cached, then 110 inclusive input were each compatible in pairs. Together they require at least 120 input. All six import orders now flag the last contradictory claim. All six accept exactly 120. The PostgreSQL tests also exercise all six delivery orders of an original, a correction and a suppression with lost acknowledgments.
 
+An upgrade test used the release binary from `a3ea577` to create each ledger in both arrival orders. The [verifier](../src/history/intervals/verify.rs) flagged the 60-token projection with overlapping input and a 50-token projection on different primary counters that combined 90 input and at least 50 output into 120 total. It accepted the same 50 credited tokens with a consistent total of 140. All six reports stayed unchanged.
+
 The [sparse stack check](../examples/README.md#sparse-codex-counters) matched 1,151 reported before the offline replay and 1,231 after the duplicated 80-token append. The ledger, raw scrape, Prometheus, Grafana query and decoded OTLP HTTP and gRPC outputs agreed. A separate restart from `a3ea577` recovered 1,105 Claude, 37 Codex and 531 agy tokens with zero live credit. These are synthetic results.
 
 The [paired SQLite trial](../examples/README.md#sparse-codex-counters) compared Linux amd64 release builds of `a3ea577` and the [ordered reservation checks](../src/history/intervals/append.rs) using Rust 1.100.1 on the VM described above. Each median covers six fresh processes per phase and revision, alternating build order with synthetic data and warm OS caches. Times include process startup. Each import counted 81,920 tokens for 4,096 increments or 24,000 for 1,200 increments. Idle runs read zero new rows.
 
 | Field coverage | Increments | Import before → after (ms) | Verify before → after (ms) | Idle import before → after (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Detailed | 4,096 | 1,450.0 → 678.3 | 104.0 → 105.6 | 15.9 → 10.4 |
-| Alternating input coverage | 4,096 | 1,445.3 → 685.0 | 104.3 → 103.0 | 14.2 → 6.4 |
-| Total only | 4,096 | 1,158.8 → 665.2 | 98.9 → 96.2 | 10.4 → 9.5 |
-| Mixed primary counters | 1,200 | 1,411.8 → 215.0 | 28.6 → 29.1 | 10.2 → 2.9 |
+| Detailed | 4,096 | 1,475.9 → 688.6 | 104.3 → 106.2 | 11.7 → 17.6 |
+| Alternating input coverage | 4,096 | 1,466.4 → 690.0 | 103.7 → 104.3 | 16.0 → 10.4 |
+| Total only | 4,096 | 1,167.1 → 675.4 | 96.2 → 97.2 | 11.4 → 10.1 |
+| Mixed primary counters | 1,200 | 1,451.4 → 219.8 | 29.6 → 34.4 | 11.2 → 2.8 |
 
-The writer reuses ordered evidence only within the transaction holding the account lock. It can skip a backward scan for an ordered total-only append. Returning fields can require another lookup. Mixed streams require a shared increasing counter and compatible bounds. Incomparable, out-of-order and disputed intervals still need database checks. These local measurements do not establish PostgreSQL or remote performance.
+The writer reuses ordered evidence only within the transaction holding the account lock. It can skip a backward scan for an ordered total-only append. Returning fields can require another lookup. Mixed streams require a shared increasing counter and compatible bounds. Verification spends an additional 4.8 ms on the mixed fixture to compare active intervals across counters. The short idle timings vary in both directions. Incomparable, out-of-order and disputed intervals still need database checks. These local measurements do not establish PostgreSQL or remote performance.
 
 ## Native cumulative input after RC3 preparation
 

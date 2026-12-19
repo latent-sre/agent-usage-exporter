@@ -39,7 +39,7 @@ impl Earlier {
         }
     }
 
-    fn precedes(&self, next: &Span) -> bool {
+    pub(super) fn precedes(&self, next: &Span) -> bool {
         ranges(next).any(|(basis, _, _)| self.common.get(basis as usize) == Some(&true))
             && next.fits_after(self.highest)
             && self
@@ -114,8 +114,12 @@ impl Tail {
         }
     }
 
+    pub(in crate::history) fn same_session(&self, span: &Span) -> bool {
+        self.session == span.session
+    }
+
     pub(in crate::history) fn same_series(&self, span: &Span) -> bool {
-        self.session == span.session && self.basis == span.basis
+        self.same_session(span) && self.basis == span.basis
     }
 
     pub(super) fn before(span: &Span) -> Self {

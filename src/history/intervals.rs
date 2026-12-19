@@ -1,9 +1,11 @@
 //! Compare copies that use different primary cumulative fields.
 use super::{AnyConnection, Fact, Result, hex};
 mod append;
+mod verify;
 use crate::tokens::Span;
 pub(super) use append::{Appends, Tail};
 use tokio_stream::StreamExt;
+pub(super) use verify::{consistent_bases, selects};
 
 fn coordinates(span: &Span) -> impl Iterator<Item = (i64, i64, i64)> + '_ {
     std::iter::once((span.basis, span.start, span.end)).chain(span.comparable.iter().copied())
@@ -23,26 +25,33 @@ fn reservation<'a>(fact: &'a Fact, span: &Span, bounds: (i64, i64, i64)) -> Opti
         })
 }
 
-// Disjoint endpoints on a shared field establish separation. Without
-// comparable evidence we cannot safely credit a second copy.
-fn overlaps(a: &Span, b: &Span) -> bool {
+enum First {
+    Left,
+    Right,
+}
+
+// Disjoint endpoints on a shared field establish order only if every
+// other known counter, including each residual, respects that order.
+fn first(a: &Span, b: &Span) -> Option<First> {
     for (basis, start, end) in ranges(a) {
         if let Some((_, lo, hi)) = ranges(b).find(|r| r.0 == basis) {
-            if start < hi && lo < end {
-                return true;
-            }
-            // This shared range orders the two observations. Every other
-            // known counter, including each residual, must respect that order.
-            let (earlier, later) = if end <= lo { (a, b) } else { (b, a) };
+            let (first, earlier, later) = if end <= lo {
+                (First::Left, a, b)
+            } else if hi <= start {
+                (First::Right, b, a)
+            } else {
+                return None;
+            };
             let old = earlier.bounds();
-            return !later.fits_after(old.map(|(a, b)| b.or(a)))
-                || old
+            let consistent = later.fits_after(old.map(|(a, b)| b.or(a)))
+                && old
                     .into_iter()
                     .zip(later.bounds())
-                    .any(|((lo, hi), (start, end))| exceeds(hi.or(lo), start.or(end)));
+                    .all(|((lo, hi), (start, end))| !exceeds(hi.or(lo), start.or(end)));
+            return consistent.then_some(first);
         }
     }
-    true
+    None
 }
 
 // Admission honors every prior reservation. When verifying two existing
@@ -108,7 +117,7 @@ pub(super) async fn compare(
         // A guard from an older revision may lack comparable coordinates.
         // Its primary coordinates remain authoritative for this interval.
         if let Some(prior) = prior {
-            if overlaps(span, prior) {
+            if first(span, prior).is_none() {
                 return Ok(None);
             }
             if let Some(summary) = &mut earlier {

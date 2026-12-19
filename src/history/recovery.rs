@@ -148,12 +148,10 @@ async fn verify_spans(
             // a wider reservation. Older ledgers can double-count a secondary
             // field while every primary range and fingerprint remains valid.
             if credited
-                && let Some(span) = current.span.as_ref().filter(|span| {
-                    session == hex(span.session)
-                        && basis == span.basis
-                        && end >= span.end
-                        && start <= span.start
-                })
+                && let Some(span) = current
+                    .span
+                    .as_ref()
+                    .filter(|span| intervals::selects(span, &session, basis, start, end))
             {
                 active += 1;
                 if let Some(prior) = tail.as_mut().filter(|p| p.same_series(span)) {
@@ -161,6 +159,11 @@ async fn verify_spans(
                         return Err(CounterConflict.into());
                     }
                 } else {
+                    if tail.as_ref().is_some_and(|t| t.same_session(span))
+                        && !intervals::consistent_bases(tx, scope, &session, basis).await?
+                    {
+                        return Err(CounterConflict.into());
+                    }
                     tail = Some(intervals::Tail::new(span));
                 }
             }
