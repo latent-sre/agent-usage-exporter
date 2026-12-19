@@ -129,6 +129,13 @@ pub(crate) struct Prefix {
     pub endpoint: Option<Key>,
 }
 
+// Keep one status per source row. A rejected slot fails its row, while
+// a newer eligible observation can restore health in the very same read.
+struct QuotaRow {
+    readings: std::result::Result<Vec<quota::Reading>, &'static str>,
+    historical: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Batch {
     pub(crate) inherited: u64,
@@ -147,10 +154,9 @@ pub(crate) struct Batch {
     pub(crate) new_session: bool,
     pub(crate) activity: Vec<(Activity, Key, bool)>,
     pub(crate) version: Option<String>,
-    pub(crate) quotas: Vec<(quota::Reading, bool)>,
+    quotas: Vec<QuotaRow>,
     pub(crate) new_generation: bool,
     pub(crate) unread: bool,
-    quota_invalid: Vec<(&'static str, bool)>,
     pub(crate) token_seen: bool,
     pub(crate) baselines: u64,
     pub(crate) prefixes: Vec<Prefix>,
@@ -419,13 +425,10 @@ impl Source {
                         && crate::provider::observed(line).is_some_and(|stamp| stamp > self.started)
             };
             if quota_enabled && self.agent == Agent::Codex && quota::present(line, &c.context) {
-                let historical = self.watched.is_some() && prefix;
-                match quota::decode(line) {
-                    Ok(readings) => batch
-                        .quotas
-                        .extend(readings.into_iter().map(|r| (r, historical))),
-                    Err(reason) => batch.quota_invalid.push((reason, historical)),
-                }
+                batch.quotas.push(QuotaRow {
+                    readings: quota::decode(line),
+                    historical: self.watched.is_some() && prefix,
+                });
             }
             match c
                 .context
@@ -491,6 +494,56 @@ impl Source {
         let caught_up = c.offset == m.len()
             || (!batch.new_session && len <= LIMIT && batch.rows < BATCH as u64);
         Ok((c, batch, caught_up))
+    }
+
+    fn publish_quota(&mut self, metrics: &Metrics, rows: Vec<QuotaRow>) {
+        let Some(quota) = &metrics.quota else { return };
+        let mut check = None;
+        let mut observed = false;
+        for QuotaRow {
+            readings,
+            historical,
+        } in rows
+        {
+            let mut valid = None;
+            match readings {
+                Err(reason) => {
+                    metrics.quota_rejected(self.agent, reason);
+                    valid = Some(false);
+                }
+                Ok(values) => {
+                    for reading in values {
+                        let update = if self.watched.is_some() {
+                            self.quota_order.update(quota, reading, historical)
+                        } else {
+                            quota.update(reading, false)
+                        };
+                        match update {
+                            quota::Update::Accepted => {
+                                observed = true;
+                                valid.get_or_insert(true);
+                            }
+                            quota::Update::Ignored => {}
+                            quota::Update::Rejected => {
+                                metrics.quota_rejected(self.agent, "out_of_order");
+                                valid = Some(false);
+                            }
+                        }
+                    }
+                }
+            }
+            // Prefixes discovered after startup can refresh readings, but
+            // they cannot break or repair the last live validation.
+            if !historical || self.watched == Some(Watch::Initial) {
+                check = valid.or(check);
+            }
+        }
+        if let Some(valid) = check {
+            metrics.quota_check(valid);
+        }
+        if observed {
+            metrics.supported(self.agent, "quota");
+        }
     }
 
     pub async fn poll(
@@ -630,45 +683,7 @@ impl Source {
         if let Some(version) = batch.version {
             metrics.version(self.agent, &version)
         }
-        if let Some(quota) = &metrics.quota {
-            // Bootstrap health during the initial scan. Prefixes discovered
-            // later can refresh values, but only appends can change health.
-            let checks_health =
-                |historical: bool| !historical || self.watched == Some(Watch::Initial);
-            let mut observed = false;
-            let mut check = None;
-            for (reading, historical) in batch.quotas {
-                let update = if self.watched.is_some() {
-                    self.quota_order.update(quota, reading, historical)
-                } else {
-                    quota.update(reading, false)
-                };
-                match update {
-                    quota::Update::Accepted => {
-                        observed = true;
-                        if checks_health(historical) {
-                            check = Some(true);
-                        }
-                    }
-                    quota::Update::Ignored => {}
-                    quota::Update::Rejected => {
-                        batch.quota_invalid.push(("out_of_order", historical))
-                    }
-                }
-            }
-            for &(reason, historical) in &batch.quota_invalid {
-                metrics.quota_rejected(self.agent, reason);
-                if checks_health(historical) {
-                    check = Some(false);
-                }
-            }
-            if let Some(valid) = check {
-                metrics.quota_check(valid);
-            }
-            if observed {
-                metrics.supported(self.agent, "quota");
-            }
-        }
+        self.publish_quota(metrics, batch.quotas);
         metrics.scan(
             self.agent,
             batch.rows,

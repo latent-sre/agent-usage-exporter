@@ -83,39 +83,8 @@ impl Sample {
         u128::from(self.at) * NANOS_PER_SECOND + u128::from(self.subsec_ns)
     }
 
-    fn reset_limit(&self) -> Option<u64> {
-        let matches = |(bucket, window, duration): (&str, &str, u64)| {
-            (self.bucket == bucket && self.window == window).then_some(duration)
-        };
-        match self.agent {
-            Agent::Agy => super::agy::SLOTS.into_iter().find_map(matches),
-            Agent::Claude => super::claude::SLOTS.into_iter().find_map(matches),
-            Agent::Codex => {
-                let bucket = self.bucket.as_str();
-                if !super::CODEX_BUCKETS.contains(&bucket)
-                    && !super::SPARK_BUCKETS.contains(&bucket)
-                {
-                    return None;
-                }
-                super::CODEX_WINDOWS
-                    .into_iter()
-                    .find_map(|(minutes, name)| {
-                        (self.window == name).then_some(u64::from(minutes) * 60)
-                    })
-            }
-            // Permit replay of normalized Go recordings even in builds
-            // without the Go adapter. Monthly has a ceiling, no fixed length.
-            Agent::Opencode => [
-                ("go_rolling", "five_hour", 5 * HOUR),
-                ("go_weekly", "weekly", 168 * HOUR),
-                ("go_monthly", "monthly", 31 * 24 * HOUR),
-            ]
-            .into_iter()
-            .find_map(matches),
-        }
-    }
     fn valid(&self) -> bool {
-        let Some(max) = self.reset_limit() else {
+        let Some(max) = reset_limit(self.agent, &self.bucket, &self.window) else {
             return false;
         };
         u128::from(self.subsec_ns) < NANOS_PER_SECOND
@@ -609,22 +578,59 @@ impl Forecast {
 fn committed(text: &str) -> (&str, &str) {
     text.split_at(text.rfind('\n').map_or(0, |i| i + 1))
 }
+fn reset_limit(agent: Agent, bucket: &str, window: &str) -> Option<u64> {
+    let matches = |(slot, period, duration): (&str, &str, u64)| {
+        (slot == bucket && period == window).then_some(duration)
+    };
+    match agent {
+        Agent::Agy => super::agy::SLOTS.into_iter().find_map(matches),
+        Agent::Claude => super::claude::SLOTS.into_iter().find_map(matches),
+        Agent::Codex => {
+            if !super::CODEX_BUCKETS.contains(&bucket) && !super::SPARK_BUCKETS.contains(&bucket) {
+                return None;
+            }
+            super::CODEX_WINDOWS
+                .into_iter()
+                .find_map(|(minutes, name)| (window == name).then_some(u64::from(minutes) * 60))
+        }
+        // Permit replay of normalized Go recordings even in builds
+        // without the Go adapter. Monthly has a ceiling, no fixed length.
+        Agent::Opencode => [
+            ("go_rolling", "five_hour", 5 * HOUR),
+            ("go_weekly", "weekly", 168 * HOUR),
+            ("go_monthly", "monthly", 31 * 24 * HOUR),
+        ]
+        .into_iter()
+        .find_map(matches),
+    }
+}
+
+// On a malformed row accept only an unambiguous top-level timestamp
+// for replay filtering. An unreadable or repeated field cannot prove
+// the damage happened after the cutoff.
+#[derive(Deserialize)]
+struct Timestamp {
+    at: u64,
+}
+
+// Recover only a unique, supported meter from a malformed observation.
+// Deserializing into a map would silently choose the last duplicate key.
+#[derive(Deserialize)]
+struct MeterId {
+    agent: Agent,
+    bucket: String,
+    window: String,
+}
+
 pub fn report(directory: &Path, as_of: u64, ttl: u64) -> Result<Value> {
     let text = access::private_text(&directory.join(HISTORY_FILE), MAX_HISTORY_BYTES)?;
     let mut groups = BTreeMap::new();
     let (prefix, tail) = committed(&text);
-    // On a malformed row accept only an unambiguous top-level timestamp
-    // for replay filtering. An unreadable or repeated field cannot prove
-    // the damage happened after the cutoff.
-    #[derive(Deserialize)]
-    struct Timestamp {
-        at: u64,
-    }
     let mut invalid = 0u64;
     for line in prefix.lines() {
         let row = match serde_json::from_str::<Sample>(line) {
             Ok(row) if row.at > as_of => continue,
-            Ok(row) if row.valid() && row.at <= i64::MAX as u64 => row,
+            Ok(row) if row.valid() && i64::try_from(row.at).is_ok() => row,
             Err(_) if serde_json::from_str::<Timestamp>(line).is_ok_and(|r| r.at > as_of) => {
                 continue;
             }
@@ -632,14 +638,10 @@ pub fn report(directory: &Path, as_of: u64, ttl: u64) -> Result<Value> {
                 invalid += 1;
                 // Do not bridge a damaged record. Preserve other meters
                 // when the affected slot is identifiable.
-                if let Ok(value) = serde_json::from_str::<Value>(line)
-                    && let (Some(agent), Some(bucket), Some(window)) = (
-                        value["agent"].as_str(),
-                        value["bucket"].as_str(),
-                        value["window"].as_str(),
-                    )
+                if let Ok(id) = serde_json::from_str::<MeterId>(line)
+                    && reset_limit(id.agent, &id.bucket, &id.window).is_some()
                 {
-                    groups.remove(&(agent.to_owned(), bucket.to_owned(), window.to_owned()));
+                    groups.remove(&(id.agent.name(), id.bucket, id.window));
                 } else {
                     groups.clear();
                 }
@@ -647,11 +649,7 @@ pub fn report(directory: &Path, as_of: u64, ttl: u64) -> Result<Value> {
             }
         };
         groups
-            .entry((
-                row.agent.name().to_owned(),
-                row.bucket.clone(),
-                row.window.clone(),
-            ))
+            .entry((row.agent.name(), row.bucket.clone(), row.window.clone()))
             .or_insert_with(Vec::new)
             .push(row);
     }

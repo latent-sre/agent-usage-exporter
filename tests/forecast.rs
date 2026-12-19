@@ -1,12 +1,17 @@
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 fn forecast(root: &Path, rows: &[Value], at: u64) -> Value {
+    use std::fmt::Write;
+    let mut text = String::new();
+    for row in rows {
+        writeln!(text, "{row}").unwrap();
+    }
+    forecast_text(root, &text, at)
+}
+
+fn forecast_text(root: &Path, text: &str, at: u64) -> Value {
     let path = root.join("observations.jsonl");
-    fs::write(
-        &path,
-        rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
-    )
-    .unwrap();
+    fs::write(&path, text).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
         .current_dir(root)
@@ -785,5 +790,66 @@ fn forecast_rejects_overlapping_helper_directories_before_creation() {
                 "separate forecast",
             );
         }
+    }
+}
+
+#[test]
+fn damaged_meter_identity_never_depends_on_duplicate_field_order() {
+    use std::fmt::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut prefix = String::new();
+    let mut suffix = String::new();
+    for bucket in ["primary", "secondary"] {
+        for at in [1000, 1300, 1600] {
+            let mut point = sample(at, 10_000, 0.8);
+            point["bucket"] = json!(bucket);
+            let target = if at == 1600 { &mut suffix } else { &mut prefix };
+            writeln!(target, "{point}").unwrap();
+        }
+    }
+    for (fields, intact) in [
+        (
+            r#""agent":"codex","bucket":"primary","window":"weekly""#,
+            true,
+        ),
+        (
+            r#""agent":"codex","bucket":"primary","bucket":"secondary","window":"weekly""#,
+            false,
+        ),
+        (
+            r#""agent":"codex","bucket":"secondary","bucket":"primary","window":"weekly""#,
+            false,
+        ),
+        (
+            r#""agent":"claude","agent":"codex","bucket":"primary","window":"weekly""#,
+            false,
+        ),
+        (
+            r#""agent":"codex","bucket":"primary","window":"daily","window":"weekly""#,
+            false,
+        ),
+        (r#""agent":"codex","bucket":"","window":"weekly""#, false),
+        (
+            r#""agent":"codex","bucket":"primary","window":"monthly""#,
+            false,
+        ),
+    ] {
+        let damaged = format!(r#"{{{fields},"at":1450,"reset":10000,"remaining":"PRIVATE"}}"#);
+        let text = format!("{prefix}{damaged}\n{suffix}");
+        let report = forecast_text(tmp.path(), &text, 1600);
+        assert_eq!(report["invalid_rows"], 1);
+        let meters = report["meters"].as_array().unwrap();
+        assert_eq!(meters.len(), 2);
+        for meter in meters {
+            let eligible = intact && meter["bucket"] == "secondary";
+            assert_eq!(meter["projection"].is_object(), eligible, "{fields}");
+            if !eligible {
+                assert_eq!(meter["withheld"], "sparse");
+            }
+        }
+        assert_eq!(
+            forecast_text(tmp.path(), &text, 1300),
+            forecast_text(tmp.path(), &prefix, 1300)
+        );
     }
 }

@@ -2241,3 +2241,51 @@ async fn codex_routes_distinguish_absent_unknown_and_conflicting_headers() {
         custom.expect(&[&sample("unknown", 10)]).await;
     }
 }
+
+#[tokio::test]
+async fn quota_health_follows_the_last_eligible_row_across_poll_boundaries() {
+    for split in [false, true] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("session");
+        fs::write(&path, "").unwrap();
+        let server = Server::start(dir.path(), &["--codex", "session", "--codex-quota"]);
+        server
+            .expect(&[r#"ai_collector_up{agent="codex"} 1"#])
+            .await;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let up = r#"ai_collector_feature_up{agent="codex",feature="quota"} 1"#;
+        let down = r#"ai_collector_feature_up{agent="codex",feature="quota"} 0"#;
+        let rejected =
+            r#"ai_collector_quota_rejections_total{agent="codex",reason="unknown_bucket"} 1"#;
+        let regression =
+            r#"ai_collector_quota_rejections_total{agent="codex",reason="out_of_order"} 2"#;
+        let line = |offset, pool, used| limits(now - offset, pool, used, 5, now + 1600);
+        append(&path, &line(10, "codex", 30));
+        server.expect(&[up]).await;
+        let bad = line(9, "PRIVATE", 50);
+        let good = line(8, "codex", 24);
+        if split {
+            append(&path, &bad);
+            server.expect(&[rejected, down]).await;
+            append(&path, &good);
+        } else {
+            append(&path, &(bad + &good));
+        }
+        let first=server.expect(&[rejected,r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.76"#]).await;
+        assert!(first.contains(up), "split {split}");
+        append(&path, &(line(11, "codex", 30) + &line(7, "codex", 20)));
+        server.expect(&[up,regression,r#"ai_quota_remaining_ratio{agent="codex",bucket="primary",scope="local",window="weekly"} 0.8"#]).await;
+        // Reversing the rows leaves the final check down. An exact repeat
+        // is neutral and cannot repair a failed validation.
+        append(
+            &path,
+            &(line(6, "codex", 10) + &line(5, "PRIVATE", 10) + &line(6, "codex", 10)),
+        );
+        server
+            .expect(&[
+                down,
+                r#"ai_collector_quota_rejections_total{agent="codex",reason="unknown_bucket"} 2"#,
+            ])
+            .await;
+    }
+}
