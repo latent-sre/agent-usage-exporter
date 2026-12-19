@@ -537,6 +537,145 @@ fn interrupted_input_preserves_evidence_after_reopening_the_ledger() {
     assert_eq!(run(root, &[], &["verify"])["tokens"], 60);
 }
 
+#[test]
+fn separate_component_bounds_preserve_the_last_good_checkpoint() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let rows = sparse::separate_components();
+    let mut file = fs::File::create(root.join("source")).unwrap();
+    let cmd = ["import", "--codex", "source"];
+    file.write_all(rows[..4].concat().as_bytes()).unwrap();
+    assert_eq!(run(root, &[], &cmd)["accepted"], 0);
+    file.write_all(rows[4..].concat().as_bytes()).unwrap();
+    let result = run(root, &[], &cmd);
+    assert_eq!(result["ambiguous"], 1);
+    assert_eq!(result["accepted"], 2);
+    assert_eq!(run(root, &[], &cmd)["rows"], 0);
+    let report = run(root, &[], &["report"]);
+    assert_eq!(report["coverage"], "partial");
+    assert_eq!(report["total"]["tokens"], 30);
+    assert_eq!(run(root, &[], &["verify"])["tokens"], 30);
+}
+
+type Windows = [[Value; 2]; 3];
+
+fn separated_windows(valid: bool) -> [(&'static str, Windows); 3] {
+    let all = |at, total, input, output| {
+        partial(
+            at,
+            json!({"total_tokens":total, "input_tokens":input, "output_tokens":output}),
+        )
+    };
+    let total = if valid { 120 } else { 119 };
+    let input = if valid { 55 } else { 54 };
+    let cache = u64::from(!valid);
+    // At 100, the two components together accounted for at most 70.
+    let separate = [
+        [
+            partial(1, json!({"total_tokens":90, "input_tokens":40})),
+            partial(2, json!({"total_tokens":100, "input_tokens":50})),
+        ],
+        [total_output(3, 100, 20), total_output(4, 110, 25)],
+        [all(5, total, 60, 30), all(6, total + 10, 60, 40)],
+    ];
+    // At the same total of 100, all 50 input tokens were uncached.
+    // The first interval uses output, the rest use total.
+    let reads = |at, total, output| {
+        partial(
+            at,
+            json!({
+                "total_tokens":total, "input_tokens":input, "output_tokens":output, "cached_input_tokens":5
+            }),
+        )
+    };
+    let mixed = [
+        [
+            partial(1, json!({"output_tokens":0, "cached_input_tokens":0})),
+            partial(
+                2,
+                json!({"output_tokens":10, "total_tokens":100, "cached_input_tokens":0}),
+            ),
+        ],
+        [all(3, 100, 50, 10), all(4, 110, 50, 20)],
+        [reads(5, 120, 20), reads(6, 130, 30)],
+    ];
+    // The first 10 were neither cached nor reasoning. At 20 the split
+    // uses the entire total, so at least 10 uncached or visible remain.
+    let initial = |at, total| {
+        partial(
+            at,
+            json!({
+                "total_tokens":total, "cached_input_tokens":0, "reasoning_output_tokens":0
+            }),
+        )
+    };
+    let joint = |at, total| {
+        partial(
+            at,
+            json!({
+                "total_tokens":total, "input_tokens":10, "output_tokens":10,
+                "cached_input_tokens":cache, "reasoning_output_tokens":10
+            }),
+        )
+    };
+    let combined = [
+        [initial(1, 0), initial(2, 10)],
+        [partial(3, json!({"total_tokens":10})), all(4, 20, 10, 10)],
+        [joint(5, 30), joint(6, 40)],
+    ];
+    [
+        ("separate", separate),
+        ("mixed", mixed),
+        ("combined", combined),
+    ]
+}
+
+#[tokio::test]
+async fn separate_component_bounds_constrain_every_window_order_and_old_ledger() {
+    let names = ["head", "middle", "tail"];
+    for valid in [false, true] {
+        for (case, windows) in separated_windows(valid) {
+            let setup = || {
+                let tmp = tempdir().unwrap();
+                for (name, pair) in names.into_iter().zip(&windows) {
+                    segment(tmp.path(), name, pair);
+                }
+                tmp
+            };
+            for order in permutations(names) {
+                let tmp = setup();
+                let root = tmp.path();
+                for name in order {
+                    import_window(root, name);
+                }
+                let r = run(root, &[], &["report"]);
+                assert_eq!(
+                    r["coverage"],
+                    if valid { "selected_inputs" } else { "partial" },
+                    "{case}, {order:?}"
+                );
+                let verified = run(root, &[], &["verify"]);
+                assert_eq!(
+                    verified["tokens"],
+                    if valid { 30 } else { 20 },
+                    "{case}, {order:?}"
+                );
+                assert_eq!(
+                    verified["conflicts"],
+                    u64::from(!valid),
+                    "{case}, {order:?}"
+                );
+            }
+            if !valid {
+                let tmp = setup();
+                import_window(tmp.path(), "head");
+                import_window(tmp.path(), "middle");
+                admit_legacy_tail(tmp.path(), 30).await;
+            }
+        }
+    }
+}
+
 fn interrupted_segments(root: &Path, mixed: bool, valid: bool) {
     if mixed {
         segment(root, "head", &total_head());

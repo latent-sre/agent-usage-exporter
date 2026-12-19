@@ -112,7 +112,7 @@ impl Appends {
     // Bind cached evidence to this scope and to the validation rules that
     // produced it. A stale format or damaged shortcut forces a fresh scan.
     fn digest(secret: &Key, payload: &str) -> String {
-        hex(key(secret, &[b"ordered-append-v2", payload.as_bytes()]))
+        hex(key(secret, &[b"ordered-append-v3", payload.as_bytes()]))
     }
 
     pub(in crate::history) async fn load(

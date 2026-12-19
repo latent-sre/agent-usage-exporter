@@ -102,6 +102,8 @@ A missing counter interrupts classification but does not erase earlier evidence.
 
 A lower bound on a total can also constrain later readings. Suppose the total is 100 with 20 output. The next observation has 50 input and 20 output. At least 30 tokens were outside those two classes. Even if the next row shows only output, a later observation with 80 input and 40 output needs a total of at least 150. A total of 140 fails validation. A later valid observation still uses the last accepted baseline. These minimums never create token credit.
 
+The same rule applies when input and output appear on separate rows. After a total of 100, an input reading of 50 and then an output reading of 20 establish that at least 30 tokens were outside those classes. A row with 60 input, 30 output and a total of 110 falls short by ten. The reader records one `invalid_total` exclusion and keeps the output baseline of 20. Cache reads and reasoning also have to fit together. A missing field can constrain subsequent readings without becoming a measurement.
+
 #### First Codex response
 
 Normally the first snapshot sets a baseline. A new paginated root or a verified thread spawn can instead establish zero at the session header. [Codex accumulates each response](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/protocol.rs#L2677-L2699) and records the same response in `last_token_usage`. The [reader](../src/provider.rs) uses that equality only as evidence of the first interval.

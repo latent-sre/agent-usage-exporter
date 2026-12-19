@@ -560,20 +560,17 @@ async fn sparse_counter_rejection_preserves_the_live_baseline_after_restart() {
     let server = Server::start(dir.path(), &args);
     server.expect(&[up]).await;
     append(&path, &rows[3..].concat());
-    let scrape = server
-        .expect(&[r#"ai_collector_records_processed_total{agent="codex"} 3"#])
+    // The reader publishes the row count before exclusions and usage.
+    // Wait for the same scrape to include every expected sample.
+    server
+        .expect(&[
+            r#"ai_collector_records_processed_total{agent="codex"} 3"#,
+            r#"ai_collector_accounting_exclusions_total{agent="codex",reason="invalid_total"} 1"#,
+            r#"ai_unclassified_tokens_total{agent="codex",model="unknown"} 30"#,
+            r#"ai_reported_tokens_total{agent="codex",model="unknown"} 110"#,
+            r#"ai_tokens_total{agent="codex",model="unknown",type="output_inclusive"} 80"#,
+        ])
         .await;
-    for sample in [
-        r#"ai_collector_accounting_exclusions_total{agent="codex",reason="invalid_total"} 1"#,
-        r#"ai_unclassified_tokens_total{agent="codex",model="unknown"} 30"#,
-        r#"ai_reported_tokens_total{agent="codex",model="unknown"} 110"#,
-        r#"ai_tokens_total{agent="codex",model="unknown",type="output_inclusive"} 80"#,
-    ] {
-        assert!(
-            scrape.lines().any(|line| line == sample),
-            "missing {sample}"
-        );
-    }
 }
 
 #[tokio::test]
@@ -588,17 +585,37 @@ async fn interrupted_input_cannot_displace_the_live_baseline() {
         .await;
     append(&path, &rows[2..].concat());
     let scrape = server
-        .expect(&[r#"ai_collector_records_processed_total{agent="codex"} 9"#])
+        .expect(&[
+            r#"ai_collector_records_processed_total{agent="codex"} 9"#,
+            r#"ai_collector_accounting_exclusions_total{agent="codex",reason="invalid_total"} 1"#,
+            r#"ai_tokens_total{agent="codex",model="unknown",type="input_inclusive"} 20"#,
+            r#"ai_tokens_total{agent="codex",model="unknown",type="output_inclusive"} 40"#,
+        ])
         .await;
-    for line in [
-        r#"ai_collector_accounting_exclusions_total{agent="codex",reason="invalid_total"} 1"#,
-        r#"ai_tokens_total{agent="codex",model="unknown",type="input_inclusive"} 20"#,
-        r#"ai_tokens_total{agent="codex",model="unknown",type="output_inclusive"} 40"#,
-    ] {
-        assert!(
-            scrape.lines().any(|actual| actual == line),
-            "missing {line}"
-        );
-    }
+    assert!(!scrape.contains(r#"reason="counter_regression""#));
+}
+
+#[tokio::test]
+async fn separate_component_bounds_survive_a_live_restart() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("source");
+    let rows = sparse::separate_components();
+    fs::write(&path, rows[..4].concat()).unwrap();
+    let args = ["--codex", "source"];
+    let up = r#"ai_collector_up{agent="codex"} 1"#;
+    let first = Server::start(tmp.path(), &args);
+    first.expect(&[up]).await;
+    drop(first);
+    let server = Server::start(tmp.path(), &args);
+    server.expect(&[up]).await;
+    append(&path, &rows[4..].concat());
+    let scrape = server
+        .expect(&[
+            r#"ai_collector_records_processed_total{agent="codex"} 3"#,
+            r#"ai_collector_accounting_exclusions_total{agent="codex",reason="invalid_total"} 1"#,
+            r#"ai_tokens_total{agent="codex",model="unknown",type="output_inclusive"} 30"#,
+            r#"ai_reported_tokens_total{agent="codex",model="unknown"} 10"#,
+        ])
+        .await;
     assert!(!scrape.contains(r#"reason="counter_regression""#));
 }

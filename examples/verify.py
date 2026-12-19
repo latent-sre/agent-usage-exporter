@@ -827,6 +827,33 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
         assert ledger("import", "--codex", "codex")["accepted"] == 1
         assert ledger("verify")["tokens"] == 1231
         print("Verified Codex +80 after sparse recovery and replay, 1,231 reported.", flush=True)
+
+        # Input and output arrive separately. At total 100 they account for
+        # at most 70. Rotate to a new session, then wait for the rejected
+        # 110 before appending live usage beyond the replacement baseline.
+        replacement = work / "new-session"
+        with replacement.open("w") as out:
+            for row in [dict(type="session_meta", payload=dict(id="separate")),
+                        dict(type="turn_context", payload=dict(model="gpt-5")),
+                        codex(total_tokens=100), codex(input_tokens=50), codex(output_tokens=20),
+                        codex(total_tokens=110, input_tokens=60, output_tokens=30)]:
+                print(json.dumps(row), file=out)
+        replacement.replace(sources[1])
+        check(21, "ai_collector_accounting_exclusions",
+              {("codex", "counter_regression"): 1, ("codex", "invalid_total"): 2}, by_reason)
+        assert ledger("import", "--codex", "codex")["ambiguous"] == 1
+        assert ledger("verify")["tokens"] == 1231
+        with sources[1].open("a") as out:
+            for output in (40, 50):
+                print(json.dumps(codex(total_tokens=80 + output, input_tokens=50,
+                                       output_tokens=output)), file=out)
+        # Output advanced by 30. Only the final 10 have an adjacent total.
+        totals(1241, 70, live=True)
+        assert ledger("import", "--codex", "codex")["accepted"] == 2
+        assert ledger("import", "--codex", "codex")["rows"] == 0
+        assert ledger("verify")["tokens"] == 1261
+        usage([400, 600, 25, 80, 400, 600, 51, 30, 0, 110], live=True)
+        print("Verified Codex +30 output, +10 reported and zero replay rows.", flush=True)
     def coverage(value):
         check(None, "ai_input_breakdown_complete", {("claude",): value}, ("agent",), gauge=True)
 
@@ -861,7 +888,7 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
     check(None, "ai_exporter_snapshot_points", sizes, ("destination",), gauge=True)
     amount = "1080" if codex_native else "1117 (37 unclassified)"
     if args.codex_gaps:
-        amount = "1230 (70 unclassified)"
+        amount = "1260 (70 unclassified)"
     print(f"Verified Claude +1105, Codex +{amount}, agy +{agy_total}", ui + "/d/agent-live", flush=True)
     if args.recovery:
         # Exercise the actual restart path. Reuse the collectors, dashboard,

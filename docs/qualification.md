@@ -17,6 +17,14 @@ The [incremental trial](../examples/README.md#sparse-codex-counters) compared th
 
 The [OpenCode trial](../examples/README.md#opencode-and-codex) with `--stale-step` checked the raw scrape, Prometheus through Alloy, Grafana and decoded OTLP HTTP and gRPC. A stale completion contributed zero while the equal-time control contributed 1,080. Repairing the same row in place added 1,080 once. Alongside Codex's 80, the dashboard and replayed histories agreed on 2,240 tokens. Restart recovered 1,080 with zero live usage before a fresh step added another 1,080.
 
+## Separate Codex components
+
+On 2026-12-19 the [allocation test](../src/tokens/tests/allocations.rs) exposed a contradiction at `06da531`. Run `cargo test --locked sparse_histories_agree` to reproduce the check. It distributes up to three tokens among uncached input, cached input, visible output, reasoning and an additional reported amount. It tries each partial reading from one shortest history for each of 909 reachable sets of allocations. When the total is missing, a larger allocation might be valid, so the test skips rejections that the bound alone cannot establish. A separate local run with a five-token limit covered 16,961 sets. These are bounded synthetic checks.
+
+The [restart fixture](../tests/common/sparse.rs) originally counted ten of 30 output tokens. The revised [monitoring test](../examples/README.md#sparse-codex-counters) retained all 30 and measured a reported delta of ten on the final pair. Raw Prometheus, Prometheus via Alloy, Grafana and decoded OTLP HTTP and gRPC agreed. Replaying the same history read zero rows.
+
+The [three-window trials](../tests/history/reconciliation.rs) covered separately observed parents, a switch from output to total and a joint limit on cache reads and reasoning. The old build accepted all 54 inconsistent orders across SQLite, direct PostgreSQL and hybrid delivery. The revised build flagged all 54 and accepted all 54 consistent controls. Verification on 36 SQLite ledgers created by the old binary rejected 18 contradictory histories, accepted 18 controls and left the files byte-identical.
+
 ## Interrupted counter and report checks
 
 On 2026-12-19, a synthetic Codex session with one extra output-only row let an impossible total displace the reader baseline at `597835e`. The next three valid readings were rejected and the result was 40 tokens. With the updated checks the [same input](../tests/common/sparse.rs) produced 20 input and 40 output, matching the control without the impossible row. A single `invalid_total` rejection explains partial coverage. Raw Prometheus samples, Prometheus via Alloy, Grafana and decoded OTLP HTTP and gRPC agreed. History replay added zero live usage.
