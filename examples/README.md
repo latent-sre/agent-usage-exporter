@@ -98,7 +98,7 @@ On an isolated Linux host, run `python3 examples/reader-load.py /path/to/before 
 
 The [invented table](prices.toml) is for the synthetic Claude model. The expected estimate is USD 0.00225 across 400 input, 600 cache reads, 25 cache writes and 80 output. The harness checks each component and the other agents' unpriced usage at all five destinations. The cache panel divides Claude cache reads by classified input including reads and writes. The [coverage gauge](../docs/metrics.md#token-consumption) gates the ratio. With a complete input breakdown the example shows 600 / 1,025 (58.5%). Zero denominators and independent native Claude streams show Unknown. In automated file mode the final check appends one request without a cache creation count and verifies that the ratio disappears even though all three token series still exist. The interactive `--hold` run leaves the example totals intact.
 
-The harness loads [advisory rules](alerts.yml) for reader failure, missing quota freshness and dropped pushes. Test the firing and recovery cases with `promtool test rules examples/alerts-test.yml`. A silent provider with a readable input is healthy. A provider without any quota observation has unknown support and does not trigger the stale quota alert. Monitor the scrape target separately if the exporter itself can disappear. The example has no notification receivers.
+The harness loads [advisory rules](alerts.yml) for reader failure, missing quota freshness, dropped pushes and [usage notifications](#usage-notifications). Test the firing and recovery cases with `promtool test rules examples/alerts-test.yml`. A silent provider with a readable input is healthy. A provider without any quota observation has unknown support and does not trigger the stale quota alert. Monitor the scrape target separately if the exporter itself can disappear. The example has no notification receivers.
 
 ## Try the synthetic month
 
@@ -131,3 +131,19 @@ python3 examples/check-demo.py "$DEMO_DIR"
 Open [the local Grafana dashboard](http://127.0.0.1:3000/d/agent-live). The verification script appends a synthetic row twice and checks Claude output going from zero to 80. Grafana permits anonymous viewing in this disposable example. Only Grafana is published on the host loopback interface. Prometheus and the exporter share its network namespace. Never mount actual session roots. The optional `--profile postgres` adds a dedicated ephemeral PostgreSQL server without TCP, using local trust on a volume shared with the exporter. Keep the volume private to the lab. No automatic synchronization runs.
 
 Use `docker compose -f examples/compose/compose.yaml --profile postgres down -v` when finished with the disposable containers and their volumes. The private bind-mounted fixture directory remains on the host. Use a new one for each run.
+
+### Usage notifications
+
+The [Prometheus rules](alerts.yml) use local defaults for evaluation. Tune these examples to the workload before enabling delivery.
+
+| Alert | Default condition |
+| --- | --- |
+| AgentQuotaLow | A fresh, enabled meter stays below 15% for two minutes. Real zero counts. Stale and disabled values cannot trigger this rule. |
+| AgentEstimatedCostHigh | Priced usage increases by over USD 5 during the past hour for two minutes. Unpriced usage is absent. For actual spending use the [statement budget check](../docs/financial.md#statement-budget-alerts). |
+| AgentUnusualConsumption | The five-minute rate stays above 50 tokens/s and three times a positive preceding one-hour baseline for three minutes. At least one baseline series needs 30 samples. |
+
+Cost and rate alerts group by job, instance and agent. The rate adds classified and unclassified counters only. Never add provider subsets, reported totals or recovered history. The preceding hour ends five minutes ago. A cold start or sparse history can delay detection. Use one authoritative scrape per exporter. Scrape aliasing and long gaps can distort rates.
+
+Run `promtool check rules examples/alerts.yml`, `promtool test rules examples/alerts-test.yml` and `amtool check-config examples/alertmanager.yml`. The existing demo has no notification receivers. For opt-in delivery, merge only the desired child route, interval and receiver from the [Alertmanager example](alertmanager.yml) into a private test configuration. Keep existing routes. Configure Prometheus to use that Alertmanager. The example assumes a trusted webhook listening on its loopback port 19193. It groups alerts by source and window, waits 15 seconds, repeats after an hour, mutes 22:00–07:00 Chicago time and sends resolutions. Labels can identify machines. Do not forward private reports. Remove the added route and rules to roll back. Alerts never terminate a job or switch accounts.
+
+Prometheus 3.17.0 passed synthetic threshold, warmup, firing and recovery checks. With Alertmanager 0.35.1, an isolated loopback receiver got one firing and one resolution for each alert despite duplicate inputs. That delivery trial shortened grouping delays to one second and disabled quiet hours. No external destination was contacted. See [Prometheus alerting rules](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/) and [Alertmanager routing](https://prometheus.io/docs/alerting/latest/configuration/).

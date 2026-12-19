@@ -119,3 +119,20 @@ The [JSON contract](openapi.json) lists the values of `financial.comparison_gaps
 | `deleted_usage` | Review suppressed usage inside the period. |
 | `incomplete_statement` | Supply charges, subscriptions and credits, including explicit zeroes where known. |
 | `unpriced_interval` | Check for a consistent price throughout the usage interval, even when it falls entirely inside the statement. |
+
+## Statement budget alerts
+
+Add `--budget-nano-usd 20000000000` to the fixed-interval [statement report](#check-a-closed-period-locally) to check a USD 20 budget. The optional `financial.over_budget` field is true only when observed net charges exceed the limit, false at or below the limit, and null for an open period or missing charges, subscriptions or credits. Payments never increase usage cost. Unpriced tokens can prevent a price comparison without invalidating the observed statement.
+
+For a local notification, filter a successful JSON report before handing it to any recipient. This example prints only the decision.
+
+```bash
+set -o pipefail
+agent-usage-exporter report --account demo --since 2026-03-01 --until 2026-04-01 \
+  --statement bill.toml --budget-nano-usd 20000000000 |
+  jq -r 'if .financial.over_budget == null then "Unknown statement budget"
+         elif .financial.over_budget then "Statement budget exceeded"
+         else "Within statement budget" end'
+```
+
+For earlier warnings, see the [live estimate and usage alerts](../examples/README.md#usage-notifications).

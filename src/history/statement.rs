@@ -108,6 +108,7 @@ impl StatementTotals {
         secret: &super::Key,
         estimate: &mut Option<u64>,
         evidence: &Evidence,
+        budget: Option<i64>,
     ) -> Result<Value> {
         let net = self.net()?;
         let mut gaps = evidence.gaps();
@@ -161,7 +162,7 @@ impl StatementTotals {
             }
         }
         let fingerprint = super::hex(super::key(secret, &[b"statement-file", &self.digest]));
-        Ok(json!({"currency":"USD","source":"operator_statement",
+        let mut result = json!({"currency":"USD","source":"operator_statement",
             "statement_version":self.version,"statement_fingerprint":fingerprint,
             "statement_provenance":"observed","value_provenance":"estimated",
             "comparison_provenance":"calculated","cash_savings_established":false,
@@ -178,7 +179,13 @@ impl StatementTotals {
             "credits_nano_usd":self.credits,"payments_nano_usd":self.payments,
             "net_nano_usd":net,"estimate_minus_net_nano_usd":difference,
             "uncertain_intervals":boundary.count,"comparison_gaps":gaps,
-            "difference_min_nano_usd":range.map(|v|v.0),"difference_max_nano_usd":range.map(|v|v.1)}))
+            "difference_min_nano_usd":range.map(|v|v.0),"difference_max_nano_usd":range.map(|v|v.1)});
+        if let Some(limit) = budget {
+            // The observed bill is independent of token pricing and payment timing.
+            let exceeded = net.filter(|_| evidence.period_ended).map(|n| n > limit);
+            result["over_budget"] = json!(exceeded);
+        }
+        Ok(result)
     }
 }
 

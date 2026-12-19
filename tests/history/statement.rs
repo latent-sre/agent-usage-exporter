@@ -911,3 +911,38 @@ fn correcting_a_disputed_claude_quantity_does_not_resolve_the_date() {
         assert_eq!(output["at"], 1_772_323_203);
     }
 }
+
+#[test]
+fn budget_uses_closed_net_statement_and_preserves_unknown() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup(root);
+    let check = |limit: &str| {
+        run(
+            root,
+            &[SCOPE, PERIOD].concat(),
+            &["report", "--budget-nano-usd", limit],
+        )["financial"]
+            .clone()
+    };
+    assert!(report(root).get("over_budget").is_none());
+    assert_eq!(check("20000000000")["over_budget"], false);
+    assert_eq!(check("19999999999")["over_budget"], true);
+    private(
+        root,
+        "bill",
+        &BILL.replace("credit\",nano_usd=0", "credit\",nano_usd=21000000000"),
+    );
+    assert_eq!(check("0")["over_budget"], false);
+    private(
+        root,
+        "bill",
+        &BILL.replace(",{id=\"credit\",kind=\"credit\",nano_usd=0}", ""),
+    );
+    assert_eq!(check("1").get("over_budget"), Some(&Value::Null));
+    assert!(
+        !command(root, SCOPE, &["report", "--budget-nano-usd", "1"])
+            .status
+            .success()
+    );
+}

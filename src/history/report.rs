@@ -48,6 +48,9 @@ pub struct Report {
     /// Owner-only USD statement for the same configured account and calendar interval.
     #[arg(long)]
     statement: Option<PathBuf>,
+    /// Flag a closed statement whose net charges exceed this many billionths of a USD.
+    #[arg(long, requires = "statement", value_parser = clap::value_parser!(i64).range(0..))]
+    budget_nano_usd: Option<i64>,
     #[arg(long, requires = "postgres_file")]
     fleet: bool,
 }
@@ -322,6 +325,7 @@ impl Report {
                     &store.secret,
                     &mut view.usage.total.estimated_nano_usd,
                     &evidence,
+                    self.budget_nano_usd,
                 )
             })
             .transpose()?;
