@@ -100,6 +100,8 @@ A Codex `total_tokens` delta independently increments `ai_reported_tokens_total`
 
 A missing counter interrupts classification but does not erase earlier evidence. For example, after 60 input and 40 output tokens, a total-only update of 110 provides ten unclassified tokens. A reading of 100 input and 120 total cannot leave room for the earlier 40 output. It increments `invalid_total` and leaves the accepted baseline at 110. The next valid reading of 140 adds 30 unclassified tokens. Subsequent comparable output can again earn output credit. An absent parent must also cover measured growth while it was missing. The [stack check](../examples/README.md#sparse-codex-counters) exercises this rule through both export paths.
 
+A lower bound on a total can also constrain later readings. Suppose the total is 100 with 20 output. The next observation has 50 input and 20 output. At least 30 tokens were outside those two classes. Even if the next row shows only output, a later observation with 80 input and 40 output needs a total of at least 150. A total of 140 fails validation. A later valid observation still uses the last accepted baseline. These minimums never create token credit.
+
 #### First Codex response
 
 Normally the first snapshot sets a baseline. A new paginated root or a verified thread spawn can instead establish zero at the session header. [Codex accumulates each response](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/protocol.rs#L2677-L2699) and records the same response in `last_token_usage`. The [reader](../src/provider.rs) uses that equality only as evidence of the first interval.

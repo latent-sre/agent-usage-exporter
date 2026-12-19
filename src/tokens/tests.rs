@@ -169,3 +169,52 @@ fn large_totals_accept_only_representable_increments() {
     assert_eq!(credit(&mut baseline, point(max)), Some(1));
     assert!(point(max + 1).validate().is_err());
 }
+
+#[test]
+fn only_observed_children_can_be_subtracted_from_a_parent_floor() {
+    let mut baseline = Baseline::new(reading(1, ALL), None);
+    // A second total gives no evidence of where the extra 17 went. It
+    // would be wrong to subtract the old input and freeze a new residual.
+    assert_eq!(credit(&mut baseline, reading(2, TOTAL)), Some(17));
+    let restored = Totals {
+        input_tokens: Some(27),
+        cached_input_tokens: Some(20),
+        total_tokens: Some(34),
+        ..reading(1, ALL)
+    };
+    assert_eq!(credit(&mut baseline, restored), Some(0));
+}
+
+#[test]
+fn hidden_output_constrains_nonconsecutive_reasoning_readings() {
+    let output = |o| Totals {
+        output_tokens: Some(o),
+        ..Totals::default()
+    };
+    let reasoning = |n| Totals {
+        input_tokens: Some(5),
+        reasoning_output_tokens: Some(n),
+        ..Totals::default()
+    };
+    let mut baseline = Baseline::new(output(100), None);
+    // At least 80 visible output tokens. Reasoning appears, disappears
+    // and then increases by 30 without a directly measurable increment.
+    assert_eq!(credit(&mut baseline, reasoning(20)), Some(0));
+    assert_eq!(
+        credit(
+            &mut baseline,
+            Totals {
+                input_tokens: Some(5),
+                ..Totals::default()
+            }
+        ),
+        Some(0)
+    );
+    assert_eq!(credit(&mut baseline, reasoning(50)), Some(0));
+    let saved = serde_json::to_vec(&baseline).unwrap();
+    let mut reopened = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(credit(&mut reopened, output(129)), None);
+    assert_eq!(serde_json::to_vec(&reopened).unwrap(), saved);
+    assert_eq!(credit(&mut reopened, output(130)), Some(0));
+    assert_eq!(credit(&mut reopened, output(140)), Some(10));
+}
