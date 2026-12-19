@@ -100,7 +100,7 @@ pub struct Import {
     storage: Storage,
     #[command(flatten)]
     inputs: Inputs,
-    /// Read a snapshot of the selected OpenCode session database.
+    /// Read a snapshot of the selected `OpenCode` session database.
     #[arg(long)]
     opencode_db: Option<PathBuf>,
     /// Attribute observations from this UTC date or whole-second RFC 3339 instant.
@@ -179,7 +179,7 @@ enum ScanState {
     Complete,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct Checkpoint {
     #[serde(default)]
     scan_started: Option<i64>,
@@ -262,6 +262,242 @@ impl InputReader {
     }
 }
 
+struct Attribution {
+    project: Option<String>,
+    task: Option<String>,
+}
+
+impl Attribution {
+    fn new(import: &Import, secret: &Key) -> Self {
+        let alias = |label: &[u8], value: Option<&str>| {
+            value.map(|s| hex(key(secret, &[label, s.as_bytes()])))
+        };
+        Self {
+            project: alias(b"project", import.project.as_deref()),
+            task: alias(b"task", import.task.as_deref()),
+        }
+    }
+}
+
+impl Checkpoint {
+    async fn load(store: Option<&mut store::Store>, id: &str) -> Result<Self> {
+        let Some(db) = store else {
+            return Ok(Self::default());
+        };
+        let saved: Option<String> =
+            sqlx::query_scalar("SELECT checkpoint FROM aue_sources WHERE scope=$1 AND source=$2")
+                .bind(&db.scope)
+                .bind(id)
+                .fetch_optional(&mut db.db)
+                .await?;
+        let Some(saved) = saved else {
+            return Ok(Self::default());
+        };
+        let mut checkpoint: Self = serde_json::from_str(&saved)?;
+        if checkpoint.unsettled.is_none() && checkpoint.counts.unfinished != 0 {
+            checkpoint.unsettled = Some(Unsettled {
+                incomplete: true,
+                ..Unsettled::default()
+            });
+        }
+        Ok(checkpoint)
+    }
+
+    fn settle(&mut self, batch: &reader::Batch) {
+        // A missing source row is not evidence of settlement. Only
+        // an identified completion or a matching ledger credit can
+        // resolve an earlier observation. Never retain raw IDs.
+        if !batch.pending_messages.is_empty() {
+            let pending = self.unsettled.get_or_insert_with(Unsettled::default);
+            for (id, at) in &batch.pending_messages {
+                let step = (hex(*id), *at);
+                if pending.steps.len() + pending.ids.len() < 512 {
+                    pending.steps.insert(step);
+                } else if !pending.steps.contains(&step) {
+                    pending.incomplete = true;
+                }
+            }
+        }
+        if let Some(pending) = &mut self.unsettled {
+            for (id, created) in &batch.completed_steps {
+                pending.steps.remove(&(hex(*id), *created));
+            }
+        }
+    }
+
+    /// Count the complete page before selecting the account's eligible events.
+    fn observe(
+        &mut self,
+        agent: Agent,
+        batch: &mut reader::Batch,
+        summary: &mut Summary,
+        done: bool,
+    ) -> Result<u64> {
+        self.settle(batch);
+        let invalid = batch.invalid + batch.huge;
+        let mut ambiguous: u64 = batch.exclusions.values().sum();
+        let baselines = batch.baselines;
+        summary.rows += batch.rows;
+        summary.ambiguous += ambiguous;
+        summary.invalid += invalid;
+        summary.baselines += baselines;
+        summary.repeats += batch.duplicates;
+        let ignored = batch.rows.saturating_sub(
+            batch.usage.len() as u64 + ambiguous + invalid + baselines + batch.duplicates,
+        );
+        let non_usage = ignored
+            .checked_sub(batch.inherited)
+            .and_then(|n| n.checked_sub(batch.unfinished))
+            .ok_or("inconsistent exclusion counts")?;
+        summary.ignored += non_usage;
+        summary.inherited += batch.inherited;
+        summary.unfinished += batch.unfinished;
+        self.counts.inherited += batch.inherited;
+        self.counts.unfinished += batch.unfinished;
+        self.counts.non_usage += non_usage;
+        self.counts.invalid_schema += batch.invalid;
+        self.counts.oversize += batch.huge;
+        self.counts.ambiguous_identity_or_total += ambiguous;
+        self.counts.initial_snapshot += batch.baselines;
+        if let Some((start, end)) = self.scan_bounds {
+            let before = batch.usage.len();
+            batch.usage.retain(|(u, _)| {
+                u.time.is_some_and(|t| {
+                    let first = match agent {
+                        Agent::Codex | Agent::Opencode => u.interval_start,
+                        _ => Some(t),
+                    };
+                    if first.is_some_and(|a| a <= t && (t < start || a >= end)) {
+                        self.bounded_exclusions += 1;
+                    }
+                    (start..end).contains(&t)
+                        && (agent != Agent::Codex
+                            || u.interval_start.is_some_and(|a| a >= start && a <= t))
+                })
+            });
+            let held = (before - batch.usage.len()) as u64;
+            summary.outside_window += held;
+            self.counts.outside_attribution_window += held;
+            ambiguous += held;
+        }
+        // Persist a tail even if this pass saw no complete rows.
+        // Replacement or truncation cannot prove that an earlier
+        // pending JSONL observation was consumed by the new file.
+        self.scan = if self.scan == ScanState::Lost
+            || (self.scan == ScanState::Unread
+                && agent != Agent::Opencode
+                && (batch.new_generation || (batch.rows == 0 && done && !batch.unread)))
+        {
+            ScanState::Lost
+        } else if !done || batch.unread {
+            ScanState::Unread
+        } else {
+            ScanState::Complete
+        };
+        Ok(ambiguous)
+    }
+
+    async fn credit(
+        &mut self,
+        writer: &mut store::Writer<'_>,
+        agent: Agent,
+        batch: &mut reader::Batch,
+        attribution: &Attribution,
+        summary: &mut Summary,
+        mut ambiguous: u64,
+    ) -> Result<(u64, u64)> {
+        let mut repeats = batch.duplicates;
+        for (u, _) in batch.usage.drain(..) {
+            // Earlier files can split or combine intervals already
+            // credited from another copy. Keep the original intact.
+            if let Some(span) = u.span.as_deref().filter(|s| s.recovered) {
+                match intervals::coverage(&mut writer.tx, writer.scope, span, &u.tokens).await? {
+                    intervals::Coverage::Compare => {}
+                    intervals::Coverage::Reserved => {
+                        repeats += 1;
+                        summary.repeats += 1;
+                        continue;
+                    }
+                    intervals::Coverage::Conflict => {
+                        summary.conflicts += 1;
+                        self.counts.conflicting_evidence += 1;
+                        ambiguous += 1;
+                        continue;
+                    }
+                }
+            }
+            let fact = Fact {
+                agent,
+                model: u.model,
+                provider: u.provider,
+                at: u.time,
+                interval_start: u.interval_start,
+                opencode_created_ms: batch.completed_steps.get(&u.id).copied(),
+                tokens: u.tokens,
+                parser: 1,
+                route_basis: None,
+                project: attribution.project.clone(),
+                task: attribution.task.clone(),
+                deleted: false,
+                span: u.span.map(|s| *s),
+                workload: u.workload,
+                retained: None,
+            };
+            match writer.apply(&hex(u.id), 1, &fact).await? {
+                Applied::New => {
+                    summary.accepted += 1;
+                    self.counts.accepted += 1;
+                }
+                Applied::Conflict => {
+                    summary.conflicts += 1;
+                    self.counts.conflicting_evidence += 1;
+                }
+                _ => {
+                    repeats += 1;
+                    summary.repeats += 1;
+                }
+            }
+        }
+        self.counts.duplicate_or_superseded += repeats;
+        // Normal files have one session. Bound rotations and
+        // leave older or excess baselines explicitly unverified.
+        self.prefixes.extend(
+            batch
+                .prefixes
+                .drain(..)
+                .take(16usize.saturating_sub(self.prefixes.len())),
+        );
+        Ok((ambiguous, repeats))
+    }
+
+    async fn save(
+        &self,
+        mut writer: store::Writer<'_>,
+        id: &str,
+        batch: &reader::Batch,
+        ambiguous: u64,
+        repeats: u64,
+    ) -> Result<()> {
+        let encoded = serde_json::to_string(self)?;
+        sqlx::query("INSERT INTO aue_sources VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+            ON CONFLICT(scope,source) DO UPDATE SET checkpoint=excluded.checkpoint,
+            scanned=aue_sources.scanned+excluded.scanned,invalid=aue_sources.invalid+excluded.invalid,
+            ambiguous=aue_sources.ambiguous+excluded.ambiguous,repeats=aue_sources.repeats+excluded.repeats,
+            baselines=aue_sources.baselines+excluded.baselines,updated=excluded.updated")
+        .bind(writer.scope)
+        .bind(id)
+        .bind(encoded)
+        .bind(i64::try_from(batch.rows)?)
+        .bind(i64::try_from(batch.invalid + batch.huge)?)
+        .bind(i64::try_from(ambiguous)?)
+        .bind(i64::try_from(repeats)?)
+        .bind(i64::try_from(batch.baselines)?)
+        .bind(i64::try_from(crate::now())?)
+        .execute(&mut *writer.tx).await?;
+        writer.commit().await
+    }
+}
+
 impl Import {
     fn paths(&self) -> Result<Paths> {
         let mut paths = self.inputs.clone().paths();
@@ -271,7 +507,7 @@ impl Import {
             (Agent::Codex, &self.codex_root),
         ] {
             for root in roots {
-                walk(agent, root, 0, &mut paths, &mut remaining)?
+                walk(agent, root, 0, &mut paths, &mut remaining)?;
             }
         }
         if let Some(path) = &self.opencode_db {
@@ -300,13 +536,7 @@ impl Import {
         let mut ephemeral = [0; 32];
         getrandom::fill(&mut ephemeral).map_err(|_| "random")?;
         let secret = store.as_ref().map_or(ephemeral, |s| s.secret);
-        let alias = |label: &[u8], value: &Option<String>| {
-            value
-                .as_ref()
-                .map(|s| hex(key(&secret, &[label, s.as_bytes()])))
-        };
-        let project = alias(b"project", &self.project);
-        let task = alias(b"task", &self.task);
+        let attribution = Attribution::new(self, &secret);
         // Capture before opening a snapshot, never at the end of a long pass.
         let scan_started = Some(i64::try_from(crate::now())?);
         for (agent, path, scope) in paths {
@@ -324,34 +554,12 @@ impl Import {
                 &self.storage.profile,
                 &source.id(),
             ));
-            let mut scan_state = ScanState::Unknown;
-            let mut bounded_exclusions = 0u64;
-            let mut counts = Exclusions::default();
-            let mut prefixes = Vec::new();
-            let mut unsettled = None;
-            if let Some(db) = &mut store {
-                let cursor: Option<String> = sqlx::query_scalar(
-                    "SELECT checkpoint FROM aue_sources WHERE scope=$1 AND source=$2",
-                )
-                .bind(&db.scope)
-                .bind(&id)
-                .fetch_optional(&mut db.db)
-                .await?;
-                if let Some(c) = cursor {
-                    let saved: Checkpoint = serde_json::from_str(&c)?;
-                    scan_state = saved.scan;
-                    bounded_exclusions = saved.bounded_exclusions;
-                    counts = saved.counts;
-                    prefixes = saved.prefixes;
-                    unsettled = saved.unsettled.or_else(|| {
-                        (counts.unfinished != 0).then(|| Unsettled {
-                            incomplete: true,
-                            ..Default::default()
-                        })
-                    });
-                    source.resume(saved.cursor)
-                }
-            }
+            let mut checkpoint = Checkpoint::load(store.as_mut(), &id).await?;
+            source.resume(std::mem::take(&mut checkpoint.cursor));
+            // A resumed source is active again, even on an idle pass.
+            checkpoint.retired_at = None;
+            checkpoint.scan_started = scan_started;
+            checkpoint.scan_bounds = bounded.then_some((start, end));
             summary.files += 1;
             loop {
                 // Read the session watermark and publish the next one under the
@@ -378,184 +586,35 @@ impl Import {
                     }
                 }
                 let (cursor, mut batch, done) = source.page(&secret).await?;
-                let invalid = batch.invalid + batch.huge;
-                // A missing source row is not evidence of settlement. Only
-                // an identified completion or a matching ledger credit can
-                // resolve an earlier observation. Never retain raw IDs.
-                if !batch.pending_messages.is_empty() {
-                    let pending = unsettled.get_or_insert_with(Unsettled::default);
-                    for (id, at) in &batch.pending_messages {
-                        let step = (hex(*id), *at);
-                        if pending.steps.len() + pending.ids.len() < 512 {
-                            pending.steps.insert(step);
-                        } else if !pending.steps.contains(&step) {
-                            pending.incomplete = true;
-                        }
-                    }
-                }
-                if let Some(pending) = &mut unsettled {
-                    for (id, created) in &batch.completed_steps {
-                        pending.steps.remove(&(hex(*id), *created));
-                    }
-                }
-                let mut ambiguous: u64 = batch.exclusions.values().sum();
-                let baselines = batch.baselines;
-                summary.rows += batch.rows;
-                summary.ambiguous += ambiguous;
-                summary.invalid += invalid;
-                summary.baselines += baselines;
-                summary.repeats += batch.duplicates;
-                let ignored = batch.rows.saturating_sub(
-                    batch.usage.len() as u64 + ambiguous + invalid + baselines + batch.duplicates,
-                );
-                let non_usage = ignored
-                    .checked_sub(batch.inherited)
-                    .and_then(|n| n.checked_sub(batch.unfinished))
-                    .ok_or("inconsistent exclusion counts")?;
-                summary.ignored += non_usage;
-                summary.inherited += batch.inherited;
-                summary.unfinished += batch.unfinished;
-                counts.inherited += batch.inherited;
-                counts.unfinished += batch.unfinished;
-                counts.non_usage += non_usage;
-                counts.invalid_schema += batch.invalid;
-                counts.oversize += batch.huge;
-                counts.ambiguous_identity_or_total += ambiguous;
-                counts.initial_snapshot += batch.baselines;
-                if bounded {
-                    let before = batch.usage.len();
-                    batch.usage.retain(|(u, _)| {
-                        u.time.is_some_and(|t| {
-                            let first = match agent {
-                                Agent::Codex | Agent::Opencode => u.interval_start,
-                                _ => Some(t),
-                            };
-                            if first.is_some_and(|a| a <= t && (t < start || a >= end)) {
-                                bounded_exclusions += 1;
-                            }
-                            (start..end).contains(&t)
-                                && (agent != Agent::Codex
-                                    || u.interval_start.is_some_and(|a| a >= start && a <= t))
-                        })
-                    });
-                    let held = (before - batch.usage.len()) as u64;
-                    summary.outside_window += held;
-                    counts.outside_attribution_window += held;
-                    ambiguous += held;
-                }
-                // Persist a tail even if this pass saw no complete rows.
-                // Replacement or truncation cannot prove that an earlier
-                // pending JSONL observation was consumed by the new file.
-                let next = if scan_state == ScanState::Lost
-                    || (scan_state == ScanState::Unread
-                        && agent != Agent::Opencode
-                        && (batch.new_generation || (batch.rows == 0 && done && !batch.unread)))
-                {
-                    ScanState::Lost
-                } else if !done || batch.unread {
-                    ScanState::Unread
-                } else {
-                    ScanState::Complete
-                };
+                let ambiguous = checkpoint.observe(agent, &mut batch, &mut summary, done)?;
+                checkpoint.cursor = cursor;
                 // A complete empty scan still proves how recently this
                 // source was examined, including a genuinely empty file.
                 if let Some(mut writer) = writer {
-                    if let (Some(session), Some(totals)) =
-                        (cursor.context.session, cursor.context.history_checkpoint())
-                    {
+                    if let (Some(session), Some(totals)) = (
+                        checkpoint.cursor.context.session,
+                        checkpoint.cursor.context.history_checkpoint(),
+                    ) {
                         sqlx::query("INSERT INTO aue_streams VALUES($1,$2,$3) ON CONFLICT(scope,session_id) DO UPDATE SET totals=excluded.totals")
                             .bind(writer.scope).bind(within(session)).bind(serde_json::to_string(&totals)?).execute(&mut *writer.tx).await?;
                     }
-                    let mut repeats = batch.duplicates;
-                    for (u, _) in batch.usage {
-                        // Earlier files can split or combine intervals already
-                        // credited from another copy. Keep the original intact.
-                        if let Some(span) = u.span.as_deref().filter(|s| s.recovered) {
-                            match intervals::coverage(&mut writer.tx, writer.scope, span, &u.tokens)
-                                .await?
-                            {
-                                intervals::Coverage::Compare => {}
-                                intervals::Coverage::Reserved => {
-                                    repeats += 1;
-                                    summary.repeats += 1;
-                                    continue;
-                                }
-                                intervals::Coverage::Conflict => {
-                                    summary.conflicts += 1;
-                                    counts.conflicting_evidence += 1;
-                                    ambiguous += 1;
-                                    continue;
-                                }
-                            }
-                        }
-                        let fact = Fact {
+                    let (ambiguous, repeats) = checkpoint
+                        .credit(
+                            &mut writer,
                             agent,
-                            model: u.model,
-                            provider: u.provider,
-                            at: u.time,
-                            interval_start: u.interval_start,
-                            opencode_created_ms: batch.completed_steps.get(&u.id).copied(),
-                            tokens: u.tokens,
-                            parser: 1,
-                            route_basis: None,
-                            project: project.clone(),
-                            task: task.clone(),
-                            deleted: false,
-                            span: u.span.map(|s| *s),
-                            workload: u.workload,
-                            retained: None,
-                        };
-                        match writer.apply(&hex(u.id), 1, &fact).await? {
-                            Applied::New => {
-                                summary.accepted += 1;
-                                counts.accepted += 1
-                            }
-                            Applied::Conflict => {
-                                summary.conflicts += 1;
-                                counts.conflicting_evidence += 1
-                            }
-                            _ => {
-                                repeats += 1;
-                                summary.repeats += 1;
-                            }
-                        }
-                    }
-                    counts.duplicate_or_superseded += repeats;
-                    // Normal files have one session. Bound rotations and
-                    // leave older or excess baselines explicitly unverified.
-                    prefixes.extend(
-                        batch
-                            .prefixes
-                            .into_iter()
-                            .take(16usize.saturating_sub(prefixes.len())),
-                    );
-                    scan_state = next;
-                    let checkpoint = Checkpoint {
-                        scan_started,
-                        // A resumed source is active again, even on an idle pass.
-                        retired_at: None,
-                        scan_bounds: bounded.then_some((start, end)),
-                        bounded_exclusions,
-                        scan: scan_state,
-                        prefixes: prefixes.clone(),
-                        unsettled: unsettled.clone(),
-                        cursor: cursor.clone(),
-                        counts,
-                    };
-                    let encoded = serde_json::to_string(&checkpoint)?;
-                    sqlx::query("INSERT INTO aue_sources VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
-                        ON CONFLICT(scope,source) DO UPDATE SET checkpoint=excluded.checkpoint,
-                        scanned=aue_sources.scanned+excluded.scanned,invalid=aue_sources.invalid+excluded.invalid,
-                        ambiguous=aue_sources.ambiguous+excluded.ambiguous,repeats=aue_sources.repeats+excluded.repeats,
-                        baselines=aue_sources.baselines+excluded.baselines,updated=excluded.updated")
-                        .bind(writer.scope).bind(&id).bind(encoded)
-                        .bind(batch.rows as i64).bind(invalid as i64).bind(ambiguous as i64)
-                        .bind(repeats as i64).bind(baselines as i64).bind(crate::now() as i64).execute(&mut *writer.tx).await?;
-                    writer.commit().await?;
+                            &mut batch,
+                            &attribution,
+                            &mut summary,
+                            ambiguous,
+                        )
+                        .await?;
+                    checkpoint
+                        .save(writer, &id, &batch, ambiguous, repeats)
+                        .await?;
                 } else {
                     summary.accepted += batch.usage.len() as u64;
                 }
-                source.resume(cursor);
+                source.resume(std::mem::take(&mut checkpoint.cursor));
                 if done {
                     break;
                 }

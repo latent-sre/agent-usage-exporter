@@ -7,7 +7,7 @@ use fixture::{database, row_in};
 const UP_OC: &str = r#"ai_collector_up{agent="opencode"} 1"#;
 const SOURCE: &str = "PRIVATE.db";
 fn millis() -> i64 {
-    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+    i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).unwrap()
 }
 
 fn sample(provider: &str, kind: &str, value: u64) -> String {
@@ -86,18 +86,14 @@ async fn live_wal_same_timestamp_completion_forks_and_restart() {
         ])
         .await;
     drop(server);
+    check_wal_restarts(dir.path(), &args, &mut db).await;
+}
+
+async fn check_wal_restarts(root: &Path, args: &[&str], db: &mut SqliteConnection) {
     tokio::time::sleep(Duration::from_millis(20)).await;
-    row_in(
-        &mut db,
-        "during-outage",
-        "other",
-        2300,
-        "openai",
-        Some(millis()),
-    )
-    .await;
+    row_in(db, "during-outage", "other", 2300, "openai", Some(millis())).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let server = Server::start(dir.path(), &args);
+    let server = Server::start(root, args);
     server
         .expect(&[
             UP_OC,
@@ -106,7 +102,7 @@ async fn live_wal_same_timestamp_completion_forks_and_restart() {
         ])
         .await;
     row_in(
-        &mut db,
+        db,
         "PRIVATE-other",
         "other",
         2500,
@@ -121,7 +117,7 @@ async fn live_wal_same_timestamp_completion_forks_and_restart() {
         ])
         .await;
     drop(server);
-    let server = Server::start(dir.path(), &args);
+    let server = Server::start(root, args);
     server
         .expect(&[
             UP_OC,
@@ -131,7 +127,7 @@ async fn live_wal_same_timestamp_completion_forks_and_restart() {
         .await;
     drop(server);
     assert!(
-        !fs::read(dir.path().join("state/live.sqlite"))
+        !fs::read(root.join("state/live.sqlite"))
             .unwrap()
             .windows(7)
             .any(|s| s == b"PRIVATE")
@@ -355,34 +351,67 @@ async fn large_baseline_does_not_replay_on_idle_or_tail_replacement() {
     server.expect(&[&sample("openai", "input", 800)]).await;
 }
 
+async fn ready(server: &Server, status: u16) {
+    let url = server.1.replace("/metrics", "/readyz");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let until = Instant::now() + Duration::from_secs(3);
+    while client.get(&url).send().await.unwrap().status() != status {
+        assert!(Instant::now() < until, "expected readiness {status}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn feed_go(root: &Path, input: &serde_json::Value, ok: bool, options: &[&str]) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
+        .current_dir(root)
+        .args(["opencode-quota", "--directory", "go"])
+        .args(options)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes());
+    let result = child.wait_with_output().unwrap();
+    assert_eq!(result.status.success(), ok);
+    assert!(
+        result.stdout.is_empty() && !String::from_utf8_lossy(&result.stderr).contains("PRIVATE")
+    );
+}
+
+async fn check_standalone_health(root: &Path, file: &Path) -> Server {
+    let saved_feed = root.join("saved-go");
+    fs::rename(root.join("go"), &saved_feed).unwrap();
+    let standalone = Server::start(root, &["--opencode-quota-dir", "go"]);
+    let down = r#"ai_collector_feature_up{agent="opencode",feature="quota"} 0"#;
+    standalone.expect(&[down]).await;
+    ready(&standalone, 503).await;
+    fs::rename(saved_feed, root.join("go")).unwrap();
+    let body=standalone.expect(&[r#"ai_quota_remaining_ratio{agent="opencode",bucket="go_weekly",scope="local",window="weekly"} 0.01"#]).await;
+    assert!(!body.contains(r#"ai_tokens_total{agent="opencode""#));
+    ready(&standalone, 200).await;
+    let snapshot = fs::read(file).unwrap();
+    replace_quota_snapshot(file, b"{} invalid");
+    standalone.expect(&[down]).await;
+    ready(&standalone, 503).await;
+    // An unchanged invalid snapshot must remain unhealthy on subsequent polls.
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    ready(&standalone, 503).await;
+    replace_quota_snapshot(file, &snapshot);
+    ready(&standalone, 200).await;
+    standalone
+}
+
 #[tokio::test]
 async fn go_quota_has_three_independent_meters_and_no_assumed_month_length() {
     use serde_json::json;
     let dir = tempdir().unwrap();
     let root = dir.path();
     let _db = database(&root.join(SOURCE)).await;
-    let feed = |input: serde_json::Value, ok: bool, options: &[&str]| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
-            .current_dir(root)
-            .args(["opencode-quota", "--directory", "go"])
-            .args(options)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let _ = child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.to_string().as_bytes());
-        let result = child.wait_with_output().unwrap();
-        assert_eq!(result.status.success(), ok);
-        assert!(
-            result.stdout.is_empty()
-                && !String::from_utf8_lossy(&result.stderr).contains("PRIVATE")
-        );
-    };
     let at = (time::OffsetDateTime::now_utc() + time::Duration::hours(1))
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
@@ -395,12 +424,12 @@ async fn go_quota_has_three_independent_meters_and_no_assumed_month_length() {
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap()
     };
-    let capture = |data, ok| feed(data, ok, &["--observed-at", &observed]);
+    let capture = |data, ok| feed_go(root, &data, ok, &["--observed-at", &observed]);
     let mut response = json!({"PRIVATE":true,"usage":{
         "rolling":{"status":"ok","percent":30,"resetsAt":at},
         "weekly":{"status":"rate-limited","percent":100,"resetsAt":expiry(2)},
         "monthly":{"status":"ok","percent":50,"resetsAt":expiry(12)}}});
-    feed(response.clone(), false, &[]);
+    feed_go(root, &response, false, &[]);
     assert!(!root.join("go").exists());
     capture(response.clone(), true);
     let file = root.join("go/opencode-quota.json");
@@ -427,15 +456,6 @@ async fn go_quota_has_three_independent_meters_and_no_assumed_month_length() {
         "--quota-ttl",
         "3",
     ];
-    async fn ready(server: &Server, status: u16) {
-        let url = server.1.replace("/metrics", "/readyz");
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let until = Instant::now() + Duration::from_secs(3);
-        while client.get(&url).send().await.unwrap().status() != status {
-            assert!(Instant::now() < until, "expected readiness {status}");
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
     let server = Server::start(root, &args);
     let body=server.expect(&[UP_OC,
         r#"ai_quota_remaining_ratio{agent="opencode",bucket="go_rolling",scope="local",window="five_hour"} 0.7"#,
@@ -455,7 +475,7 @@ async fn go_quota_has_three_independent_meters_and_no_assumed_month_length() {
     };
     let stamp = now();
     response["usage"]["rolling"]["percent"] = json!(100);
-    feed(response.clone(), false, &["--observed-at", &stamp]);
+    feed_go(root, &response, false, &["--observed-at", &stamp]);
     let body=server.expect(&[r#"ai_quota_exhausted{agent="opencode",bucket="go_weekly",scope="local",window="weekly"} 1"#]).await;
     assert!(!body.contains(r#"ai_quota_remaining_ratio{agent="opencode",bucket="go_rolling""#));
     let saved = fs::read_to_string(&file).unwrap();
@@ -463,33 +483,15 @@ async fn go_quota_has_three_independent_meters_and_no_assumed_month_length() {
     response["usage"]["weekly"]["percent"] = json!(99);
     response["usage"]["weekly"]["status"] = json!("ok");
     for invalid in [&at[..], "2000-01-01T00:00:00Z", "PRIVATE"] {
-        feed(response.clone(), false, &["--observed-at", invalid]);
+        feed_go(root, &response, false, &["--observed-at", invalid]);
     }
     assert_eq!(saved, fs::read_to_string(&file).unwrap());
-    feed(response.clone(), true, &["--observed-at", &now()]);
+    feed_go(root, &response, true, &["--observed-at", &now()]);
     drop(server);
-    let saved_feed = root.join("saved-go");
-    fs::rename(root.join("go"), &saved_feed).unwrap();
-    let standalone = Server::start(root, &["--opencode-quota-dir", "go"]);
-    let down = r#"ai_collector_feature_up{agent="opencode",feature="quota"} 0"#;
-    standalone.expect(&[down]).await;
-    ready(&standalone, 503).await;
-    fs::rename(saved_feed, root.join("go")).unwrap();
-    let body=standalone.expect(&[r#"ai_quota_remaining_ratio{agent="opencode",bucket="go_weekly",scope="local",window="weekly"} 0.01"#]).await;
-    assert!(!body.contains(r#"ai_tokens_total{agent="opencode""#));
-    ready(&standalone, 200).await;
-    let snapshot = fs::read(&file).unwrap();
-    replace_quota_snapshot(&file, b"{} invalid");
-    standalone.expect(&[down]).await;
-    ready(&standalone, 503).await;
-    // An unchanged invalid snapshot must remain unhealthy on subsequent polls.
-    tokio::time::sleep(Duration::from_millis(1150)).await;
-    ready(&standalone, 503).await;
-    replace_quota_snapshot(&file, &snapshot);
-    ready(&standalone, 200).await;
+    let standalone = check_standalone_health(root, &file).await;
     response["usage"]["weekly"]["percent"] = json!(0);
     response["usage"]["weekly"]["resetsAt"] = json!(expiry(7));
-    feed(response.clone(), true, &["--observed-at", &now()]);
+    feed_go(root, &response, true, &["--observed-at", &now()]);
     standalone.expect(&[
         r#"ai_quota_remaining_ratio{agent="opencode",bucket="go_weekly",scope="local",window="weekly"} 1"#,
         &format!(r#"ai_quota_reset_timestamp_seconds{{agent="opencode",bucket="go_weekly",scope="local",window="weekly"}} {}"#,base.unix_timestamp()+7*86400),

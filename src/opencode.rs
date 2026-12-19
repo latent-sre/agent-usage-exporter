@@ -1,4 +1,4 @@
-//! Read only the settled token counts of OpenCode session_message rows.
+//! Read only the settled token counts of `OpenCode` `session_message` rows.
 //! SQLite rowids locate new work, never establish identity or ownership.
 use crate::{
     Result,
@@ -25,7 +25,7 @@ const LIMIT: usize = 512;
 
 // Keep the token projection in SQLite. No session name, path, message contents,
 // tools, or credentials pass into a Rust row. Never use SELECT * on this source.
-const PAGE_SQL: &str = r#"
+const PAGE_SQL: &str = r"
 WITH fresh AS (
   SELECT rowid AS rid FROM session_message
   WHERE rowid > ? AND rowid <= ? AND type='assistant'
@@ -59,10 +59,11 @@ SELECT m.rowid AS rid, m.time_created AS created,
 FROM session_message m LEFT JOIN session_v2 s ON s.id=m.session_id
 WHERE m.type='assistant' AND m.rowid IN (SELECT rid FROM fresh UNION ALL SELECT value FROM json_each(?))
 ORDER BY m.rowid
-"#;
+";
 
 fn millis() -> i64 {
-    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+    let now = time::OffsetDateTime::now_utc();
+    now.unix_timestamp() * 1_000 + i64::from(now.millisecond())
 }
 
 type FileId = (u64, u64);
@@ -135,9 +136,8 @@ pub async fn inspect(path: &Path) -> &'static str {
     };
     match supported(&mut db).await {
         Ok(true) if identity(path).ok() == Some(observed) => "supported",
-        Ok(true) => "unavailable",
         Ok(false) => "unsupported-schema",
-        Err(_) => "unavailable",
+        Ok(true) | Err(_) => "unavailable",
     }
 }
 
@@ -226,7 +226,7 @@ impl Database {
         let rows = sqlx::query(PAGE_SQL)
             .bind(pos.last)
             .bind(scan.end)
-            .bind(PAGE as i64)
+            .bind(i64::try_from(PAGE)?)
             .bind(pending)
             .fetch_all(&mut *db)
             .await?;
@@ -263,12 +263,11 @@ impl Source {
                 more: false,
             };
         }
-        let status = match self.step(state, metrics).await {
-            Ok(status) => status,
-            Err(_) => {
-                self.current = None;
-                Status::default()
-            }
+        let status = if let Ok(status) = self.step(state, metrics).await {
+            status
+        } else {
+            self.current = None;
+            Status::default()
         };
         self.ready = status.ready;
         if !status.more {
@@ -285,14 +284,13 @@ impl Source {
         status
     }
 
-    async fn step(&mut self, state: &mut State, metrics: &Metrics) -> Result<Status> {
-        let observed = identity(&self.path)?;
+    async fn reconnect(
+        &mut self,
+        state: &mut State,
+        observed: Identity,
+        source: &Key,
+    ) -> Result<()> {
         let file = observed.file;
-        let secret = state.secret;
-        let source = key(
-            &secret,
-            &[b"opencode-db", self.path.as_os_str().as_encoded_bytes()],
-        );
         if self.current.as_ref().is_none_or(|c| c.observed != observed) {
             // A writer may open or close between polls. Carry over the
             // tail only for a finished scan of the same file. Recheck its anchor.
@@ -300,8 +298,7 @@ impl Source {
                 .current
                 .take()
                 .filter(|d| d.observed.file == file && d.pos.scan.is_none())
-                .map(|d| d.pos)
-                .unwrap_or_default();
+                .map_or_default(|d| d.pos);
             pos.version = None;
             let db = connect(&self.path, observed).await?;
             let saved: Option<String> =
@@ -322,6 +319,18 @@ impl Source {
             });
             self.valid = true;
         }
+        Ok(())
+    }
+
+    async fn step(&mut self, state: &mut State, metrics: &Metrics) -> Result<Status> {
+        let observed = identity(&self.path)?;
+        let file = observed.file;
+        let secret = state.secret;
+        let source = key(
+            &secret,
+            &[b"opencode-db", self.path.as_os_str().as_encoded_bytes()],
+        );
+        self.reconnect(state, observed, &source).await?;
         let current = self.current.as_mut().ok_or("unavailable")?;
         let Some(rows) = current.next_page(metrics).await? else {
             return Ok(Status {
@@ -335,7 +344,7 @@ impl Source {
             return Err("database replaced".into());
         }
         if scan.first_page {
-            pos.pending.clear()
+            pos.pending.clear();
         }
         let mut batch = Batch::default();
         let mut new = 0;
@@ -356,7 +365,7 @@ impl Source {
                 if pos.pending.len() < LIMIT {
                     pos.pending.insert(rid);
                 } else {
-                    pos.rescan = true
+                    pos.rescan = true;
                 }
                 continue;
             }
@@ -412,10 +421,15 @@ impl Source {
             pos.version = Some(scan.version);
             pos.scan = None;
         }
+        self.publish(metrics, &batch, accepted);
+        Ok(Status { ready: !more, more })
+    }
+
+    fn publish(&mut self, metrics: &Metrics, batch: &Batch, accepted: Vec<(Event, Credit)>) {
         if batch.invalid + batch.huge > 0 {
-            self.valid = false
+            self.valid = false;
         } else if !accepted.is_empty() {
-            self.valid = true
+            self.valid = true;
         }
         metrics.scan(
             AGENT,
@@ -429,7 +443,6 @@ impl Source {
             metrics.supported(AGENT, "tokens");
             metrics.usage(AGENT, &event.usage, credit);
         }
-        Ok(Status { ready: !more, more })
     }
 }
 
@@ -440,6 +453,16 @@ struct Event {
 }
 
 fn decode(row: &SqliteRow, secret: &Key, batch: &mut Batch) -> Result<Option<Event>> {
+    type Fields = (
+        i64,
+        Option<serde_json::Value>,
+        Option<String>,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+    );
     let data: Option<&str> = row.try_get("usage")?;
     let id: Option<&str> = row
         .try_get::<Option<&str>, _>("id")?
@@ -452,16 +475,6 @@ fn decode(row: &SqliteRow, secret: &Key, batch: &mut Batch) -> Result<Option<Eve
         }
         _ => {}
     }
-    type Fields = (
-        i64,
-        Option<serde_json::Value>,
-        Option<String>,
-        u32,
-        u32,
-        u32,
-        u32,
-        u32,
-    );
     let Some((id, (done, provider, model, input, output, reasoning, read, write))) =
         id.zip(data.and_then(|s| serde_json::from_str::<Fields>(s).ok()))
     else {
@@ -530,7 +543,7 @@ impl History {
         let rows = sqlx::query(PAGE_SQL)
             .bind(self.last)
             .bind(i64::MAX)
-            .bind(PAGE as i64)
+            .bind(i64::try_from(PAGE)?)
             .bind("[]")
             .fetch_all(&mut self.db)
             .await?;
@@ -594,7 +607,7 @@ async fn history_uses_one_wal_snapshot() {
     sqlx::query(
         "UPDATE session_message SET data=json_set(data,'$.time.completed',3000) WHERE rowid=?",
     )
-    .bind((PAGE + 1) as i64)
+    .bind(i64::try_from(PAGE + 1).unwrap())
     .execute(&mut writer)
     .await
     .unwrap();

@@ -313,7 +313,7 @@ fn mixed_counter_imports_require_a_shared_increasing_field_in_every_batch() {
             .into_iter()
             .chain([(last_input, 40)])
             .enumerate()
-            .map(|(n, (i, o))| input_output(n as u8, i, o))
+            .map(|(n, (i, o))| input_output(u8::try_from(n).unwrap(), i, o))
             .collect();
         segment(root, "combined", &points);
         let import = ["import", "--codex", "combined"];
