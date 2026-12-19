@@ -24,14 +24,19 @@ pub fn private_text(path: &Path, limit: u64) -> Result<String> {
 pub struct Bearer(blake3::Hash);
 impl Bearer {
     pub fn read(path: &Path) -> Result<Self> {
-        let token = private_text(path, 129)?;
-        let token = token.strip_suffix('\n').unwrap_or(&token);
-        if !(32..=128).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err("invalid token".into());
-        }
-        Ok(Self(blake3::hash(format!("Bearer {token}").as_bytes())))
+        let token = bearer_text(path)?;
+        Ok(Self(blake3::hash(token.as_bytes())))
     }
     pub fn accepts(&self, header: Option<&[u8]>) -> bool {
         header.is_some_and(|bytes| blake3::hash(bytes) == self.0)
     }
+}
+
+pub(crate) fn bearer_text(path: &Path) -> Result<String> {
+    let token = private_text(path, 129)?;
+    let token = token.strip_suffix('\n').unwrap_or(&token);
+    if !(32..=128).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("invalid token".into());
+    }
+    Ok(format!("Bearer {token}"))
 }

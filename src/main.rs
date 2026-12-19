@@ -27,6 +27,7 @@ mod reader;
 mod receiver;
 mod service;
 mod state;
+mod terminal;
 mod tokens;
 mod watch;
 
@@ -124,6 +125,8 @@ enum Command {
         #[arg(long, default_value = "exporter.toml")]
         config: PathBuf,
     },
+    /// Print quota and process usage from the authenticated loopback dashboard.
+    Status(terminal::Status),
     /// Read Claude Code status line JSON from stdin. Save only subscription quota.
     ClaudeQuota {
         /// Dedicated private directory shared with serve --claude-quota-dir.
@@ -184,6 +187,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     use quota::status::capture;
     const REPORT: &str = "Check history access, schema, time zone and interval.";
     match command {
+        Command::Status(args) => finish(args.run().await, "Check the local dashboard and private scrape token."),
         Command::Forecast(args) => finish(
             args.run(),
             "Check private forecast history and observation fields.",
