@@ -1506,3 +1506,6 @@ fn independent_thread_spawn_needs_parent_agreement_to_credit_first_response() {
 
 #[path = "reconciliation.rs"]
 mod reconciliation;
+
+#[path = "append.rs"]
+mod append;

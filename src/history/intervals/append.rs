@@ -1,5 +1,5 @@
-//! Ordered appends under the account lock. SQLite can reuse a mixed proof
-//! across imports until a projection or reservation in its scope changes.
+//! Ordered appends under the account lock. Retain a bounded working set
+//! across SQLite imports, including sessions on the same primary counter.
 use super::{AnyConnection, Result, Span, exceeds, fixed, hex, ranges};
 use crate::{
     provider::{Key, key},
@@ -7,10 +7,20 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-// At most one ordered run per primary counter. Each run can advance
-// only when it also proves separation from the other two bases.
+const MAX_SESSIONS: usize = 16;
+
 #[derive(Default, Deserialize, Serialize)]
-pub(in crate::history) struct Appends([Option<Box<Evidence>>; 3]);
+pub(in crate::history) struct Appends {
+    sessions: Vec<Session>,
+}
+
+// An ordered run per primary counter. Each must also prove separation
+// from the other two bases within this session.
+#[derive(Deserialize, Serialize)]
+pub(in crate::history) struct Session {
+    id: Key,
+    bases: [Option<Box<Evidence>>; 3],
+}
 
 #[derive(Deserialize, Serialize)]
 pub(in crate::history) struct Evidence {
@@ -81,8 +91,22 @@ impl Earlier {
 }
 
 impl Appends {
-    pub(in crate::history) fn is_empty(&self) -> bool {
-        self.0.iter().all(Option::is_none)
+    pub(in crate::history) fn session(&mut self, id: Key) -> &mut Session {
+        // Most pages contain just one session. Keep it first, and evict
+        // only the least recently used session on a full cache miss.
+        if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
+            self.sessions[..=i].rotate_right(1);
+        } else {
+            self.sessions.truncate(MAX_SESSIONS - 1);
+            self.sessions.insert(
+                0,
+                Session {
+                    id,
+                    bases: Default::default(),
+                },
+            );
+        }
+        &mut self.sessions[0]
     }
 
     // Bind cached evidence to this scope and to the validation rules that
@@ -96,32 +120,43 @@ impl Appends {
         scope: &str,
         secret: &Key,
     ) -> Result<Self> {
-        let row: Option<(String, String)> =
-            sqlx::query_as("SELECT payload,digest FROM aue_append_cache WHERE scope=$1")
-                .bind(scope)
-                .fetch_optional(db)
-                .await?;
+        // Decoding a malformed TEXT cell as a String would fail before we
+        // could discard it. Only content errors are misses. Propagate I/O.
+        let row: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT CAST(payload AS BLOB),CAST(digest AS BLOB)
+                 FROM aue_append_cache WHERE scope=$1
+                 AND typeof(payload)='text' AND typeof(digest)='text'",
+        )
+        .bind(scope)
+        .fetch_optional(db)
+        .await?;
         Ok(row
-            .filter(|(payload, digest)| Self::digest(secret, payload) == *digest)
-            .and_then(|(payload, _)| serde_json::from_str(&payload).ok())
+            .and_then(|(bytes, digest)| {
+                let text = std::str::from_utf8(&bytes).ok()?;
+                if Self::digest(secret, text).as_bytes() != digest {
+                    return None;
+                }
+                serde_json::from_str::<Self>(text).ok()
+            })
+            .filter(|cache| cache.sessions.len() <= MAX_SESSIONS)
             .unwrap_or_default())
     }
 
     pub(in crate::history) async fn save(
-        &self,
+        mut self,
         db: &mut AnyConnection,
         scope: &str,
         secret: &Key,
     ) -> Result<()> {
-        // Only a stable total-based series has a self-contained indexed
-        // predecessor. Keep at most three proofs per scope.
-        if self
-            .0
-            .iter()
-            .flatten()
-            .any(|proof| proof.mixed.is_some() || proof.tail.basis != 0)
-        {
-            let payload = serde_json::to_string(self)?;
+        // Stable total-based series have a self-contained indexed predecessor.
+        self.sessions.retain(|s| {
+            s.bases
+                .iter()
+                .flatten()
+                .any(|proof| proof.mixed.is_some() || proof.tail.basis != 0)
+        });
+        if !self.sessions.is_empty() {
+            let payload = serde_json::to_string(&self)?;
             sqlx::query(
                 "INSERT OR REPLACE INTO aue_append_cache(scope,payload,digest) VALUES($1,$2,$3)",
             )
@@ -133,11 +168,13 @@ impl Appends {
         }
         Ok(())
     }
+}
 
+impl Session {
     pub(in crate::history) fn extend(&mut self, span: &Span) -> bool {
         let Some(slot) = usize::try_from(span.basis)
             .ok()
-            .and_then(|i| self.0.get_mut(i))
+            .and_then(|i| self.bases.get_mut(i))
         else {
             return false;
         };
@@ -155,7 +192,7 @@ impl Appends {
 
     pub(in crate::history) fn remember(&mut self, proof: Evidence) {
         if let Ok(index) = usize::try_from(proof.tail.basis)
-            && let Some(slot) = self.0.get_mut(index)
+            && let Some(slot) = self.bases.get_mut(index)
         {
             *slot = Some(Box::new(proof));
         }
@@ -164,7 +201,7 @@ impl Appends {
     // The first switch of basis invalidates a single-basis shortcut.
     // Established mixed runs must include every new reservation.
     pub(in crate::history) fn inserted(&mut self, span: &Span) {
-        for slot in &mut self.0 {
+        for slot in &mut self.bases {
             if let Some(proof) = slot
                 && proof.tail.same_session(span)
                 // This basis already included the candidate during extend
@@ -272,6 +309,37 @@ impl Tail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternating_sessions_continue_without_rebuilding_their_tails() {
+        let mut appends = Appends::default();
+        let step = |session, start| Span {
+            session,
+            basis: 1,
+            start,
+            end: start + 5,
+            comparable: vec![(2, 3 * start, 3 * start + 15)],
+            recovered: false,
+        };
+        let ids = [[1; 32], [2; 32]];
+        for id in ids {
+            appends.session(id).remember(Evidence {
+                tail: Tail::new(&step(id, 0)).unwrap(),
+                mixed: None,
+            });
+        }
+        for start in [5, 10, 15] {
+            for id in ids {
+                // Model a fresh process between successive appends.
+                appends = serde_json::from_slice(&serde_json::to_vec(&appends).unwrap()).unwrap();
+                assert!(appends.session(id).extend(&step(id, start)));
+            }
+        }
+        let mut overlapping = step(ids[0], 20);
+        overlapping.comparable[0].1 = 59;
+        assert!(!appends.session(ids[0]).extend(&overlapping));
+        assert!(appends.session(ids[1]).extend(&step(ids[1], 20)));
+    }
 
     fn segment(start: i64, input: Option<i64>) -> Span {
         let mut comparable = vec![(1, start - 40, start - 20)];
