@@ -34,19 +34,40 @@ pub(super) struct Remainders {
     outside: [u64; 8],
 }
 
+// Retain both kinds of evidence while folding ordered reservations. Unlike
+// the raw endpoints, these minima cannot identify an event or earn credit.
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct CounterFloor {
+    high: Totals,
+    remainders: Remainders,
+}
+
 impl Totals {
     pub(super) fn remainders(self) -> [Option<u64>; 10] {
+        self.minimum_remainders(self)
+    }
+
+    // A lower bound on a parent minus an observed child is a safe lower
+    // bound. Subtracting an inferred child could overstate the remainder.
+    fn minimum_remainders(self, high: Self) -> [Option<u64>; 10] {
         let remainder = |whole: Option<u64>, part: Option<u64>| whole?.checked_sub(part?);
         let mut values = [None; 10];
-        values[0] = remainder(self.input_tokens, self.cached_input_tokens);
-        values[1] = remainder(self.output_tokens, self.reasoning_output_tokens);
+        values[0] = remainder(
+            self.input_tokens.or(high.input_tokens),
+            self.cached_input_tokens,
+        );
+        values[1] = remainder(
+            self.output_tokens.or(high.output_tokens),
+            self.reasoning_output_tokens,
+        );
         let included = subsets(
             self.input_tokens,
             self.cached_input_tokens,
             self.output_tokens,
             self.reasoning_output_tokens,
         );
-        values[2..].copy_from_slice(&included.map(|n| remainder(self.total_tokens, n)));
+        let total = self.total_tokens.or(high.total_tokens);
+        values[2..].copy_from_slice(&included.map(|n| remainder(total, n)));
         values
     }
 }
@@ -56,9 +77,8 @@ impl Remainders {
         self == &Self::default()
     }
 
-    // Reconstruct evidence from the last observed fields on legacy checkpoints.
-    pub(super) fn include(&mut self, last: Totals) {
-        let values = last.remainders();
+    pub(super) fn include(&mut self, last: Totals, high: Totals) {
+        let values = last.minimum_remainders(high);
         self.uncached = self.uncached.max(values[0].unwrap_or(0));
         self.visible = self.visible.max(values[1].unwrap_or(0));
         for (floor, value) in self.outside.iter_mut().zip(&values[2..]) {
@@ -66,7 +86,9 @@ impl Remainders {
         }
     }
 
-    pub(super) fn validate(self, next: Totals, high: Totals) -> Result<(), Failure> {
+    // A returning child can raise a known parent's minimum even with
+    // no consecutive readings. Carry that increase across further gaps.
+    pub(super) fn constrain(self, next: Totals, mut high: Totals) -> Result<Totals, Failure> {
         let cache = high.cached_input_tokens.unwrap_or(0);
         let reasoning = high.reasoning_output_tokens.unwrap_or(0);
         let input = high
@@ -79,21 +101,28 @@ impl Remainders {
             .max(reasoning.checked_add(self.visible).ok_or(INVALID)?);
         if next.input_tokens.is_some_and(|n| n < input)
             || next.output_tokens.is_some_and(|n| n < output)
+            || input > i64::MAX as u64
+            || output > i64::MAX as u64
         {
             return Err(INVALID);
         }
-        if let Some(total) = next.total_tokens {
+        if let Some(n) = &mut high.input_tokens {
+            *n = input;
+        }
+        if let Some(n) = &mut high.output_tokens {
+            *n = output;
+        }
+        if let Some(total) = &mut high.total_tokens {
             let included = subsets(Some(input), Some(cache), Some(output), Some(reasoning));
             for (floor, used) in self.outside.into_iter().zip(included) {
-                if used
-                    .and_then(|n| total.checked_sub(n))
-                    .is_none_or(|left| left < floor)
-                {
-                    return Err(INVALID);
-                }
+                let minimum = used.and_then(|n| n.checked_add(floor)).ok_or(INVALID)?;
+                *total = (*total).max(minimum);
+            }
+            if next.total_tokens.is_some_and(|n| n < *total) || *total > i64::MAX as u64 {
+                return Err(INVALID);
             }
         }
-        Ok(())
+        Ok(high)
     }
 }
 
@@ -167,16 +196,12 @@ impl Totals {
 }
 
 impl Remainders {
-    fn from_bounds(prior: [Option<u64>; super::COUNTERS]) -> Self {
-        let mut floor = Remainders {
-            uncached: prior[6].unwrap_or(0),
-            visible: prior[7].unwrap_or(0),
-            ..Remainders::default()
-        };
-        for (min, value) in floor.outside.iter_mut().zip(&prior[8..]) {
-            *min = value.unwrap_or(0);
+    fn include_bounds(&mut self, prior: [Option<u64>; super::COUNTERS]) {
+        self.uncached = self.uncached.max(prior[6].unwrap_or(0));
+        self.visible = self.visible.max(prior[7].unwrap_or(0));
+        for (min, value) in self.outside.iter_mut().zip(&prior[8..]) {
+            *min = (*min).max(value.unwrap_or(0));
         }
-        floor
     }
 }
 
@@ -185,24 +210,28 @@ impl super::Span {
     /// Inferred minima can rule out a later endpoint but never earn credit.
     pub(crate) fn advance_floor(
         &self,
-        high: Totals,
+        mut floor: CounterFloor,
         prior: [Option<u64>; super::COUNTERS],
-    ) -> Result<Totals, Failure> {
+    ) -> Result<CounterFloor, Failure> {
         let (start, end) = self.snapshots();
-        let mut floor = Remainders::from_bounds(prior);
+        floor.remainders.include_bounds(prior);
         // Gaps between reservations establish bounds, not measured deltas.
-        let base = high.advance_floor(start, start, &super::Increment(Totals::default()))?;
-        floor.validate(start, base)?;
+        let base = floor
+            .high
+            .advance_floor(start, start, &super::Increment(Totals::default()))?;
+        let base = floor.remainders.constrain(start, base)?;
+        floor.remainders.include(start, base);
         let next = base.advance_floor(start, end, &end.difference(start)?)?;
-        floor.include(start);
-        floor.validate(end, next)?;
-        Ok(next)
+        floor.high = floor.remainders.constrain(end, next)?;
+        floor.remainders.include(end, floor.high);
+        Ok(floor)
     }
 
     /// Test complementary counters from independently imported segments.
     /// An input-only endpoint must still leave room for all earlier output.
     pub(crate) fn fits_after(&self, prior: [Option<u64>; super::COUNTERS]) -> bool {
-        let floor = Remainders::from_bounds(prior);
+        let mut floor = Remainders::default();
+        floor.include_bounds(prior);
         let fields = self.endpoints();
         [fields.map(|(a, _)| a), fields.map(|(_, b)| b)]
             .into_iter()
@@ -215,7 +244,7 @@ impl super::Span {
                     reasoning_output_tokens: point.reasoning_output_tokens.max(prior[5]),
                     ..point
                 };
-                floor.validate(point, high).is_ok()
+                floor.constrain(point, high).is_ok()
             })
     }
 }

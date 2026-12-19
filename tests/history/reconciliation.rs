@@ -189,9 +189,13 @@ fn different_pairs_can_establish_order_on_different_counters() {
 }
 
 async fn check_older_projection(root: &Path, stored: u64) {
-    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
     run(root, &[], &["import", "--codex", "head"]);
-    // Reconstruct the older ledger with two independently admitted intervals.
+    admit_legacy_tail(root, stored).await;
+}
+
+async fn admit_legacy_tail(root: &Path, stored: u64) {
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    // Reconstruct the older ledger by admitting the tail independently.
     // Leave every signed payload, revision and reference intact.
     let mut db = SqliteConnection::connect_with(
         &SqliteConnectOptions::new().filename(root.join("history/ledger.sqlite")),
@@ -513,6 +517,133 @@ fn returning_parent_in_the_second_file_must_cover_proven_growth() {
 }
 
 #[test]
+fn interrupted_input_preserves_evidence_after_reopening_the_ledger() {
+    use std::io::Write;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let rows = sparse::interrupted();
+    let mut file = fs::File::create(root.join("session")).unwrap();
+    let cmd = ["import", "--codex", "session"];
+    file.write_all(rows[..5].concat().as_bytes()).unwrap();
+    assert_eq!(run(root, &[], &cmd)["accepted"], 1);
+    file.write_all(rows[5..].concat().as_bytes()).unwrap();
+    let summary = run(root, &[], &cmd);
+    assert_eq!(summary["ambiguous"], 1);
+    assert_eq!(summary["accepted"], 3);
+    assert_eq!(run(root, &[], &cmd)["rows"], 0);
+    let report = run(root, &[], &["report"]);
+    assert_eq!(report["coverage"], "partial");
+    assert_eq!(report["total"]["tokens"], 60);
+    assert_eq!(run(root, &[], &["verify"])["tokens"], 60);
+}
+
+fn interrupted_segments(root: &Path, mixed: bool, valid: bool) {
+    if mixed {
+        segment(root, "head", &total_head());
+        segment(
+            root,
+            "middle",
+            &[input_output(3, 50, 20), input_output(4, 70, 30)],
+        );
+        // At total 100 the input was at most 50. Input then grew by at
+        // least 30 (including 10 in the gap), and output grew by 10.
+        let start = if valid { 140 } else { 139 };
+        let row = |second, total, output| {
+            partial(
+                second,
+                json!({"input_tokens":80,"total_tokens":total,"output_tokens":output}),
+            )
+        };
+        segment(root, "tail", &[row(5, start, 30), row(6, start + 10, 40)]);
+    } else {
+        segment(
+            root,
+            "head",
+            &[input_output(1, 90, 10), input_output(2, 100, 20)],
+        );
+        let row = |second, cache, output| {
+            partial(
+                second,
+                json!({"cached_input_tokens":cache,"output_tokens":output}),
+            )
+        };
+        segment(root, "middle", &[row(3, 20, 20), row(4, 40, 30)]);
+        // At least 80 uncached inputs must remain alongside the 50 reads.
+        let input = if valid { 130 } else { 129 };
+        let last = |second, output| {
+            partial(
+                second,
+                json!({"input_tokens":input,"cached_input_tokens":50,"output_tokens":output}),
+            )
+        };
+        segment(root, "tail", &[last(5, 30), last(6, 40)]);
+    }
+}
+
+#[test]
+fn changes_between_independent_windows_constrain_every_arrival_order() {
+    for mixed in [false, true] {
+        for valid in [true, false] {
+            for order in permutations(["head", "middle", "tail"]) {
+                let dir = tempdir().unwrap();
+                let root = dir.path();
+                interrupted_segments(root, mixed, valid);
+                for name in order {
+                    import_window(root, name);
+                }
+                let report = run(root, &[], &["report"]);
+                assert_eq!(
+                    report["coverage"],
+                    if valid { "selected_inputs" } else { "partial" },
+                    "{order:?}, mixed {mixed}"
+                );
+                let verified = run(root, &[], &["verify"]);
+                let last = match (mixed, order[2]) {
+                    (true, "middle") => 30,
+                    (false, "head") => 20,
+                    _ => 10,
+                };
+                let measured = if mixed { 50 } else { 40 };
+                assert_eq!(verified["conflicts"], u64::from(!valid));
+                assert_eq!(
+                    verified["tokens"],
+                    if valid { measured } else { measured - last }
+                );
+            }
+        }
+    }
+}
+
+fn import_window(root: &Path, name: &str) {
+    let second = match name {
+        "head" => 1,
+        "middle" => 3,
+        _ => 5,
+    };
+    let since = format!("2026-01-01T00:00:0{second}Z");
+    let until = format!("2026-01-01T00:00:0{}Z", second + 2);
+    run(
+        root,
+        &[],
+        &[
+            "import", "--codex", name, "--since", &since, "--until", &until,
+        ],
+    );
+}
+
+#[tokio::test]
+async fn verification_rejects_hidden_growth_in_older_three_window_ledgers() {
+    for mixed in [false, true] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        interrupted_segments(root, mixed, false);
+        import_window(root, "head");
+        import_window(root, "middle");
+        admit_legacy_tail(root, if mixed { 50 } else { 40 }).await;
+    }
+}
+
+#[test]
 fn returning_parent_after_a_gap_is_checked_in_each_arrival_order() {
     for order in permutations(["head", "middle", "tail"]) {
         for valid in [false, true] {
@@ -544,20 +675,7 @@ fn returning_parent_after_a_gap_is_checked_in_each_arrival_order() {
                     total_gap(root, if valid { 130 } else { 120 });
                 }
                 for name in order {
-                    let second = match name {
-                        "head" => 1,
-                        "middle" => 3,
-                        _ => 5,
-                    };
-                    let since = format!("2026-01-01T00:00:0{second}Z");
-                    let until = format!("2026-01-01T00:00:0{}Z", second + 2);
-                    run(
-                        root,
-                        &[],
-                        &[
-                            "import", "--codex", name, "--since", &since, "--until", &until,
-                        ],
-                    );
+                    import_window(root, name);
                 }
                 let report = run(root, &[], &["report"]);
                 assert_eq!(

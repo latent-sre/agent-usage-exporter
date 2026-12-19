@@ -575,3 +575,30 @@ async fn sparse_counter_rejection_preserves_the_live_baseline_after_restart() {
         );
     }
 }
+
+#[tokio::test]
+async fn interrupted_input_cannot_displace_the_live_baseline() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("source");
+    let rows = sparse::interrupted();
+    fs::write(&path, rows[..2].concat()).unwrap();
+    let server = Server::start(tmp.path(), &["--codex", "source"]);
+    server
+        .expect(&[r#"ai_collector_up{agent="codex"} 1"#])
+        .await;
+    append(&path, &rows[2..].concat());
+    let scrape = server
+        .expect(&[r#"ai_collector_records_processed_total{agent="codex"} 9"#])
+        .await;
+    for line in [
+        r#"ai_collector_accounting_exclusions_total{agent="codex",reason="invalid_total"} 1"#,
+        r#"ai_tokens_total{agent="codex",model="unknown",type="input_inclusive"} 20"#,
+        r#"ai_tokens_total{agent="codex",model="unknown",type="output_inclusive"} 40"#,
+    ] {
+        assert!(
+            scrape.lines().any(|actual| actual == line),
+            "missing {line}"
+        );
+    }
+    assert!(!scrape.contains(r#"reason="counter_regression""#));
+}

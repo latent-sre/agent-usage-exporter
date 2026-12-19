@@ -3,7 +3,7 @@
 use super::{AnyConnection, Result, Span, exceeds, fixed, hex, ranges};
 use crate::{
     provider::{Key, key},
-    tokens::{COUNTERS, Totals},
+    tokens::{COUNTERS, CounterFloor},
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +28,7 @@ pub(in crate::history) struct Earlier {
     highest: [Option<u64>; COUNTERS],
     // Only ordered, active credits advance this bound. Unordered guards
     // constrain endpoints but can include suppressed or retained revisions.
-    floor: Totals,
+    floor: CounterFloor,
 }
 
 fn increasing(span: &Span) -> usize {
@@ -88,7 +88,7 @@ impl Appends {
     // Bind cached evidence to this scope and to the validation rules that
     // produced it. A stale format or damaged shortcut forces a fresh scan.
     fn digest(secret: &Key, payload: &str) -> String {
-        hex(key(secret, &[b"ordered-append-v1", payload.as_bytes()]))
+        hex(key(secret, &[b"ordered-append-v2", payload.as_bytes()]))
     }
 
     pub(in crate::history) async fn load(
@@ -186,7 +186,7 @@ pub(in crate::history) struct Tail {
     basis: i64,
     end: i64,
     last: [Option<(i64, u64)>; COUNTERS],
-    floor: Totals,
+    floor: CounterFloor,
 }
 
 impl Tail {
@@ -205,7 +205,7 @@ impl Tail {
             basis: span.basis,
             end: span.start,
             last: [None; COUNTERS],
-            floor: Totals::default(),
+            floor: CounterFloor::default(),
         };
         tail.extend(span).then_some(tail)
     }

@@ -2,6 +2,7 @@
 //! either side of a running-total delta. Zero is a real measurement.
 mod constraints;
 use crate::provider::{Exclusion, Failure, Key, key};
+pub(crate) use constraints::CounterFloor;
 use constraints::Remainders;
 use serde::{Deserialize, Serialize};
 
@@ -201,8 +202,8 @@ impl Baseline {
         let increment = next.difference(self.last)?;
         let high = self.high.advance_floor(self.last, next, &increment)?;
         let mut remainders = self.remainders;
-        remainders.include(self.last);
-        remainders.validate(next, high)?;
+        remainders.include(self.last, self.high);
+        let high = remainders.constrain(next, high)?;
         let tokens = increment.classify(next.cache_write_input_tokens)?;
         *self = Self {
             high,
