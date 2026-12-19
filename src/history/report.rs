@@ -4,7 +4,7 @@ use super::{
 };
 use crate::cli::Diagnostic;
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum Format {
     Json,
@@ -109,6 +109,7 @@ impl Group {
         Ok(())
     }
 }
+const GROUP_LIMIT: usize = 50_000;
 const DETAIL_LIMIT: usize = 256;
 
 #[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -154,9 +155,11 @@ impl Period {
     }
 }
 
+type GroupKey = (String, &'static str, &'static str);
+
 #[derive(Default)]
 struct Usage {
-    groups: BTreeMap<(String, &'static str, &'static str), Group>,
+    groups: BTreeMap<GroupKey, Group>,
     projects: BTreeMap<String, usize>,
     sessions: BTreeMap<super::Key, usize>,
     detail: BTreeMap<DetailKey, Detail>,
@@ -375,6 +378,17 @@ impl Period {
 }
 
 impl Usage {
+    fn group(&mut self, key: GroupKey) -> Result<&mut Group> {
+        let full = self.groups.len() >= GROUP_LIMIT;
+        match self.groups.entry(key) {
+            Entry::Vacant(_) if full => Err(Diagnostic::Report(
+                "Report exceeds 50,000 groups. Narrow the date range or omit --daily.",
+            )
+            .into()),
+            entry => Ok(entry.or_default()),
+        }
+    }
+
     fn add(
         &mut self,
         fact: &Fact,
@@ -391,15 +405,7 @@ impl Usage {
             None if request.daily => "unknown".into(),
             _ => "all".into(),
         };
-        if self.groups.len() > 50_000 {
-            return Err(Diagnostic::Report(
-                "Narrow the report interval to reduce the number of self.groups.",
-            )
-            .into());
-        }
-        self.groups
-            .entry((day.clone(), fact.agent.name(), fact.model.name()))
-            .or_default()
+        self.group((day.clone(), fact.agent.name(), fact.model.name()))?
             .add(fact, rate)?;
         self.corrected_events += u64::from(corrected);
         if request.workloads && !self.truncated {
@@ -893,4 +899,17 @@ impl Api {
             .await?;
         Ok(())
     }
+}
+
+#[test]
+fn report_group_limit_applies_only_to_new_groups() {
+    let mut usage = Usage::default();
+    let key = |n: usize| (n.to_string(), "claude", "demo");
+    for n in 0..50_000 {
+        usage.group(key(n)).unwrap().events += 1;
+    }
+    assert_eq!(usage.group(key(0)).unwrap().events, 1);
+    assert!(usage.group(key(50_000)).is_err());
+    assert_eq!(usage.group(key(49_999)).unwrap().events, 1);
+    assert_eq!(usage.groups.len(), 50_000);
 }
