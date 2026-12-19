@@ -2,6 +2,22 @@
 
 Unless dated separately, the synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The [installed CLI checks](#installed-cli-checks) and [earlier Antigravity check](#antigravity-cli-provider-check) used real clients. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
 
+## v0.2 RC3 preparation
+
+On 2026-12-18 UTC the [merged source](https://github.com/latent-sre/agent-usage-exporter/commit/a88be37b4c17a1d39ddf8cb2b097e185b7b9defe) matched the combined [accounting](https://github.com/latent-sre/agent-usage-exporter/pull/38) and [dashboard](https://github.com/latent-sre/agent-usage-exporter/pull/39) branches. The checked version step on that commit produced tree `1a24b2ccadedbbbbd040ff51e8f285c6364a0aac` before documentation edits.
+
+The local packages used tree `ef19db156e9578215f4bbbcb6d747f647401be84`. Only the browser test differed. Commit `4646ffc` made it wait for the first file status when a quota failure arrived earlier. Chromium and Firefox passed against the same executable with normal startup and a deliberately delayed file result. Verify the approved revision and downloads separately before installing.
+
+| Exercise | Observed result |
+| --- | --- |
+| Verification | Linux amd64 with Rust 1.100.1 passed 192 regular tests, 27 disposable PostgreSQL tests and 192 static musl tests. Formatting, Clippy, rustdoc, lint, dependency checks and package checks passed. |
+| Claude history | In 20,002 synthetic rows, RC2 excluded every pair as disputed. RC3 counted 10,000 matching pairs once for 10,800,000 tokens and excluded the one unequal pair. A repeat import read zero rows. On Linux amd64 the local static build used 12.04 MiB peak RSS for this import. Corrections and both replica delivery orders preserved the time range in separate tests. |
+| Isolated history rebuild | The synthetic RC2 ledger and its online backup each held 1,611 tokens. A fresh ledger recovered 1,080 Claude tokens and 80 Codex tokens. Antigravity stayed unchanged and one disagreement remained excluded. A second pass preserved the new digest. Restoring the backup reproduced the RC2 digest and report. |
+| Codex and OpenCode | The [mixed fixture](../examples/README.md#opencode-and-codex) ignored copied context. One Codex child contributed 80 tokens and two OpenCode routes contributed 1,080 each. Scrape, Prometheus through Alloy, Grafana and decoded OTLP HTTP and gRPC agreed. SQLite, direct PostgreSQL and hybrid replay each retained 2,240. Restart recovered 1,080 with zero live, then a fresh completion added 1,080. |
+| Browser and reports | Firefox and Chromium passed with the legacy request blocked. A renewed rolling meter reached 93% while the weekly meter stayed at 70%. Missing evidence withheld projections and comparisons. A synthetic 31-day statement case retained 33,480 tokens, 66,650,000 nanodollars of estimated usage and $19.90 net. |
+| Recovery | The [paired upgrade](../examples/systemd/README.md#rehearse-an-upgrade-and-rollback) from published RC2 recovered 80 with zero live. A burst added 20,480. Restoring the older checkpoint recovered 20,560 with zero live. The next duplicate pair added 80 once. Both platforms passed, with QEMU for arm64. |
+| Packaging and recording | A separate offline consumer verified the complete SHA-256 inventory. Both demos returned 32 events and 33,511 tokens. The recorder’s 4 MiB limit changed health from 1 to 0 across all five outputs while the current quota continued to 45%. |
+
 ## Private v0.2.0 RC2 release
 
 The [private prerelease](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.2.0-rc.2) was published on 2026-12-18 UTC from [`f11616f1b026699448fc8233da188fb471a4be29`](https://github.com/latent-sre/agent-usage-exporter/commit/f11616f1b026699448fc8233da188fb471a4be29). The [approved main run](https://github.com/latent-sre/agent-usage-exporter/actions/runs/50202077581), [registry preflight](https://github.com/latent-sre/agent-usage-exporter/actions/runs/50204006653), [tag build](https://github.com/latent-sre/agent-usage-exporter/actions/runs/50204140886) and [promotion and native download checks](https://github.com/latent-sre/agent-usage-exporter/actions/runs/50205342514) passed.
