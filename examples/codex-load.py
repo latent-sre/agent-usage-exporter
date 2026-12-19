@@ -18,6 +18,11 @@ def session(pattern, steps):
             counts = dict(total_tokens=20 * n)
         elif pattern == "output":
             counts = dict(total_tokens=20 * n, output_tokens=20 * n)
+        elif pattern in ("steady", "once"):
+            # Identical endpoints after step three. Only "once" needs an
+            # input reservation while output is flat at the second step.
+            if pattern == "once" and n == 2:
+                counts["output_tokens"] -= 5
         elif pattern == "mixed":
             if n % 4 >= 2:
                 counts["output_tokens"] -= 5
@@ -49,10 +54,10 @@ def measure(binary, fixture, steps):
         return initial, verification, idle
 
 
-def incremental(binary, steps, rounds):
+def incremental(binary, steps, rounds, pattern):
     """Time fresh processes and trace one separate append without recording payloads."""
     rows = (json.dumps(row, separators=(",", ":")) + "\n"
-            for row in session("output", steps + rounds + 1))
+            for row in session(pattern, steps + rounds + 1))
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp, "session")
         source.write_text("".join(next(rows) for _ in range(steps + 2)))
@@ -73,8 +78,11 @@ def incremental(binary, steps, rounds):
         trace = Path(tmp, "calls").read_text().splitlines()
         calls = next(line.split()[3] for line in trace if line.endswith("pread64"))
         verified = json.loads(subprocess.check_output([binary, "verify"], cwd=tmp))
-        assert verified["tokens"] == 20 * (steps + rounds + 1) and verified["conflicts"] == 0
-        print(steps, "increments, median ms", round(statistics.median(times), 2), "pread64 calls", calls, flush=True)
+        end = steps + rounds + 1
+        expected = 20 * end - (5 if pattern == "mixed" and end % 4 >= 2 else 0)
+        assert verified["tokens"] == expected and verified["conflicts"] == 0
+        print(pattern, steps, "increments, median ms", round(statistics.median(times), 2),
+              "pread64 calls", calls, "verified", expected, flush=True)
 
 
 if __name__ == "__main__":
@@ -90,9 +98,10 @@ if __name__ == "__main__":
     binaries = [args.before.resolve(), args.after.resolve()]
     if args.incremental:
         for steps in [1024, 4096, 16384]:
-            for label, binary in zip(["before", "after"], binaries, strict=True):
-                print(label, end=" ")
-                incremental(binary, steps, args.rounds)
+            for pattern in ("output", "steady", "once", "mixed"):
+                for label, binary in zip(["before", "after"], binaries, strict=True):
+                    print(label, end=" ")
+                    incremental(binary, steps, args.rounds, pattern)
         raise SystemExit(0)
     workloads = [("detailed", 4096), ("sparse", 4096), ("total", 4096), ("output", 4096), ("mixed", 1200)]
     for pattern, steps in workloads:

@@ -313,7 +313,7 @@ fn mixed_counter_imports_require_a_shared_increasing_field_in_every_batch() {
             .into_iter()
             .chain([(last_input, 40)])
             .enumerate()
-            .map(|(n, (i, o))| input_output(n as u8, i, o))
+            .map(|(n, (i, o))| input_output(u8::try_from(n).unwrap(), i, o))
             .collect();
         segment(root, "combined", &points);
         let import = ["import", "--codex", "combined"];
@@ -438,5 +438,333 @@ fn verify_three_primary_counters_across_reader_and_replica_pages() {
         let manifest = run(root, &store[..8], &["verify"]);
         assert_eq!(manifest["tokens"], groups * 45);
         assert_eq!(manifest["conflicts"], 0);
+    }
+}
+
+fn partial(second: u8, counters: Value) -> Value {
+    let mut row = point(second, 0);
+    row["payload"]["info"]["total_token_usage"] = counters;
+    row
+}
+
+fn total_output(second: u8, total: u64, output: u64) -> Value {
+    partial(second, json!({"total_tokens":total,"output_tokens":output}))
+}
+
+fn total_head() -> [Value; 2] {
+    [total_output(1, 90, 10), total_output(2, 100, 20)]
+}
+
+fn returning_total(total: u64) -> [Value; 2] {
+    [
+        input_output(3, 50, 20),
+        partial(
+            4,
+            json!({"total_tokens":total,"input_tokens":70,"output_tokens":30}),
+        ),
+    ]
+}
+
+fn total_gap(root: &Path, returning: u64) {
+    segment(root, "head", &total_head());
+    segment(
+        root,
+        "middle",
+        &[input_output(3, 50, 20), input_output(4, 70, 30)],
+    );
+    let tail = [
+        total_output(5, returning, 30),
+        total_output(6, returning + 10, 40),
+    ];
+    segment(root, "tail", &tail);
+}
+
+#[test]
+fn returning_parent_in_the_second_file_must_cover_proven_growth() {
+    for last in [120, 130] {
+        for order in [[0, 1], [1, 0]] {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            let parts = [total_head(), returning_total(last)];
+            for (i, part) in order.into_iter().enumerate() {
+                segment(root, &format!("{i}.jsonl"), &parts[part]);
+            }
+            let import = ["import", "--codex-root", "."];
+            run(root, &[], &import);
+            let report = run(root, &[], &["report"]);
+            // The second step proves +20 input and +10 output after total 100.
+            let valid = last == 130;
+            assert_eq!(
+                report["coverage"],
+                if valid { "selected_inputs" } else { "partial" },
+                "{order:?} ending at {last}"
+            );
+            let expected = if valid {
+                40
+            } else if order[0] == 0 {
+                10
+            } else {
+                30
+            };
+            assert_eq!(run(root, &[], &["verify"])["tokens"], expected);
+            assert_eq!(run(root, &[], &import)["rows"], 0);
+        }
+    }
+}
+
+#[test]
+fn returning_parent_after_a_gap_is_checked_in_each_arrival_order() {
+    for order in permutations(["head", "middle", "tail"]) {
+        for valid in [false, true] {
+            for same_basis in [false, true] {
+                let dir = tempdir().unwrap();
+                let root = dir.path();
+                if same_basis {
+                    // Cache reads grew by 20. Input must reach 120 even
+                    // without a paired input and cache measurement.
+                    let cache = |second, count, output| {
+                        partial(
+                            second,
+                            json!({"cached_input_tokens":count,"output_tokens":output}),
+                        )
+                    };
+                    segment(
+                        root,
+                        "head",
+                        &[input_output(1, 90, 10), input_output(2, 100, 20)],
+                    );
+                    segment(root, "middle", &[cache(3, 20, 20), cache(4, 40, 30)]);
+                    let n = if valid { 120 } else { 110 };
+                    segment(
+                        root,
+                        "tail",
+                        &[input_output(5, n, 30), input_output(6, n + 10, 40)],
+                    );
+                } else {
+                    total_gap(root, if valid { 130 } else { 120 });
+                }
+                for name in order {
+                    let second = match name {
+                        "head" => 1,
+                        "middle" => 3,
+                        _ => 5,
+                    };
+                    let since = format!("2026-01-01T00:00:0{second}Z");
+                    let until = format!("2026-01-01T00:00:0{}Z", second + 2);
+                    run(
+                        root,
+                        &[],
+                        &[
+                            "import", "--codex", name, "--since", &since, "--until", &until,
+                        ],
+                    );
+                }
+                let report = run(root, &[], &["report"]);
+                assert_eq!(
+                    report["conflicts"],
+                    u64::from(!valid),
+                    "{order:?}, same basis {same_basis}, valid {valid}"
+                );
+                let verified = run(root, &[], &["verify"]);
+                // Keep the two earlier admissions when the third contradicts them.
+                let last = match (same_basis, order[2]) {
+                    (true, "middle") | (false, "head" | "tail") => 10,
+                    (true, _) => 20,
+                    _ => 30,
+                };
+                assert_eq!(verified["tokens"], if valid { 50 } else { 50 - last });
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn verify_rejects_returning_parent_in_legacy_projections() {
+    for mixed in [true, false] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        if mixed {
+            segment(root, "head", &total_head());
+            segment(root, "tail", &returning_total(120));
+        } else {
+            segment(
+                root,
+                "head",
+                &[input_output(1, 90, 10), input_output(2, 100, 20)],
+            );
+            segment(
+                root,
+                "tail",
+                &[
+                    partial(3, json!({"cached_input_tokens":20,"output_tokens":20})),
+                    partial(
+                        4,
+                        json!({"input_tokens":110,"cached_input_tokens":40,"output_tokens":30}),
+                    ),
+                ],
+            );
+        }
+        check_older_projection(root, if mixed { 40 } else { 30 }).await;
+    }
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL"]
+fn returning_parent_across_replica_deliveries() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    for order in permutations(["head", "middle", "tail"]) {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fixture(root);
+        total_gap(root, 120);
+        let scope = format!("gap-{}-{}", order[0], order[1]);
+        for name in order {
+            let local = format!("state-{name}");
+            let mut store = replica(&uri, name, &local);
+            store[5] = &scope;
+            run(root, &store, &["import", "--codex", name]);
+            assert_eq!(run(root, &store, &["sync"])["acknowledged"], 1);
+            assert_eq!(run(root, &store, &["sync"])["acknowledged"], 0);
+        }
+        let mut store = replica(&uri, "head", "state-head");
+        store[5] = &scope;
+        let manifest = run(root, &store[..8], &["verify"]);
+        assert_eq!(manifest["conflicts"], 1, "{order:?}");
+        assert_eq!(
+            manifest["tokens"],
+            if order[2] == "middle" { 20 } else { 40 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn mixed_append_cache_follows_sqlite_transactions_and_legacy_writes() {
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    use std::io::Write;
+
+    async fn cached(db: &mut SqliteConnection) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM aue_append_cache")
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    // An output interval, a flat output interval, then output growth again.
+    segment(
+        root,
+        "session",
+        &[
+            input_output(1, 0, 0),
+            input_output(2, 15, 5),
+            input_output(3, 30, 5),
+            input_output(4, 45, 15),
+        ],
+    );
+    let import = ["import", "--codex", "session"];
+    let options = SqliteConnectOptions::new().filename(root.join("history/ledger.sqlite"));
+    assert_eq!(run(root, &[], &import)["accepted"], 3);
+    let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+    assert_eq!(cached(&mut db).await, 1);
+    // An older binary knows only the ledger tables. A rolled back change
+    // must invalidate the proof inside its transaction and restore it after.
+    for change in [
+        "UPDATE aue_events SET conflicted=1",
+        "DELETE FROM aue_spans",
+        "UPDATE aue_spans SET begin_at=begin_at",
+    ] {
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query(change).execute(&mut *tx).await.unwrap();
+        assert_eq!(cached(&mut tx).await, 0);
+        tx.rollback().await.unwrap();
+        assert_eq!(cached(&mut db).await, 1);
+    }
+    // An unreadable shortcut must fall back to the real guards.
+    sqlx::query("UPDATE aue_append_cache SET payload='{}'")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("session"))
+        .unwrap();
+    writeln!(file, "{}", input_output(5, 60, 20)).unwrap();
+    assert_eq!(run(root, &[], &import)["accepted"], 1);
+    assert_eq!(run(root, &[], &["verify"])["tokens"], 80);
+    let item = run(root, &[], &["explain"])["sample"][0]["event"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    run(
+        root,
+        &[],
+        &[
+            "correct",
+            "--event",
+            &item,
+            "--revision",
+            "1",
+            "--delete",
+            "--apply",
+        ],
+    );
+    let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+    assert_eq!(cached(&mut db).await, 0);
+}
+
+#[test]
+fn hidden_parent_still_limits_total_and_signed_guard_space() {
+    let max = i64::MAX as u64;
+    for (first, second, third) in [
+        // Output alone consumes more than the one remaining signed token.
+        (
+            [
+                partial(1, json!({"output_tokens":1})),
+                partial(2, json!({"output_tokens":2,"total_tokens":max-1})),
+            ],
+            [
+                partial(3, json!({"output_tokens":2})),
+                partial(4, json!({"output_tokens":4})),
+            ],
+            None,
+        ),
+        // Cache growth implies >=120 input. At 30 output, 140 total is
+        // impossible even when the new segment omits input altogether.
+        (
+            [input_output(1, 90, 10), input_output(2, 100, 20)],
+            [
+                partial(3, json!({"cached_input_tokens":20,"output_tokens":20})),
+                partial(4, json!({"cached_input_tokens":40,"output_tokens":30})),
+            ],
+            Some([
+                partial(5, json!({"total_tokens":140,"output_tokens":30})),
+                partial(6, json!({"total_tokens":150,"output_tokens":40})),
+            ]),
+        ),
+    ] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        for (n, rows) in [Some(first), Some(second), third]
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let name = format!("part-{n}");
+            segment(root, &name, &rows);
+            run(
+                root,
+                &[],
+                &[
+                    "import",
+                    "--codex",
+                    &name,
+                    "--since",
+                    &format!("2025-12-0{}", n + 1),
+                ],
+            );
+        }
+        assert_eq!(run(root, &[], &["report"])["conflicts"], 1);
+        run(root, &[], &["verify"]);
     }
 }

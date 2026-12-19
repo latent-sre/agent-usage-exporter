@@ -1,5 +1,7 @@
 //! The same transaction and revision rules apply to local and shared stores.
-use super::*;
+use super::{
+    Agent, AnyConnection, Fact, Key, PathBuf, Result, changes, hex, intervals, key, recovery,
+};
 use crate::tokens::Span;
 use intervals::{Appends, Check};
 use sqlx::{
@@ -144,7 +146,7 @@ pub struct Store {
     pub enqueue: bool,
     max_pending: i64,
     pub(super) available: Option<i64>,
-    _lock: Option<File>,
+    local_lock: Option<File>,
 }
 
 async fn local(path: &Path, write: bool) -> Result<(AnyConnection, File)> {
@@ -208,6 +210,41 @@ async fn remote(path: &Path) -> Result<AnyConnection> {
     )
     .await??)
 }
+async fn initialize_schema(db: &mut AnyConnection, direct: bool) -> Result<()> {
+    let mut initialize = true;
+    if direct {
+        // PostgreSQL IF NOT EXISTS cannot arbitrate two concurrent
+        // catalog inserts. Release this database-local lock at commit,
+        // before any source reads or per-account transactions.
+        sqlx::query("SELECT 1::bigint FROM pg_advisory_xact_lock(1096107313, 1)")
+            .execute(&mut *db)
+            .await?;
+        // Reissuing CREATE INDEX on an existing database can deadlock
+        // with a writer holding the scope row while adding its events.
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT CASE WHEN to_regclass('aue_schema') IS NULL THEN 0 ELSE 1 END::bigint",
+        )
+        .fetch_one(&mut *db)
+        .await?;
+        initialize = exists == 0;
+    } else if sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name LIKE 'aue_%'",
+    )
+    .fetch_one(&mut *db)
+    .await?
+        > 0
+        && versions(db).await? != CURRENT
+    {
+        return Err("incompatible store".into());
+    }
+    if initialize {
+        sqlx::raw_sql(include_str!("schema.sql"))
+            .execute(&mut *db)
+            .await?;
+    }
+    Ok(())
+}
+
 impl Storage {
     pub async fn open(&self, fleet: bool) -> Result<Store> {
         self.connect(fleet, true).await
@@ -266,42 +303,17 @@ impl Storage {
         let installation = hex(key(&secret, &[b"host", machine.as_bytes()]));
         let mut tx = db.begin().await?;
         if write {
-            let mut initialize = true;
-            if direct {
-                // PostgreSQL IF NOT EXISTS cannot arbitrate two concurrent
-                // catalog inserts. Release this database-local lock at commit,
-                // before any source reads or per-account transactions.
-                sqlx::query("SELECT 1::bigint FROM pg_advisory_xact_lock(1096107313, 1)")
-                    .execute(&mut *tx)
-                    .await?;
-                // Reissuing CREATE INDEX on an existing database can deadlock
-                // with a writer holding the scope row while adding its events.
-                let exists: i64 = sqlx::query_scalar(
-                    "SELECT CASE WHEN to_regclass('aue_schema') IS NULL THEN 0 ELSE 1 END::bigint",
-                )
-                .fetch_one(&mut *tx)
-                .await?;
-                initialize = exists == 0;
-            } else if sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name LIKE 'aue_%'",
-            )
-            .fetch_one(&mut *tx)
-            .await?
-                > 0
-                && versions(&mut tx).await? != CURRENT
-            {
-                return Err("incompatible store".into());
-            }
-            if initialize {
-                sqlx::raw_sql(include_str!("schema.sql"))
-                    .execute(&mut *tx)
-                    .await?;
-            }
+            initialize_schema(&mut tx, direct).await?;
         }
         if versions(&mut tx).await? != CURRENT {
             return Err("incompatible store".into());
         }
         if write {
+            if !direct {
+                sqlx::raw_sql(include_str!("intervals/cache.sql"))
+                    .execute(&mut *tx)
+                    .await?;
+            }
             sqlx::query("INSERT INTO aue_scopes(scope) VALUES($1) ON CONFLICT DO NOTHING")
                 .bind(&scope)
                 .execute(&mut *tx)
@@ -331,7 +343,7 @@ impl Storage {
             enqueue: self.hybrid && !direct,
             max_pending: self.max_pending,
             available: None,
-            _lock: lock,
+            local_lock: lock,
         })
     }
 }
@@ -350,6 +362,7 @@ pub struct Writer<'a> {
     remaining: Option<i64>,
     available: &'a mut Option<i64>,
     secret: &'a Key,
+    local: bool,
     appends: Appends,
 }
 impl Store {
@@ -376,6 +389,7 @@ impl Store {
             remaining: self.available,
             available: &mut self.available,
             secret: &self.secret,
+            local: self.local_lock.is_some(),
             appends: Appends::default(),
         })
     }
@@ -515,18 +529,54 @@ async fn matches_original(
     Ok(intervals::merge_replay(&original, incoming, 1).is_some())
 }
 
+enum Enrichment {
+    Metadata,
+    Interval(Box<Span>),
+}
+
+struct Revision {
+    number: i64,
+    payload: String,
+    digest: String,
+    happened: Option<i64>,
+    enrichment: Option<Enrichment>,
+}
+
+impl Revision {
+    fn encode(secret: &Key, id: &str, number: i64, fact: &Fact) -> Result<Self> {
+        let payload = serde_json::to_string(fact)?;
+        let digest = fingerprint(secret, id, number, &payload);
+        Ok(Self {
+            number,
+            payload,
+            digest,
+            happened: fact.at,
+            enrichment: None,
+        })
+    }
+}
+
+struct Previous {
+    number: i64,
+    digest: String,
+    fact: Fact,
+    deleted: bool,
+    conflicted: bool,
+}
+
 impl Writer<'_> {
-    pub(super) async fn commit(self) -> Result<()> {
+    pub(super) async fn commit(mut self) -> Result<()> {
+        if self.local {
+            self.appends
+                .save(&mut self.tx, self.scope, self.secret)
+                .await?;
+        }
         self.tx.commit().await?;
         *self.available = self.remaining;
         Ok(())
     }
-    pub(super) async fn apply(
-        &mut self,
-        id: &str,
-        mut revision: i64,
-        fact: &Fact,
-    ) -> Result<Applied> {
+
+    pub(super) async fn apply(&mut self, id: &str, revision: i64, fact: &Fact) -> Result<Applied> {
         // Legacy outboxes could contain an increment with no representable
         // interval. Never acknowledge it as safe to credit on another peer.
         if fact.agent == Agent::Codex && !fact.deleted && fact.span.is_none() {
@@ -534,16 +584,66 @@ impl Writer<'_> {
         }
         // A replay, enrichment or correction can change earlier evidence.
         // Carry the shortcut only between consecutive fresh observations.
-        let previous = std::mem::take(&mut self.appends);
-        let mut payload = serde_json::to_string(fact)?;
-        let mut digest = fingerprint(self.secret, id, revision, &payload);
-        enum Enrichment {
-            Metadata,
-            Interval(Box<Span>),
+        let mut previous = std::mem::take(&mut self.appends);
+        if self.local && previous.is_empty() && revision == 1 && fact.span.is_some() {
+            // Load under the writer lock, before the insert invalidates the
+            // cache. Only a successful fresh reservation can publish it again.
+            previous = Appends::load(&mut self.tx, self.scope, self.secret).await?;
         }
-        let mut enrichment = None;
-        let mut happened = fact.at;
-        let now = crate::now() as i64;
+        let Some(prepared) = self.prepare(id, revision, fact).await? else {
+            return Ok(Applied::Older);
+        };
+        let now = i64::try_from(crate::now())?;
+        let db = &mut *self.tx;
+        // Even a losing or retried suppression binds its retained evidence.
+        // A conflicting owner must leave the entire delivery unacknowledged.
+        for span in fact.retained.iter().flatten() {
+            if !recovery::covered(db, self.scope, id, span).await?
+                && !reserve(db, self.scope, id, span, &mut Appends::default()).await?
+            {
+                return Err("cannot preserve retained interval".into());
+            }
+        }
+        let insert = sqlx::query(
+            "INSERT INTO aue_revisions VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+        )
+        .bind(self.scope)
+        .bind(id)
+        .bind(prepared.number)
+        .bind(&prepared.digest)
+        .bind(&prepared.payload)
+        .bind(now)
+        .execute(&mut *db)
+        .await?;
+        if insert.rows_affected() == 0 {
+            return Ok(Applied::Repeat);
+        }
+        let mut result = self.project(id, &prepared, fact.deleted).await?;
+        // Different machines can observe different intermediate totals. Keep
+        // prior credits and quarantine overlapping or contradictory usage.
+        if let Some(span) = &fact.span
+            && matches!(result, Applied::New | Applied::Revised)
+            && !fact.deleted
+        {
+            let fresh = matches!(result, Applied::New) && fact.retained.is_none();
+            let mut appends = if fresh { previous } else { Appends::default() };
+            if !reserve(&mut self.tx, self.scope, id, span, &mut appends).await? {
+                sqlx::query("UPDATE aue_events SET conflicted=1 WHERE scope=$1 AND event_id=$2")
+                    .bind(self.scope)
+                    .bind(id)
+                    .execute(&mut *self.tx)
+                    .await?;
+                result = Applied::Conflict;
+            } else if fresh {
+                self.appends = appends;
+            }
+        }
+        self.enqueue(id, &prepared, now).await?;
+        Ok(result)
+    }
+
+    /// Suppressed original deliveries can be discarded without a new revision.
+    async fn prepare(&mut self, id: &str, revision: i64, fact: &Fact) -> Result<Option<Revision>> {
         let db = &mut *self.tx;
         if fact.deleted && fact.agent == Agent::Codex {
             // A peer can suppress an interval using a narrower baseline.
@@ -562,208 +662,223 @@ impl Writer<'_> {
                     return Err("incompatible suppression boundary".into());
                 }
             }
-            payload = serde_json::to_string(&canonical)?;
-            digest = fingerprint(self.secret, id, revision, &payload);
-        } else if !fact.deleted {
-            let current: Option<(i64, i64, String, String, i64)> = sqlx::query_as(
+            return Revision::encode(self.secret, id, revision, &canonical).map(Some);
+        }
+        let incoming = Revision::encode(self.secret, id, revision, fact)?;
+        if fact.deleted {
+            return Ok(Some(incoming));
+        }
+        let current: Option<(i64, i64, String, String, i64)> = sqlx::query_as(
                 "SELECT deleted,revision,digest,payload,conflicted FROM aue_events WHERE scope=$1 AND event_id=$2",
             )
             .bind(self.scope)
             .bind(id)
             .fetch_optional(&mut *db)
             .await?;
-            if let Some((deleted, mut rev, mut prior_digest, mut prior_payload, conflicted)) =
-                current
-            {
-                if deleted != 0 {
-                    // A logical deletion keeps earlier normalized history.
-                    // A replica's delayed correction belongs to that history,
-                    // but must never recreate data after retention or win.
-                    if revision == 1 {
-                        return Ok(Applied::Older);
-                    }
-                    let original = sqlx::query_as(
-                        "SELECT revision,digest,payload FROM aue_revisions
+        let Some((deleted, mut rev, mut prior_digest, mut prior_payload, conflicted)) = current
+        else {
+            return Ok(Some(incoming));
+        };
+        if deleted != 0 {
+            // A logical deletion keeps earlier normalized history.
+            // A replica's delayed correction belongs to that history,
+            // but must never recreate data after retention or win.
+            if revision == 1 {
+                return Ok(None);
+            }
+            let original = sqlx::query_as(
+                "SELECT revision,digest,payload FROM aue_revisions
                          WHERE scope=$1 AND event_id=$2 AND revision=1 ORDER BY digest LIMIT 1",
-                    )
-                    .bind(self.scope)
-                    .bind(id)
-                    .fetch_optional(&mut *db)
-                    .await?;
-                    let Some(original) = original else {
-                        for span in fact.retained.iter().flatten() {
-                            if !recovery::covered(db, self.scope, id, span).await? {
-                                return Err("unprotected stale correction".into());
-                            }
-                        }
-                        return Ok(Applied::Older);
-                    };
-                    (rev, prior_digest, prior_payload) = original;
+            )
+            .bind(self.scope)
+            .bind(id)
+            .fetch_optional(&mut *db)
+            .await?;
+            let Some(original) = original else {
+                for span in fact.retained.iter().flatten() {
+                    if !recovery::covered(db, self.scope, id, span).await? {
+                        return Err("unprotected stale correction".into());
+                    }
                 }
-                if prior_digest != digest {
-                    // Receipts bind the incoming payload. The ledger binds the
-                    // first attribution, including on corrections from a replica.
-                    if fingerprint(self.secret, id, rev, &prior_payload) != prior_digest {
-                        return Err("invalid prior fingerprint".into());
-                    }
-                    let prior: Fact = serde_json::from_str(&prior_payload)?;
-                    let mut canonical = fact.clone();
-                    canonical.project.clone_from(&prior.project);
-                    canonical.task.clone_from(&prior.task);
-                    // A quantity correction changes only output. A compatible
-                    // fragment can arrive before or after that correction,
-                    // including on another replica. Preserve both time bounds.
-                    if revision != rev
-                        && prior.agent == Agent::Claude
-                        && deleted == 0
-                        && conflicted == 0
-                    {
-                        let (newer, older) = if revision > rev {
-                            (&canonical, &prior)
-                        } else {
-                            (&prior, &canonical)
-                        };
-                        let mut adjusted = older.clone();
-                        adjusted.tokens.output = newer.tokens.output;
-                        if let Some(wider) = intervals::merge_fragments(newer, &adjusted) {
-                            canonical = wider;
-                            revision = revision.max(rev);
-                        }
-                    }
-                    if revision == 1
-                        && rev > 1
-                        && deleted == 0
-                        && conflicted == 0
-                        && (canonical.provider.is_some()
-                            || (canonical.agent == Agent::Codex
-                                && canonical.interval_start < prior.interval_start))
-                        && matches_original(db, self.scope, self.secret, id, &prior, &canonical)
-                            .await?
-                    {
-                        // Keep the correction and its reservations. Propagate
-                        // only the route and a wider possible Codex interval.
-                        let provider = canonical.provider;
-                        let start = canonical.interval_start;
-                        canonical = prior.clone();
-                        canonical.provider = provider;
-                        if canonical.agent == Agent::Codex {
-                            canonical.interval_start = prior.interval_start.min(start);
-                        }
-                        revision = rev;
-                    }
-                    if revision > 1 && !canonical.deleted && deleted == 0 {
-                        // A peer may have corrected from a narrower baseline.
-                        if revision > rev && canonical.agent == Agent::Codex && conflicted == 0 {
-                            canonical.interval_start =
-                                prior.interval_start.min(canonical.interval_start);
-                        }
-                        // Preserve the receiver's own selected original across
-                        // independent corrections and retries. A disputed
-                        // initial quantity is not a trustworthy route basis.
-                        if matches!(canonical.agent, Agent::Codex | Agent::Opencode) {
-                            canonical.route_basis = if rev == 1 {
-                                (conflicted == 0).then_some(prior_digest)
-                            } else {
-                                prior.route_basis.clone()
-                            };
-                        }
-                        // A quantity correction cannot settle a route dispute.
-                        canonical.provider =
-                            crate::provider::Service::merge(prior.provider, canonical.provider);
-                    }
-                    if revision > rev
-                        && deleted == 0
-                        && (conflicted != 0 || canonical.span.is_some())
-                    {
-                        let history = recovery::evidence(db, self.scope, self.secret, id).await?;
-                        if conflicted != 0 {
-                            if canonical.agent == Agent::Claude {
-                                let mut times = history.fragment_times;
-                                times.include(&canonical);
-                                times.apply(&mut canonical);
-                            }
-                            // The selected payload alone cannot establish
-                            // a route when the quantities also disagree.
-                            canonical.provider = crate::provider::Service::merge(
-                                history.latest_provider,
-                                canonical.provider,
-                            );
-                        }
-                        if canonical.span.is_some() {
-                            // Bind only established reservations to a correction.
-                            bind_guards(&mut canonical, history.spans)?;
-                        }
-                    } else if revision == rev
-                        && canonical.retained.iter().flatten().all(|s| {
-                            prior
-                                .span
-                                .iter()
-                                .chain(prior.retained.iter().flatten())
-                                .any(|p| contains(p, s))
-                        })
-                    {
-                        // A retry can lack the receiving peer's extra evidence.
-                        canonical.retained.clone_from(&prior.retained);
-                    }
-                    // Never turn a retry into a new user correction. Keep
-                    // weaker receipts immutable and deliver a stronger
-                    // observation once, under the original revision.
-                    if revision == rev
-                        && conflicted == 0
-                        && let Some(merged) = intervals::merge_replay(&prior, &canonical, revision)
-                    {
-                        canonical = merged;
-                        enrichment = Some(match canonical.span.clone() {
-                            Some(span) => Enrichment::Interval(Box::new(span)),
-                            None => Enrichment::Metadata,
-                        });
-                    } else if revision == rev
-                        && rev > 1
-                        && let (Some(old), Some(new)) = (&prior.span, &mut canonical.span)
-                        && (old.session, old.basis, old.start, old.end)
-                            == (new.session, new.basis, new.start, new.end)
-                        && !intervals::inconsistent(old, new)
-                    {
-                        new.comparable.clone_from(&old.comparable);
-                    }
-                    happened = canonical.at;
-                    payload = serde_json::to_string(&canonical)?;
-                    digest = fingerprint(self.secret, id, revision, &payload);
-                }
+                return Ok(None);
+            };
+            (rev, prior_digest, prior_payload) = original;
+        }
+        if prior_digest == incoming.digest {
+            return Ok(Some(incoming));
+        }
+        // Receipts bind the incoming payload. The ledger binds the
+        // first attribution, including on corrections from a replica.
+        if fingerprint(self.secret, id, rev, &prior_payload) != prior_digest {
+            return Err("invalid prior fingerprint".into());
+        }
+        let prior: Fact = serde_json::from_str(&prior_payload)?;
+        let previous = Previous {
+            number: rev,
+            digest: prior_digest,
+            fact: prior,
+            deleted: deleted != 0,
+            conflicted: conflicted != 0,
+        };
+        self.reconcile(id, revision, fact, &previous)
+            .await
+            .map(Some)
+    }
+
+    async fn reconcile(
+        &mut self,
+        id: &str,
+        mut revision: i64,
+        fact: &Fact,
+        previous: &Previous,
+    ) -> Result<Revision> {
+        let prior = &previous.fact;
+        let rev = previous.number;
+        let deleted = previous.deleted;
+        let conflicted = previous.conflicted;
+        let db = &mut *self.tx;
+        let mut canonical = fact.clone();
+        canonical.project.clone_from(&prior.project);
+        canonical.task.clone_from(&prior.task);
+        // A quantity correction changes only output. A compatible
+        // fragment can arrive before or after that correction,
+        // including on another replica. Preserve both time bounds.
+        if revision != rev && prior.agent == Agent::Claude && !deleted && !conflicted {
+            let (newer, older) = if revision > rev {
+                (&canonical, prior)
+            } else {
+                (prior, &canonical)
+            };
+            let mut adjusted = older.clone();
+            adjusted.tokens.output = newer.tokens.output;
+            if let Some(wider) = intervals::merge_fragments(newer, &adjusted) {
+                canonical = wider;
+                revision = revision.max(rev);
             }
         }
-        // Even a losing or retried suppression binds its retained evidence.
-        // A conflicting owner must leave the entire delivery unacknowledged.
-        for span in fact.retained.iter().flatten() {
-            if !recovery::covered(db, self.scope, id, span).await?
-                && !reserve(db, self.scope, id, span, &mut Appends::default()).await?
-            {
-                return Err("cannot preserve retained interval".into());
+        if revision == 1
+            && rev > 1
+            && !deleted
+            && !conflicted
+            && (canonical.provider.is_some()
+                || (canonical.agent == Agent::Codex
+                    && canonical.interval_start < prior.interval_start))
+            && matches_original(db, self.scope, self.secret, id, prior, &canonical).await?
+        {
+            // Keep the correction and its reservations. Propagate
+            // only the route and a wider possible Codex interval.
+            let provider = canonical.provider;
+            let start = canonical.interval_start;
+            canonical = prior.clone();
+            canonical.provider = provider;
+            if canonical.agent == Agent::Codex {
+                canonical.interval_start = prior.interval_start.min(start);
             }
+            revision = rev;
         }
-        let insert = sqlx::query(
-            "INSERT INTO aue_revisions VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
-        )
-        .bind(self.scope)
-        .bind(id)
-        .bind(revision)
-        .bind(&digest)
-        .bind(&payload)
-        .bind(now)
-        .execute(&mut *db)
-        .await?;
-        if insert.rows_affected() == 0 {
-            return Ok(Applied::Repeat);
+        if revision > 1 && !canonical.deleted && !deleted {
+            // A peer may have corrected from a narrower baseline.
+            if revision > rev && canonical.agent == Agent::Codex && !conflicted {
+                canonical.interval_start = prior.interval_start.min(canonical.interval_start);
+            }
+            // Preserve the receiver's own selected original across
+            // independent corrections and retries. A disputed
+            // initial quantity is not a trustworthy route basis.
+            if matches!(canonical.agent, Agent::Codex | Agent::Opencode) {
+                canonical.route_basis = if rev == 1 {
+                    (!conflicted).then(|| previous.digest.clone())
+                } else {
+                    prior.route_basis.clone()
+                };
+            }
+            // A quantity correction cannot settle a route dispute.
+            canonical.provider =
+                crate::provider::Service::merge(prior.provider, canonical.provider);
         }
-        let deleted = i64::from(fact.deleted);
-        let changed=sqlx::query("INSERT INTO aue_events VALUES($1,$2,$3,$4,$5,$6,0,$7)
+        self.retain_evidence(id, revision, previous, &mut canonical)
+            .await?;
+        let mut enrichment = None;
+        // Never turn a retry into a new user correction. Keep
+        // weaker receipts immutable and deliver a stronger
+        // observation once, under the original revision.
+        if revision == rev
+            && !conflicted
+            && let Some(merged) = intervals::merge_replay(prior, &canonical, revision)
+        {
+            canonical = merged;
+            enrichment = Some(match canonical.span.clone() {
+                Some(span) => Enrichment::Interval(Box::new(span)),
+                None => Enrichment::Metadata,
+            });
+        } else if revision == rev
+            && rev > 1
+            && let (Some(old), Some(new)) = (&prior.span, &mut canonical.span)
+            && (old.session, old.basis, old.start, old.end)
+                == (new.session, new.basis, new.start, new.end)
+            && !intervals::inconsistent(old, new)
+        {
+            new.comparable.clone_from(&old.comparable);
+        }
+        let mut prepared = Revision::encode(self.secret, id, revision, &canonical)?;
+        prepared.enrichment = enrichment;
+        Ok(prepared)
+    }
+
+    async fn retain_evidence(
+        &mut self,
+        id: &str,
+        revision: i64,
+        previous: &Previous,
+        canonical: &mut Fact,
+    ) -> Result<()> {
+        let prior = &previous.fact;
+        let rev = previous.number;
+        let db = &mut *self.tx;
+        if revision > rev && !previous.deleted && (previous.conflicted || canonical.span.is_some())
+        {
+            let history = recovery::evidence(db, self.scope, self.secret, id).await?;
+            if previous.conflicted {
+                if canonical.agent == Agent::Claude {
+                    let mut times = history.fragment_times;
+                    times.include(canonical);
+                    times.apply(canonical);
+                }
+                // The selected payload alone cannot establish
+                // a route when the quantities also disagree.
+                canonical.provider =
+                    crate::provider::Service::merge(history.latest_provider, canonical.provider);
+            }
+            if canonical.span.is_some() {
+                // Bind only established reservations to a correction.
+                bind_guards(canonical, history.spans)?;
+            }
+        } else if revision == rev
+            && canonical.retained.iter().flatten().all(|s| {
+                prior
+                    .span
+                    .iter()
+                    .chain(prior.retained.iter().flatten())
+                    .any(|p| contains(p, s))
+            })
+        {
+            // A retry can lack the receiving peer's extra evidence.
+            canonical.retained.clone_from(&prior.retained);
+        }
+        Ok(())
+    }
+
+    async fn project(&mut self, id: &str, prepared: &Revision, deleted: bool) -> Result<Applied> {
+        let db = &mut *self.tx;
+        let revision = prepared.number;
+        let deleted = i64::from(deleted);
+        let changed = sqlx::query("INSERT INTO aue_events VALUES($1,$2,$3,$4,$5,$6,0,$7)
             ON CONFLICT(scope,event_id) DO UPDATE SET revision=excluded.revision,digest=excluded.digest,
             happened=excluded.happened,payload=excluded.payload,conflicted=0,deleted=excluded.deleted
             WHERE (aue_events.deleted=0 AND (excluded.revision>aue_events.revision OR excluded.deleted=1))
                OR (aue_events.deleted=1 AND excluded.deleted=1 AND
                    (excluded.revision,excluded.digest)>(aue_events.revision,aue_events.digest))")
-            .bind(self.scope).bind(id).bind(revision).bind(&digest).bind(happened).bind(&payload).bind(deleted).execute(&mut *db).await?;
-        let mut result = if let Some(span) = &enrichment {
+            .bind(self.scope).bind(id).bind(revision).bind(&prepared.digest).bind(prepared.happened).bind(&prepared.payload).bind(deleted).execute(&mut *db).await?;
+        let result = if let Some(span) = &prepared.enrichment {
             // The insert above retained the new evidence without replacing
             // the existing revision. Check both neighbors before selecting it.
             let conflict = match span {
@@ -773,8 +888,8 @@ impl Writer<'_> {
                 Enrichment::Metadata => false,
             };
             sqlx::query("UPDATE aue_events SET digest=$1,payload=$2,conflicted=$3,happened=$6 WHERE scope=$4 AND event_id=$5")
-                .bind(&digest).bind(&payload).bind(i64::from(conflict))
-                .bind(self.scope).bind(id).bind(happened).execute(&mut *db).await?;
+                .bind(&prepared.digest).bind(&prepared.payload).bind(i64::from(conflict))
+                .bind(self.scope).bind(id).bind(prepared.happened).execute(&mut *db).await?;
             if conflict {
                 Applied::Conflict
             } else {
@@ -787,7 +902,7 @@ impl Writer<'_> {
                 Applied::Revised
             }
         } else {
-            let conflict=sqlx::query("UPDATE aue_events SET conflicted=1 WHERE scope=$1 AND event_id=$2 AND revision=$3 AND deleted=0")
+            let conflict = sqlx::query("UPDATE aue_events SET conflicted=1 WHERE scope=$1 AND event_id=$2 AND revision=$3 AND deleted=0")
                 .bind(self.scope).bind(id).bind(revision).execute(&mut *db).await?;
             if conflict.rows_affected() == 1 {
                 Applied::Conflict
@@ -795,25 +910,11 @@ impl Writer<'_> {
                 Applied::Older
             }
         };
-        // Different machines can observe different intermediate totals. Keep
-        // prior credits and quarantine overlapping or contradictory usage.
-        if let Some(span) = &fact.span
-            && matches!(result, Applied::New | Applied::Revised)
-            && !fact.deleted
-        {
-            let fresh = matches!(result, Applied::New) && fact.retained.is_none();
-            let mut appends = if fresh { previous } else { Appends::default() };
-            if !reserve(db, self.scope, id, span, &mut appends).await? {
-                sqlx::query("UPDATE aue_events SET conflicted=1 WHERE scope=$1 AND event_id=$2")
-                    .bind(self.scope)
-                    .bind(id)
-                    .execute(&mut *db)
-                    .await?;
-                result = Applied::Conflict;
-            } else if fresh {
-                self.appends = appends;
-            }
-        }
+        Ok(result)
+    }
+
+    async fn enqueue(&mut self, id: &str, prepared: &Revision, now: i64) -> Result<()> {
+        let db = &mut *self.tx;
         if let Some(remaining) = &mut self.remaining {
             if *remaining <= 0 {
                 return Err("pending limit".into());
@@ -830,13 +931,13 @@ impl Writer<'_> {
                 .bind(self.installation)
                 .bind(seq)
                 .bind(id)
-                .bind(revision)
-                .bind(&digest)
+                .bind(prepared.number)
+                .bind(&prepared.digest)
                 .bind(now)
                 .execute(&mut *db)
                 .await?;
         }
-        Ok(result)
+        Ok(())
     }
 }
 

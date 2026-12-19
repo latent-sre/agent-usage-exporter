@@ -94,6 +94,10 @@ impl Tokens {
 }
 
 #[derive(Deserialize)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "Keep the provider and checkpoint token field names verbatim"
+)]
 pub struct ClaudeUsage {
     input_tokens: Option<u32>,
     cache_read_input_tokens: Option<u32>,
@@ -116,6 +120,10 @@ impl From<ClaudeUsage> for Tokens {
 
 // Field names also match the original two-field SQLite checkpoint.
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "Keep the provider and checkpoint token field names verbatim"
+)]
 pub struct Totals {
     input_tokens: Option<u64>,
     cached_input_tokens: Option<u64>,
@@ -153,8 +161,8 @@ impl Baseline {
             last,
             high: last,
             remainders: Remainders::default(),
-            observed: time.map(|t| t.unix_timestamp()),
-            nanos: time.map_or(0, |t| t.nanosecond()),
+            observed: time.map(time::OffsetDateTime::unix_timestamp),
+            nanos: time.map_or(0, time::OffsetDateTime::nanosecond),
             last_dated: None,
         }
     }
@@ -316,7 +324,9 @@ impl Span {
         for (field, start, end) in std::iter::once((self.basis, self.start, self.end))
             .chain(self.comparable.iter().copied())
         {
-            if let Some(entry) = fields.get_mut(field as usize) {
+            if let Ok(index) = usize::try_from(field)
+                && let Some(entry) = fields.get_mut(index)
+            {
                 *entry = (start, end);
             }
         }
@@ -338,10 +348,15 @@ impl Span {
         fields
     }
 
-    pub fn validate(&self) -> Result<(), Failure> {
+    fn snapshots(&self) -> (Totals, Totals) {
         let fields = self.endpoints();
         let start = Totals::from_coordinates(fields.map(|(n, _)| n));
         let end = Totals::from_coordinates(fields.map(|(_, n)| n));
+        (start, end)
+    }
+
+    pub fn validate(&self) -> Result<(), Failure> {
+        let (start, end) = self.snapshots();
         start.validate()?;
         end.validate()?;
         end.difference(start)?;
@@ -368,12 +383,12 @@ impl Totals {
             reasoning_output_tokens,
         ] = fields.map(|n| u64::try_from(n).ok());
         Self {
-            total_tokens,
-            output_tokens,
             input_tokens,
             cached_input_tokens,
             cache_write_input_tokens,
+            output_tokens,
             reasoning_output_tokens,
+            total_tokens,
         }
     }
 
@@ -382,7 +397,7 @@ impl Totals {
     pub fn root_baseline(self, (seconds, nanos): (i64, u32)) -> Option<Baseline> {
         let total = self.total_tokens?;
         if self.input_tokens?.checked_add(self.output_tokens?)? != total
-            || !(1..=u32::MAX as u64).contains(&total)
+            || !(1..=u64::from(u32::MAX)).contains(&total)
             || self.cache_write_input_tokens != Some(0)
             || self.cached_input_tokens.is_none()
             || self.reasoning_output_tokens.is_none()

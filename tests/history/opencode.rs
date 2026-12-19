@@ -102,6 +102,37 @@ entries=[{id="c",kind="charge",nano_usd=0},{id="s",kind="subscription",nano_usd=
     );
 }
 
+const OPENAI_RATES: &str = r#"version=1
+currency="USD"
+[[rates]]
+agent="opencode"
+provider="openai"
+model="gpt-5"
+from=0
+until=4
+nano_usd={input=1000,cache_read=100,cache_write=0,output=2000,reasoning=2000}
+"#;
+const ROUTE_STATEMENT: &str = r#"version=1
+account="PRIVATE"
+scope="local"
+currency="USD"
+zone="UTC"
+since="1970-01-01"
+until="1970-01-02"
+[[entries]]
+id="payment"
+kind="payment"
+nano_usd=19900000000
+[[entries]]
+id="subscription"
+kind="subscription"
+nano_usd=20000000000
+[[entries]]
+id="credit"
+kind="credit"
+nano_usd=100000000
+"#;
+
 #[tokio::test]
 async fn compare_scoped_statement_against_only_the_matching_routes() {
     let tmp = tempdir().unwrap();
@@ -123,48 +154,20 @@ async fn compare_scoped_statement_against_only_the_matching_routes() {
         "--statement",
         "bill",
     ];
-    let rates = r#"version=1
-currency="USD"
-[[rates]]
-agent="opencode"
-provider="openai"
-model="gpt-5"
-from=0
-until=4
-nano_usd={input=1000,cache_read=100,cache_write=0,output=2000,reasoning=2000}
-"#;
-    let statement = r#"version=1
-account="PRIVATE"
-scope="local"
-currency="USD"
-zone="UTC"
-since="1970-01-01"
-until="1970-01-02"
-[[entries]]
-id="payment"
-kind="payment"
-nano_usd=19900000000
-[[entries]]
-id="subscription"
-kind="subscription"
-nano_usd=20000000000
-[[entries]]
-id="credit"
-kind="credit"
-nano_usd=100000000
-"#;
+    let rates = OPENAI_RATES;
+    let statement = ROUTE_STATEMENT;
     private(root, "rates", rates);
     private(root, "bill", statement);
     let first = run(root, &scope, &report);
     assert_eq!(first["total"]["unpriced_tokens"], 1080);
-    assert_eq!(first["total"]["estimated_nano_usd"], 620000);
+    assert_eq!(first["total"]["estimated_nano_usd"], 620_000);
     assert!(first["financial"]["charges_nano_usd"].is_null());
     assert!(first["financial"]["net_nano_usd"].is_null());
     let zero = "[[entries]]\nid='charge'\nkind='charge'\nnano_usd=0\n";
     private(root, "bill", &format!("{statement}{zero}"));
     let partial = run(root, &scope, &report);
     assert_eq!(partial["financial"]["charges_nano_usd"], 0);
-    assert_eq!(partial["financial"]["net_nano_usd"], 19900000000_i64);
+    assert_eq!(partial["financial"]["net_nano_usd"], 19_900_000_000_i64);
     assert!(partial["financial"]["estimate_minus_net_nano_usd"].is_null());
     private(
         root,
@@ -191,71 +194,13 @@ nano_usd=100000000
     assert_eq!(complete["total"]["unpriced_tokens"], 0);
     assert_eq!(
         complete["financial"]["estimate_minus_net_nano_usd"],
-        -19899380000_i64
-    );
-    assert_eq!(complete["financial"]["payments_nano_usd"], 19900000000_i64);
-    row_in(&mut db, "later", "other", 86401000, "openai", None).await;
-    run(root, &scope, IMPORT);
-    assert_eq!(
-        run(root, &scope, &report)["financial"]["unsettled_usage"],
-        false
-    );
-    sqlx::query("DELETE FROM session_message WHERE id='later'")
-        .execute(&mut db)
-        .await
-        .unwrap();
-    row_in(&mut db, "PRIVATE-open", "other", 2000, "openai", None).await;
-    for _ in 0..2 {
-        assert_eq!(run(root, &scope, IMPORT)["unfinished"], 1);
-        let pending = run(root, &scope, &report);
-        assert_eq!(pending["total"]["tokens"], 2160);
-        assert_eq!(pending["financial"]["unsettled_usage"], true);
-        assert!(pending["financial"]["estimate_minus_net_nano_usd"].is_null());
-    }
-    sqlx::query("UPDATE session_message SET data=json_set(data,'$.time.completed',3000) WHERE id='PRIVATE-open'").execute(&mut db).await.unwrap();
-    run(root, &scope, IMPORT);
-    let settled = run(root, &scope, &report);
-    assert_eq!(settled["total"]["tokens"], 3240);
-    assert_eq!(settled["financial"]["unsettled_usage"], false);
-    assert_eq!(
-        settled["financial"]["estimate_minus_net_nano_usd"],
-        -19898760000_i64
+        -19_899_380_000_i64
     );
     assert_eq!(
-        run(root, &scope, &["explain"])["lifetime_reconciliation"]["rows"]["unfinished"],
-        3
+        complete["financial"]["payments_nano_usd"],
+        19_900_000_000_i64
     );
-
-    row_in(
-        &mut db,
-        "cross",
-        "other",
-        86390000,
-        "openai",
-        Some(86420000),
-    )
-    .await;
-    run(root, &scope, IMPORT);
-    let crossing = run(root, &scope, &report);
-    assert_eq!(crossing["financial"]["uncertain_intervals"], 1);
-    assert!(crossing["financial"]["estimate_minus_net_nano_usd"].is_null());
-    assert!(crossing["financial"]["difference_max_nano_usd"].is_null());
-    private(
-        root,
-        "rates",
-        &fs::read_to_string(root.join("rates"))
-            .unwrap()
-            .replace("until=4", "until=90000"),
-    );
-    let crossing = run(root, &scope, &report);
-    assert_eq!(
-        crossing["financial"]["difference_min_nano_usd"],
-        -19898760000_i64
-    );
-    assert_eq!(
-        crossing["financial"]["difference_max_nano_usd"],
-        -19898140000_i64
-    );
+    check_late_and_crossing_steps(root, &mut db, &scope, &report).await;
     for bad in [
         statement.replace("PRIVATE", "other"),
         statement.replace("01-02", "01-03"),
@@ -267,6 +212,76 @@ nano_usd=100000000
         private(root, "bill", &bad);
         assert!(!command(root, &scope, &report).status.success());
     }
+}
+
+async fn check_late_and_crossing_steps(
+    root: &Path,
+    db: &mut sqlx::SqliteConnection,
+    scope: &[&str],
+    report: &[&str],
+) {
+    row_in(&mut *db, "later", "other", 86_401_000, "openai", None).await;
+    run(root, scope, IMPORT);
+    assert_eq!(
+        run(root, scope, report)["financial"]["unsettled_usage"],
+        false
+    );
+    sqlx::query("DELETE FROM session_message WHERE id='later'")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    row_in(&mut *db, "PRIVATE-open", "other", 2000, "openai", None).await;
+    for _ in 0..2 {
+        assert_eq!(run(root, scope, IMPORT)["unfinished"], 1);
+        let pending = run(root, scope, report);
+        assert_eq!(pending["total"]["tokens"], 2160);
+        assert_eq!(pending["financial"]["unsettled_usage"], true);
+        assert!(pending["financial"]["estimate_minus_net_nano_usd"].is_null());
+    }
+    sqlx::query("UPDATE session_message SET data=json_set(data,'$.time.completed',3000) WHERE id='PRIVATE-open'").execute(&mut *db).await.unwrap();
+    run(root, scope, IMPORT);
+    let settled = run(root, scope, report);
+    assert_eq!(settled["total"]["tokens"], 3240);
+    assert_eq!(settled["financial"]["unsettled_usage"], false);
+    assert_eq!(
+        settled["financial"]["estimate_minus_net_nano_usd"],
+        -19_898_760_000_i64
+    );
+    assert_eq!(
+        run(root, scope, &["explain"])["lifetime_reconciliation"]["rows"]["unfinished"],
+        3
+    );
+
+    row_in(
+        &mut *db,
+        "cross",
+        "other",
+        86_390_000,
+        "openai",
+        Some(86_420_000),
+    )
+    .await;
+    run(root, scope, IMPORT);
+    let crossing = run(root, scope, report);
+    assert_eq!(crossing["financial"]["uncertain_intervals"], 1);
+    assert!(crossing["financial"]["estimate_minus_net_nano_usd"].is_null());
+    assert!(crossing["financial"]["difference_max_nano_usd"].is_null());
+    private(
+        root,
+        "rates",
+        &fs::read_to_string(root.join("rates"))
+            .unwrap()
+            .replace("until=4", "until=90000"),
+    );
+    let crossing = run(root, scope, report);
+    assert_eq!(
+        crossing["financial"]["difference_min_nano_usd"],
+        -19_898_760_000_i64
+    );
+    assert_eq!(
+        crossing["financial"]["difference_max_nano_usd"],
+        -19_898_140_000_i64
+    );
 }
 
 async fn replay_db(root: &Path, store: &[&str]) {

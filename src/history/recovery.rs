@@ -1,6 +1,9 @@
 //! Scope-aware reconciliation and consistent local snapshots. Only normalized
 //! revisions cross store boundaries. Keep local checkpoints and receipts local.
-use super::*;
+use super::{
+    Agent, AnyConnection, Fact, Key, PathBuf, Result, Serialize, Storage, hex, intervals, key,
+    reader, store,
+};
 use crate::tokens::Span;
 use sqlx::{Any, Connection, Transaction};
 use std::{fs::File, os::unix::fs::OpenOptionsExt};
@@ -16,6 +19,16 @@ pub(super) struct Manifest {
     pending: i64,
     digest: String,
 }
+type Guard = (
+    String,
+    i64,
+    i64,
+    i64,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+);
 type Revision = (String, i64, String, String);
 type ProjectedRevision = (
     String,
@@ -100,16 +113,6 @@ async fn verify_spans(
     checksum: &mut blake3::Hasher,
     expected: u64,
 ) -> Result<()> {
-    type Guard = (
-        String,
-        i64,
-        i64,
-        i64,
-        String,
-        Option<String>,
-        Option<i64>,
-        Option<i64>,
-    );
     let mut cursor = (String::new(), 0i64, 0i64);
     let mut active = 0;
     let mut tail: Option<intervals::Tail> = None;
@@ -171,7 +174,7 @@ async fn verify_spans(
                         }
                         checked_mixed = Some(span.session);
                     }
-                    tail = Some(intervals::Tail::new(span));
+                    tail = Some(intervals::Tail::new(span).ok_or(CounterConflict)?);
                 }
             }
             if !matches(&current) {
@@ -207,16 +210,13 @@ async fn verify_spans(
     Ok(())
 }
 
-async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<Manifest> {
-    let mut result = Manifest::default();
-    let mut checksum = blake3::Hasher::new_keyed(secret);
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM aue_scopes WHERE scope=$1")
-        .bind(scope)
-        .fetch_one(&mut *tx)
-        .await?;
-    if count != 1 {
-        return Err("unknown scope".into());
-    }
+async fn verify_revisions(
+    tx: &mut AnyConnection,
+    scope: &str,
+    secret: &Key,
+    checksum: &mut blake3::Hasher,
+) -> Result<(u64, u64)> {
+    let mut revisions = 0;
     let mut after = Default::default();
     let mut distinct = 0;
     loop {
@@ -277,20 +277,36 @@ async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<M
             }
             checksum.update(row.2.as_bytes());
             after = (row.0, row.1, row.2);
-            result.revisions += 1;
+            revisions += 1;
         }
     }
+    Ok((distinct, revisions))
+}
+
+type Projection = (
+    String,
+    i64,
+    String,
+    String,
+    i64,
+    i64,
+    Option<i64>,
+    Option<i64>,
+);
+
+async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<Manifest> {
+    let mut result = Manifest::default();
+    let mut checksum = blake3::Hasher::new_keyed(secret);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM aue_scopes WHERE scope=$1")
+        .bind(scope)
+        .fetch_one(&mut *tx)
+        .await?;
+    if count != 1 {
+        return Err("unknown scope".into());
+    }
+    let (distinct, revisions) = verify_revisions(tx, scope, secret, &mut checksum).await?;
+    result.revisions = revisions;
     // Scan every projection, including those whose only revision disappeared.
-    type Projection = (
-        String,
-        i64,
-        String,
-        String,
-        i64,
-        i64,
-        Option<i64>,
-        Option<i64>,
-    );
     let mut cursor = String::new();
     let mut active_spans = 0;
     loop {
@@ -522,6 +538,14 @@ async fn copy_scope(
             after = (row.0, revision, row.2);
         }
     }
+    copy_guards(source, dest, scope).await
+}
+
+async fn copy_guards(
+    source: &mut AnyConnection,
+    dest: &mut AnyConnection,
+    scope: &str,
+) -> Result<()> {
     sqlx::query("DELETE FROM aue_spans WHERE scope=$1")
         .bind(scope)
         .execute(&mut *dest)
@@ -618,7 +642,7 @@ impl Migrate {
             )
             .bind(&scope)
             .bind(&expected.digest)
-            .bind(crate::now() as i64)
+            .bind(i64::try_from(crate::now())?)
             .execute(&mut *writer.tx)
             .await?;
             writer.commit().await?;
@@ -841,9 +865,9 @@ impl Retention {
             }
         }
         if self.apply {
-            writer.commit().await?
+            writer.commit().await?;
         } else {
-            writer.tx.rollback().await?
+            writer.tx.rollback().await?;
         }
         println!(
             "{}",

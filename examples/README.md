@@ -38,7 +38,7 @@ Run the file test with `--codex-gaps --alloy` using the source build after PR #4
 
 To compare the [historical checks](../docs/qualification.md#sparse-codex-accounting) offline, run `python3 examples/codex-load.py BEFORE_BINARY AFTER_BINARY`. Use two release builds with the same Rust toolchain. The script creates a fresh SQLite directory per measurement, alternates build order and checks the imported total and idle replay before reporting timings. The mixed case changes which counter advances. A comparison across different primary counters can require scanning earlier reservations.
 
-Add `--incremental` on Linux with `strace` installed to test a single append after 1,024, 4,096 and 16,384 increments. Each synthetic snapshot supplies only total and output. The default trial times six fresh import processes, then counts `pread64` calls during a seventh append with a summary-only trace. Each append adds 20 tokens. Verification must account for the whole session without a conflict.
+Add `--incremental` on Linux with `strace` installed to test a single append after 1,024, 4,096 and 16,384 increments. The default trial times six fresh import processes and counts process-wide `pread64` calls on a seventh append. It compares total and output, steady input and output, one flat output at step two and repeated switches between primary counters. The single plateau catches up at step three. All cases must verify the expected cumulative usage without a conflict. Use `--rounds 8` to reproduce the [mixed append trial](../docs/qualification.md#ordered-append-and-settlement-checks).
 
 ### Health and freshness
 
@@ -61,6 +61,8 @@ For storage coverage, add `--shared-history` to the [OpenCode test](#opencode-an
 The OpenCode check feeds the [Go helper](../docs/preview.md#opencode-go-quota) one synthetic response and verifies 70% rolling, 0% weekly and 50% monthly remaining, three distinct reset timestamps, the supplied observation time, only two fixed durations, independent weekly expiry and recovery to 100% across all five destinations. No provider login or network access is required.
 
 Run `python3 examples/verify.py --grafana-home /usr/share/grafana --opencode --alloy` with the [v0.2 binary](../docs/release.md#run-the-verified-files). The script creates a synthetic SQLite database in WAL mode and appends Codex JSONL. It requires no OpenCode installation or provider credentials.
+
+With a source build that checks restarted OpenCode steps, add `--stale-step`. The first scrape, panel query and decoded Collector points must show only the 1,080 OpenRouter tokens and 80 Codex tokens. The OpenAI completion predates creation by one millisecond. The test repairs it in place and checks all five destinations again.
 
 The original panel must show 2,160 OpenCode tokens and 80 Codex tokens for the same model. The provider panel splits the 2,160 evenly between OpenAI and OpenRouter and adds 80 to OpenAI using explicit Codex session metadata. Expect 1,160 and 1,080. A pre-fork copy contributes zero. The script checks both panels against the raw scrape, Prometheus and decoded OTLP HTTP and gRPC results. Never add the two panels together. The harness also imports both inputs twice during live collection. Expect 2,240 historical tokens after replay. A fresh OpenRouter completion then raises both the live and historical totals to 3,320, including Codex.
 

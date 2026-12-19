@@ -1,5 +1,6 @@
 //! Synthetic cumulative snapshots, including files delivered out of order.
 use super::*;
+use std::{fmt::Write as _, io::Write as _};
 
 fn point(second: u8, n: u64) -> Value {
     json!({"type":"event_msg","timestamp":format!("2026-01-01T00:00:{second:02}Z"),
@@ -154,7 +155,6 @@ fn mixed_cumulative_fields_do_not_create_a_second_credit() {
         if order[1] == "sparse" {
             next["payload"]["info"]["total_token_usage"]["total_tokens"] = Value::Null;
         }
-        use std::io::Write;
         writeln!(
             fs::OpenOptions::new()
                 .append(true)
@@ -250,8 +250,8 @@ fn contiguous_copies_keep_coverage_in_every_file_order() {
                 root,
                 &format!("logs/{i}.jsonl"),
                 &[
-                    point(j as u8, totals[j]),
-                    point((j + 1) as u8, totals[j + 1]),
+                    point(u8::try_from(j).unwrap(), totals[j]),
+                    point(u8::try_from(j + 1).unwrap(), totals[j + 1]),
                 ],
             );
         }
@@ -413,7 +413,7 @@ fn first_response_needs_a_proven_root_and_matching_complete_counts() {
             "child" => h["payload"]["session_id"] = json!("other"),
             "base" => {
                 h["payload"]["history_base"] =
-                    json!({"thread_id":"older","end_ordinal_exclusive":1})
+                    json!({"thread_id":"older","end_ordinal_exclusive":1});
             }
             "partial" => {
                 for field in ["total_token_usage", "last_token_usage"] {
@@ -868,7 +868,6 @@ fn oversized_replacement_header_blocks_later_inherited_increments() {
         let tmp = tempdir().unwrap();
         let root = tmp.path();
         segment(root, "session", &[point(1, 80)]);
-        use std::io::Write;
         let mut file = fs::OpenOptions::new()
             .append(true)
             .open(root.join("session"))
@@ -1377,7 +1376,6 @@ fn sparse_subtotals_cannot_outgrow_total_or_move_the_baseline() {
         let result = run(root, &[], &["import", "--codex", "session"]);
         assert_eq!(result["accepted"], 0);
         assert_eq!(result["ambiguous"], 1);
-        use std::io::Write;
         let mut file = fs::OpenOptions::new()
             .append(true)
             .open(root.join("session"))
@@ -1397,7 +1395,7 @@ fn materialized_subagent_keeps_only_child_usage_across_checkpoints_and_copies() 
     let path = root.join("child");
     let mut body = String::new();
     for (i, r) in rows.iter().enumerate() {
-        body += &format!("{r}\n");
+        writeln!(body, "{r}").unwrap();
         fs::write(&path, &body).unwrap();
         let import = run(root, &[], &["import", "--codex", "child"]);
         assert_eq!(import["ambiguous"], 0, "row {i}: {import}");
@@ -1436,7 +1434,7 @@ fn materialized_subagent_requires_consistent_lineage() {
             "wrong_session" => rows[0]["payload"]["session_id"] = json!("other"),
             "wrong_spawn" => {
                 rows[0]["payload"]["source"]["subagent"]["thread_spawn"]["parent_thread_id"] =
-                    json!("other")
+                    json!("other");
             }
             "wrong_embedded" => rows[1]["payload"]["id"] = json!("other"),
             "missing" => {
@@ -1446,7 +1444,7 @@ fn materialized_subagent_requires_consistent_lineage() {
             "attached" => rows[0]["payload"]["attached_thread"] = json!(true),
             "base" => {
                 rows[0]["payload"]["history_base"] =
-                    json!({"thread_id":"parent","end_ordinal_exclusive":1})
+                    json!({"thread_id":"parent","end_ordinal_exclusive":1});
             }
             "fork_end" => rows[0]["payload"]["forked_from_ordinal_exclusive"] = json!(2),
             "outside" => rows[0]["payload"]["subagent_history_start_ordinal"] = json!(1),
@@ -1454,11 +1452,10 @@ fn materialized_subagent_requires_consistent_lineage() {
             "no_parent" => rows[0]["payload"]["parent_thread_id"] = Value::Null,
             _ => rows.insert(5, rows[1].clone()),
         }
-        fs::write(
-            tmp.path().join("child"),
-            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
-        )
-        .unwrap();
+        let mut file = fs::File::create(tmp.path().join("child")).unwrap();
+        for row in &rows {
+            writeln!(file, "{row}").unwrap();
+        }
         let import = run(tmp.path(), &[], &["import", "--codex", "child"]);
         assert_eq!(import["accepted"], 0, "{case}: {import}");
         assert!(
