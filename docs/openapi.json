@@ -20,6 +20,22 @@
         }
       }
     },
+    "/api/v1/sessions": {
+      "servers": [{"url": "http://127.0.0.1:9108"}],
+      "get": {
+        "operationId": "localSessions",
+        "security": [{"scrapeToken": []}],
+        "description": "Claude Code status samples in the configured private directory. Session numbers are local to this report. Elapsed time includes idle time. Active seconds are separate process counters.",
+        "responses": {
+          "200": {"description": "Latest readings and comparable intervals", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SessionReport"}}}},
+          "400": {"description": "Query parameter supplied"},
+          "401": {"description": "Missing or incorrect scrape token"},
+          "404": {"description": "Session capture directory or protected dashboard disabled"},
+          "429": {"description": "Another session report is running"},
+          "503": {"description": "Session history unavailable"}
+        }
+      }
+    },
     "/api/v1/usage/daily": {
       "get": {
         "operationId": "dailyUsage",
@@ -184,6 +200,59 @@
           "incomplete_events": {"type": "integer", "minimum": 0}
         }
       },
+      "SessionContext": {
+        "type": ["object","null"],
+        "required": ["used","limit"],
+        "properties": {
+          "used": {"type": "integer", "minimum": 0, "description": "Input tokens including cache reads and writes"},
+          "limit": {"type": "integer", "minimum": 1, "description": "Full window capacity in tokens"}
+        }
+      },
+      "SessionGroup": {
+        "type": "object", "required": ["version","model","workload"],
+        "properties": {
+          "version": {"type": "string", "pattern": "^[0-9]{1,4}\\.[0-9]{1,4}\\.[0-9]{1,4}$"},
+          "model": {"type": "string"},
+          "workload": {"enum": ["coding","review","tests","research","other"]}
+        }
+      },
+      "SessionReport": {
+        "type": "object",
+        "required": ["agent","as_of","samples","excluded_intervals","sessions","comparisons"],
+        "properties": {
+          "agent": {"const": "claude"},
+          "as_of": {"type": "integer", "minimum": 0, "description": "Unix seconds"},
+          "samples": {"type": "integer", "minimum": 0},
+          "excluded_intervals": {"type": "integer", "minimum": 0},
+          "sessions": {"type": "array", "items": {
+            "allOf": [{"$ref": "#/components/schemas/SessionGroup"}],
+            "type": "object", "required": ["session","observed_at","fresh","context","elapsed_ms","api_ms"],
+            "properties": {
+              "session": {"type": "integer", "minimum": 1},
+              "observed_at": {"type": "integer", "minimum": 0, "description": "Unix seconds"},
+              "fresh": {"type": "boolean"},
+              "context": {"$ref": "#/components/schemas/SessionContext", "description": "Null if unavailable or expired"},
+              "elapsed_ms": {"type": "integer", "minimum": 0},
+              "api_ms": {"type": ["integer","null"], "minimum": 0}
+            }
+          }},
+          "comparisons": {"type": "array", "items": {
+            "allOf": [{"$ref": "#/components/schemas/SessionGroup"}],
+            "type": "object", "required": ["totals"],
+            "properties": {"totals": {
+              "type": "object", "required": ["intervals","elapsed_ms","api_intervals","api_ms","context_intervals","peak_context"],
+              "properties": {
+                "intervals": {"type": "integer", "minimum": 1},
+                "elapsed_ms": {"type": "integer", "minimum": 0},
+                "api_intervals": {"type": "integer", "minimum": 0},
+                "api_ms": {"type": ["integer","null"], "minimum": 0},
+                "context_intervals": {"type": "integer", "minimum": 0},
+                "peak_context": {"$ref": "#/components/schemas/SessionContext", "description": "Highest observed fraction at a comparable interval end"}
+              }
+            }}
+          }}
+        }
+      },
       "Activity": {
         "type": "object",
         "required": ["scope","observed_at","quality","classified_tokens","unclassified_tokens","tokens","readers","meters"],
@@ -215,6 +284,9 @@
               "exclusions": {"type": "object", "description": "Observed accounting discrepancy counts by bounded reason since process start. Empty until observed.", "additionalProperties": {"type":"integer","minimum":0}},
               "native_up": {"type": ["boolean","null"], "description": "Both native OTLP and token checks passed, false if either failed, null before validation or when disabled"},
               "quota_up": {"type": ["boolean","null"]},
+              "context_up": {"type": ["boolean","null"], "description": "Latest session store read, independent of sample freshness"},
+              "active_user_seconds": {"type": ["number","null"], "minimum": 0},
+              "active_cli_seconds": {"type": ["number","null"], "minimum": 0},
               "parse_errors": {"type": ["integer","null"], "minimum": 0},
               "discrepancies": {"type": ["integer","null"], "minimum": 0},
               "sessions_started": {"type": ["integer","null"], "minimum": 0},

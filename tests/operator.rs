@@ -347,7 +347,7 @@ async fn fixed_scope_report_api_rejects_overrides_and_writes() {
         doc["paths"]["/api/v1/usage/daily"]["get"]["operationId"],
         "dailyUsage"
     );
-    for route in ["/api/v1/usage/live", "/api/v1/activity"] {
+    for route in ["/api/v1/usage/live", "/api/v1/activity", "/api/v1/sessions"] {
         assert_eq!(
             doc["paths"][route]["get"]["security"][0]["scrapeToken"],
             serde_json::json!([])
