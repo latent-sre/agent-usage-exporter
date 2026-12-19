@@ -80,6 +80,17 @@ pub(super) async fn verify(store: &mut Store, shared: bool) -> Result<Manifest> 
     Ok(result)
 }
 
+#[derive(Debug)]
+struct CounterConflict;
+
+impl std::fmt::Display for CounterConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("overlapping Codex counters")
+    }
+}
+
+impl std::error::Error for CounterConflict {}
+
 // Scan in primary-key order, joining each guard to its already authenticated
 // projection. A credited span has exactly one possible guard key, so counting
 // validated matches also detects missing rows without a query per event.
@@ -101,6 +112,7 @@ async fn verify_spans(
     );
     let mut cursor = (String::new(), 0i64, 0i64);
     let mut active = 0;
+    let mut tail: Option<intervals::Tail> = None;
     loop {
         let rows: Vec<Guard> = sqlx::query_as(
             "SELECT s.session_id,s.basis,s.begin_at,s.finish,s.event_id,e.payload,e.conflicted,e.deleted
@@ -132,8 +144,11 @@ async fn verify_spans(
                     })
             };
             let current: Fact = serde_json::from_str(&payload.ok_or("orphan guard")?)?;
+            // Verify the selected observation even if a correction retained
+            // a wider reservation. Older ledgers can double-count a secondary
+            // field while every primary range and fingerprint remains valid.
             if credited
-                && current.span.as_ref().is_some_and(|span| {
+                && let Some(span) = current.span.as_ref().filter(|span| {
                     session == hex(span.session)
                         && basis == span.basis
                         && end >= span.end
@@ -141,6 +156,13 @@ async fn verify_spans(
                 })
             {
                 active += 1;
+                if let Some(prior) = tail.as_mut().filter(|p| p.same_series(span)) {
+                    if !prior.extend(span, intervals::Check::Verification) {
+                        return Err(CounterConflict.into());
+                    }
+                } else {
+                    tail = Some(intervals::Tail::new(span));
+                }
             }
             if !matches(&current) {
                 // A correction can switch cumulative basis. Preserve the old
@@ -320,14 +342,19 @@ async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<M
 }
 
 impl Storage {
-    pub async fn verify(self) -> Result<()> {
-        let mut store = self.connect(false, false).await?;
-        println!(
-            "{}",
-            serde_json::to_string(
-                &verify(&mut store, self.postgres_file.is_some() && !self.hybrid).await?
-            )?
-        );
+    pub async fn verify(self) -> std::result::Result<(), &'static str> {
+        const FAILED: &str =
+            "History verification failed. Check the selected scope, schema and revision evidence.";
+        let mut store = self.connect(false, false).await.map_err(|_| FAILED)?;
+        let shared = self.postgres_file.is_some() && !self.hybrid;
+        let manifest = verify(&mut store, shared).await.map_err(|error| {
+            if error.is::<CounterConflict>() {
+                "History verification found overlapping Codex counters. Preserve this ledger and compare a separate import before using the totals."
+            } else {
+                FAILED
+            }
+        })?;
+        println!("{}", serde_json::to_string(&manifest).map_err(|_| FAILED)?);
         Ok(())
     }
 }

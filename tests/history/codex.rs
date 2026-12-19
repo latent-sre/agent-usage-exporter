@@ -776,9 +776,9 @@ fn input_output(second: u8, input: u64, output: u64) -> Value {
 }
 
 #[test]
-fn flat_output_still_rejects_reused_input_in_both_orders() {
+fn flat_or_separated_output_ranges_cannot_reuse_input() {
     for (first, second) in [("head", "tail"), ("tail", "head")] {
-        for start in [110, 120, 130] {
+        for (gap, start) in [(0, 110), (0, 120), (0, 130), (5, 110), (5, 120), (5, 130)] {
             let tmp = tempdir().unwrap();
             let root = tmp.path();
             segment(
@@ -789,7 +789,10 @@ fn flat_output_still_rejects_reused_input_in_both_orders() {
             segment(
                 root,
                 "tail",
-                &[input_output(3, start, 20), input_output(4, start + 20, 30)],
+                &[
+                    input_output(3, start, 20 + gap),
+                    input_output(4, start + 20, 30 + gap),
+                ],
             );
             run(root, &[], &["import", "--codex", first]);
             run(
@@ -801,7 +804,7 @@ fn flat_output_still_rejects_reused_input_in_both_orders() {
             let expected = if start == 110 { 30 } else { 60 };
             assert_eq!(
                 report["total"]["tokens"], expected,
-                "{first} first, input {start}"
+                "{first} first, gap {gap}, input {start}"
             );
             assert_eq!(report["conflicts"], u64::from(start == 110));
             assert_eq!(run(root, &[], &["verify"])["tokens"], expected);
@@ -1503,3 +1506,6 @@ fn independent_thread_spawn_needs_parent_agreement_to_credit_first_response() {
         );
     }
 }
+
+#[path = "reconciliation.rs"]
+mod reconciliation;

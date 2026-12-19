@@ -1,7 +1,7 @@
 //! The same transaction and revision rules apply to local and shared stores.
 use super::*;
 use crate::tokens::Span;
-use intervals::Check;
+use intervals::{Check, Placement, Tail};
 use sqlx::{
     Connection,
     any::AnyConnectOptions,
@@ -350,6 +350,7 @@ pub struct Writer<'a> {
     remaining: Option<i64>,
     available: &'a mut Option<i64>,
     secret: &'a Key,
+    tail: Option<Tail>,
 }
 impl Store {
     pub async fn writer(&mut self) -> Result<Writer<'_>> {
@@ -375,6 +376,7 @@ impl Store {
             remaining: self.available,
             available: &mut self.available,
             secret: &self.secret,
+            tail: None,
         })
     }
 }
@@ -430,27 +432,40 @@ fn bind_guards(fact: &mut Fact, guards: Vec<Span>) -> Result<()> {
 // An event may acquire reservations on more than one cumulative basis.
 // A later revision can extend an existing guard but cannot shrink it or
 // take another event's interval. The scope lock covers both operations.
-async fn reserve(db: &mut AnyConnection, scope: &str, id: &str, span: &Span) -> Result<bool> {
-    let session = hex(span.session);
-    if intervals::conflicts(db, scope, id, span, Check::Admission).await? {
-        return Ok(false);
-    }
-    // Guards on a basis are disjoint. The first interval ending after
-    // this start either contains it, blocks it, or leaves room before it.
-    let next = next_guard(db, scope, span).await?;
-    if let Some((start, end, owner)) = next
-        && start < span.end
+async fn reserve(
+    db: &mut AnyConnection,
+    scope: &str,
+    id: &str,
+    span: &Span,
+    tail: &mut Option<Tail>,
+) -> Result<bool> {
+    // Only an ordered append after a single-basis tail can skip the index
+    // probes. The scope lock keeps the evidence stable within this transaction.
+    if !tail
+        .as_mut()
+        .is_some_and(|t| t.extend(span, Check::Admission))
     {
-        if owner != id {
+        *tail = None;
+        let placement = intervals::compare(db, scope, id, span, Check::Admission).await?;
+        if matches!(placement, Placement::Conflict) {
             return Ok(false);
         }
-        if start <= span.start && end >= span.end {
-            return Ok(true);
-        }
-        // Extending the left edge at a shared endpoint cannot hit a
-        // later guard. Other overlaps need independent reconciliation.
-        if end != span.end {
-            return Ok(false);
+        match next_guard(db, scope, span).await? {
+            Some((start, end, owner)) if start < span.end => {
+                if owner != id {
+                    return Ok(false);
+                }
+                if start <= span.start && end >= span.end {
+                    return Ok(true);
+                }
+                // Extending the left edge at a shared endpoint cannot hit
+                // a later guard. Other overlaps need reconciliation.
+                if end != span.end {
+                    return Ok(false);
+                }
+            }
+            None if matches!(placement, Placement::SingleBasis) => *tail = Some(Tail::new(span)),
+            _ => {}
         }
     }
     let guard = sqlx::query(
@@ -459,7 +474,7 @@ async fn reserve(db: &mut AnyConnection, scope: &str, id: &str, span: &Span) -> 
          WHERE aue_spans.event_id=excluded.event_id",
     )
     .bind(scope)
-    .bind(&session)
+    .bind(hex(span.session))
     .bind(span.basis)
     .bind(span.start)
     .bind(span.end)
@@ -516,6 +531,9 @@ impl Writer<'_> {
         if fact.agent == Agent::Codex && !fact.deleted && fact.span.is_none() {
             return Err("missing Codex interval".into());
         }
+        // A replay, enrichment or correction can change earlier evidence.
+        // Carry the shortcut only between consecutive fresh observations.
+        let previous_tail = self.tail.take();
         let mut payload = serde_json::to_string(fact)?;
         let mut digest = fingerprint(self.secret, id, revision, &payload);
         enum Enrichment {
@@ -717,7 +735,7 @@ impl Writer<'_> {
         // A conflicting owner must leave the entire delivery unacknowledged.
         for span in fact.retained.iter().flatten() {
             if !recovery::covered(db, self.scope, id, span).await?
-                && !reserve(db, self.scope, id, span).await?
+                && !reserve(db, self.scope, id, span, &mut None).await?
             {
                 return Err("cannot preserve retained interval".into());
             }
@@ -781,14 +799,19 @@ impl Writer<'_> {
         if let Some(span) = &fact.span
             && matches!(result, Applied::New | Applied::Revised)
             && !fact.deleted
-            && !reserve(db, self.scope, id, span).await?
         {
-            sqlx::query("UPDATE aue_events SET conflicted=1 WHERE scope=$1 AND event_id=$2")
-                .bind(self.scope)
-                .bind(id)
-                .execute(&mut *db)
-                .await?;
-            result = Applied::Conflict;
+            let fresh = matches!(result, Applied::New) && fact.retained.is_none();
+            let mut tail = previous_tail.filter(|_| fresh);
+            if !reserve(db, self.scope, id, span, &mut tail).await? {
+                sqlx::query("UPDATE aue_events SET conflicted=1 WHERE scope=$1 AND event_id=$2")
+                    .bind(self.scope)
+                    .bind(id)
+                    .execute(&mut *db)
+                    .await?;
+                result = Applied::Conflict;
+            } else if fresh {
+                self.tail = tail;
+            }
         }
         if let Some(remaining) = &mut self.remaining {
             if *remaining <= 0 {

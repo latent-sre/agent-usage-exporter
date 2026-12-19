@@ -1,6 +1,8 @@
 //! Token contributions for one observation. None is unknown, including on
 //! either side of a running-total delta. Zero is a real measurement.
+mod constraints;
 use crate::provider::{Exclusion, Failure, Key, key};
+use constraints::Remainders;
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
@@ -141,6 +143,8 @@ pub struct Baseline {
     pub last: Totals,
     #[serde(default)]
     high: Totals,
+    #[serde(default, skip_serializing_if = "Remainders::is_empty")]
+    remainders: Remainders,
 }
 
 impl Baseline {
@@ -148,6 +152,7 @@ impl Baseline {
         Self {
             last,
             high: last,
+            remainders: Remainders::default(),
             observed: time.map(|t| t.unix_timestamp()),
             nanos: time.map_or(0, |t| t.nanosecond()),
             last_dated: None,
@@ -185,35 +190,15 @@ impl Baseline {
         {
             return Err(Failure::Excluded(Exclusion::OutOfOrder));
         }
-        let watermark = |previous: Option<u64>, current: Option<u64>| {
-            if current.zip(previous).is_some_and(|(n, old)| n < old) {
-                Err(Failure::Excluded(Exclusion::CounterRegression))
-            } else {
-                Ok(current.or(previous))
-            }
-        };
-        let h = self.high;
-        let high = Totals {
-            input_tokens: watermark(h.input_tokens, next.input_tokens)?,
-            cached_input_tokens: watermark(h.cached_input_tokens, next.cached_input_tokens)?,
-            cache_write_input_tokens: watermark(
-                h.cache_write_input_tokens,
-                next.cache_write_input_tokens,
-            )?,
-            output_tokens: watermark(
-                h.output_tokens.or(self.last.output_tokens),
-                next.output_tokens,
-            )?,
-            reasoning_output_tokens: watermark(
-                h.reasoning_output_tokens
-                    .or(self.last.reasoning_output_tokens),
-                next.reasoning_output_tokens,
-            )?,
-            total_tokens: watermark(h.total_tokens, next.total_tokens)?,
-        };
-        let tokens = next.difference(self.last)?;
+        let increment = next.difference(self.last)?;
+        let high = self.high.advance_floor(self.last, next, &increment)?;
+        let mut remainders = self.remainders;
+        remainders.include(self.last);
+        remainders.validate(next, high)?;
+        let tokens = increment.classify(next.cache_write_input_tokens)?;
         *self = Self {
             high,
+            remainders,
             last_dated: if time.is_none() {
                 self.timestamp()
             } else {
@@ -238,27 +223,69 @@ fn delta(old: Option<u64>, new: Option<u64>) -> Result<Option<u64>, Failure> {
         .transpose()
 }
 
-#[derive(Default)]
-struct Split {
-    remainder: Option<u64>,
-    part: Option<u64>,
-    inclusive: Option<u64>,
+// Only differences between adjacent readings can earn credit. Totals and
+// validation floors share the same field names but are never classifiable.
+struct Increment(Totals);
+
+enum Breakdown {
+    Missing,
+    Inclusive(u64),
+    Split { remainder: u64, part: u64 },
 }
 
-fn split(whole: Option<u64>, part: Option<u64>) -> Result<Split, Failure> {
-    match (whole, part) {
-        (Some(n), Some(p)) => Ok(Split {
-            remainder: Some(
-                n.checked_sub(p)
+impl Breakdown {
+    fn new(whole: Option<u64>, part: Option<u64>) -> Result<Self, Failure> {
+        match (whole, part) {
+            (None, _) => Ok(Self::Missing),
+            (Some(n), None) => Ok(Self::Inclusive(n)),
+            (Some(n), Some(part)) => Ok(Self::Split {
+                remainder: n
+                    .checked_sub(part)
                     .ok_or(Failure::Excluded(Exclusion::InvalidTotal))?,
-            ),
-            part: Some(p),
-            inclusive: None,
-        }),
-        _ => Ok(Split {
-            inclusive: whole,
-            ..Split::default()
-        }),
+                part,
+            }),
+        }
+    }
+}
+
+impl Increment {
+    fn classify(self, cumulative_writes: Option<u64>) -> Result<Tokens, Failure> {
+        let n = self.0;
+        // Nonzero cache writes have no verified subdivision in this mapping.
+        let reads = match n.cache_write_input_tokens.or(cumulative_writes) {
+            Some(1..) => None,
+            _ => n.cached_input_tokens,
+        };
+        let mut tokens = Tokens {
+            reported: n.total_tokens,
+            ..Tokens::default()
+        };
+        match Breakdown::new(n.input_tokens, reads)? {
+            Breakdown::Missing => {}
+            Breakdown::Inclusive(value) => tokens.input_inclusive = Some(value),
+            Breakdown::Split { remainder, part } => {
+                tokens.input = Some(remainder);
+                tokens.cache_read = Some(part);
+            }
+        }
+        match Breakdown::new(n.output_tokens, n.reasoning_output_tokens)? {
+            Breakdown::Missing => {}
+            Breakdown::Inclusive(value) => tokens.output_inclusive = Some(value),
+            Breakdown::Split { remainder, part } => {
+                tokens.output = Some(remainder);
+                tokens.reasoning = Some(part);
+            }
+        }
+        // Unavailable parents earn no class credit. The independent reported
+        // delta still covers any usage that could not be classified.
+        if let Some(total) = n.total_tokens {
+            tokens.unclassified = Some(
+                total
+                    .checked_sub(tokens.accounted())
+                    .ok_or(Failure::Excluded(Exclusion::InvalidTotal))?,
+            );
+        }
+        Ok(tokens)
     }
 }
 
@@ -277,6 +304,10 @@ pub struct Span {
     #[serde(skip)]
     pub recovered: bool,
 }
+// Six wire fields, then the two parent remainders and eight total remainders.
+pub(crate) const COUNTERS: usize = 16;
+pub(crate) type Bounds = [(Option<u64>, Option<u64>); COUNTERS];
+
 impl Span {
     // Same field order as Totals::span. Incomplete copies may together
     // supply both endpoints of a counter that neither could subtract.
@@ -288,6 +319,21 @@ impl Span {
             if let Some(entry) = fields.get_mut(field as usize) {
                 *entry = (start, end);
             }
+        }
+        fields
+    }
+
+    /// Original receipt coordinates followed by the monotone remainders.
+    /// Derived values only test consistency. They cannot identify an event.
+    pub fn bounds(&self) -> Bounds {
+        let raw = self.endpoints();
+        let start = Totals::from_coordinates(raw.map(|(n, _)| n)).remainders();
+        let end = Totals::from_coordinates(raw.map(|(_, n)| n)).remainders();
+        let mut fields = [(None, None); COUNTERS];
+        fields[..6]
+            .copy_from_slice(&raw.map(|(a, b)| (u64::try_from(a).ok(), u64::try_from(b).ok())));
+        for (slot, pair) in fields[6..].iter_mut().zip(start.into_iter().zip(end)) {
+            *slot = pair;
         }
         fields
     }
@@ -479,57 +525,27 @@ impl Totals {
         Ok(())
     }
 
-    fn difference(self, old: Self) -> Result<Tokens, Failure> {
-        let input = delta(old.input_tokens, self.input_tokens)?;
-        let cached = delta(old.cached_input_tokens, self.cached_input_tokens)?;
-        let writes = delta(old.cache_write_input_tokens, self.cache_write_input_tokens)?;
-        let output = delta(old.output_tokens, self.output_tokens)?;
-        let reasoning = delta(old.reasoning_output_tokens, self.reasoning_output_tokens)?;
-        let reported = delta(old.total_tokens, self.total_tokens)?;
-        Self {
-            input_tokens: input,
-            output_tokens: output,
-            cached_input_tokens: cached,
-            cache_write_input_tokens: writes,
-            reasoning_output_tokens: reasoning,
-            total_tokens: reported,
-        }
-        .validate_parts()?;
-        // Cache writes have no verified subdivision but cannot grow at a fixed total.
-        if reported == Some(0) && writes.is_some_and(|n| n > 0) {
+    fn difference(self, old: Self) -> Result<Increment, Failure> {
+        let amount = Self {
+            input_tokens: delta(old.input_tokens, self.input_tokens)?,
+            cached_input_tokens: delta(old.cached_input_tokens, self.cached_input_tokens)?,
+            cache_write_input_tokens: delta(
+                old.cache_write_input_tokens,
+                self.cache_write_input_tokens,
+            )?,
+            output_tokens: delta(old.output_tokens, self.output_tokens)?,
+            reasoning_output_tokens: delta(
+                old.reasoning_output_tokens,
+                self.reasoning_output_tokens,
+            )?,
+            total_tokens: delta(old.total_tokens, self.total_tokens)?,
+        };
+        amount.validate_parts()?;
+        if amount.total_tokens == Some(0) && amount.cache_write_input_tokens.is_some_and(|n| n > 0)
+        {
             return Err(Failure::Excluded(Exclusion::InvalidTotal));
         }
-        // Nonzero cache writes have no verified subdivision in this mapping.
-        let reads = if writes.is_some_and(|w| w > 0)
-            || (writes.is_none() && self.cache_write_input_tokens.unwrap_or(0) > 0)
-        {
-            None
-        } else {
-            cached
-        };
-        let input = split(input, reads)?;
-        let output = split(output, reasoning)?;
-        let mut tokens = Tokens {
-            input: input.remainder,
-            cache_read: input.part,
-            input_inclusive: input.inclusive,
-            output: output.remainder,
-            reasoning: output.part,
-            output_inclusive: output.inclusive,
-            reported,
-            ..Tokens::default()
-        };
-        // Only subtract disjoint contributions measured across the same endpoints.
-        // A total-only snapshot breaks the class baselines on both sides.
-        let classified: u64 = tokens.classified().iter().filter_map(|(_, n)| *n).sum();
-        if let Some(total) = reported {
-            tokens.unclassified = Some(
-                total
-                    .checked_sub(classified)
-                    .ok_or(Failure::Excluded(Exclusion::InvalidTotal))?,
-            );
-        }
-        Ok(tokens)
+        Ok(Increment(amount))
     }
 
     pub fn identity(self, secret: &Key, session: &Key) -> Key {
@@ -556,3 +572,6 @@ impl Totals {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

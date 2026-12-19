@@ -190,11 +190,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
         Command::UpgradeHistory(args) => {
             return args.run().await.map_err(|_| "Upgrade failed. Check the existing store and both version markers.");
         }
-        Command::Verify(args) => {
-            return args.verify().await.map_err(|_| {
-                "History verification failed. Check the selected scope, schema and revision evidence."
-            });
-        }
+        Command::Verify(args) => return args.verify().await,
         Command::Backup(args)|Command::Restore(args) => {
             return args.run().await.map_err(|_| {
                 "Snapshot failed. Use a private empty destination and verify source history."
