@@ -29,9 +29,10 @@ when = true
 format = '[$output]($style) '
 ```
 
-Append to the existing tmux right status.
+Append to the existing tmux right status. Check `tmux show-options -gv status-right-length` first. A 40-character limit cuts off part of a single weekly reading. The example allows 150 characters. Keep any larger limit you already use. On narrow terminals select one meter with `--agent` and `--bucket`.
 
 ```tmux
+set -g status-right-length 150
 set -ag status-right ' #(agent-usage-exporter status --format tmux --scrape-token-file "$HOME/.config/ai-exporter/scrape.token")'
 ```
 
@@ -42,5 +43,7 @@ For a [Waybar custom module](https://github.com/Alexays/Waybar/wiki/Module:-Cust
 ```
 
 Run `cargo test --locked --test operator` to check the live dashboard, private token permissions, stale and exhausted readings, a stopped listener and a stalled connection. Remove the added module or invocation to roll back.
+
+In isolated Linux trials the Bash and Zsh helpers, a Starship prompt, an attached tmux terminal and Waybar on a headless Sway desktop all displayed `35.0% left 65.0% used reset 10h00m` for the same synthetic weekly meter. The tmux trial used a 190-column terminal with the 150-character limit above. Restore the previous limit when removing the module.
 
 A synthetic Linux amd64 release trial on 2026-12-19 timed 100 fresh invocations against a weekly meter with 35% left. Median and p95 were 1.87 and 4.16 ms online, and 1.44 and 2.47 ms with the server stopped. This measures command startup and rendering on one VM.
