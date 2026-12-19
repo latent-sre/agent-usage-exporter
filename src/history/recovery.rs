@@ -113,6 +113,7 @@ async fn verify_spans(
     let mut cursor = (String::new(), 0i64, 0i64);
     let mut active = 0;
     let mut tail: Option<intervals::Tail> = None;
+    let mut checked_mixed = None;
     loop {
         let rows: Vec<Guard> = sqlx::query_as(
             "SELECT s.session_id,s.basis,s.begin_at,s.finish,s.event_id,e.payload,e.conflicted,e.deleted
@@ -160,9 +161,15 @@ async fn verify_spans(
                     }
                 } else {
                     if tail.as_ref().is_some_and(|t| t.same_session(span))
-                        && !intervals::consistent_bases(tx, scope, &session, basis).await?
+                        && checked_mixed != Some(span.session)
                     {
-                        return Err(CounterConflict.into());
+                        if intervals::ordered_credits(tx, scope, &session, None)
+                            .await?
+                            .is_none()
+                        {
+                            return Err(CounterConflict.into());
+                        }
+                        checked_mixed = Some(span.session);
                     }
                     tail = Some(intervals::Tail::new(span));
                 }

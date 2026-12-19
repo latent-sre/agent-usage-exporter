@@ -1,11 +1,11 @@
 //! Compare copies that use different primary cumulative fields.
 use super::{AnyConnection, Fact, Result, hex};
 mod append;
-mod verify;
+mod mixed;
 use crate::tokens::Span;
 pub(super) use append::{Appends, Tail};
+pub(super) use mixed::{ordered_credits, selects};
 use tokio_stream::StreamExt;
-pub(super) use verify::{consistent_bases, selects};
 
 fn coordinates(span: &Span) -> impl Iterator<Item = (i64, i64, i64)> + '_ {
     std::iter::once((span.basis, span.start, span.end)).chain(span.comparable.iter().copied())
@@ -13,7 +13,8 @@ fn coordinates(span: &Span) -> impl Iterator<Item = (i64, i64, i64)> + '_ {
 
 // A common subtotal or stationary field cannot prove two copies are disjoint.
 fn ranges(span: &Span) -> impl Iterator<Item = (i64, i64, i64)> + '_ {
-    coordinates(span).filter(|&(basis, start, end)| basis <= 2 && start >= 0 && end > start)
+    coordinates(span)
+        .filter(|&(basis, start, end)| (0..=2).contains(&basis) && start >= 0 && end > start)
 }
 
 fn reservation<'a>(fact: &'a Fact, span: &Span, bounds: (i64, i64, i64)) -> Option<&'a Span> {
@@ -97,7 +98,7 @@ pub(super) async fn compare(
         .get(usize::try_from(span.basis)?)
         .copied()
         .ok_or("unknown basis")?;
-    let mut earlier = Some(append::Earlier::new());
+    let mut mixed: Option<append::Earlier> = None;
     let mut rows = sqlx::query_as::<_, (i64, i64, i64, String)>(
         "SELECT s.basis,s.begin_at,s.finish,e.payload FROM aue_spans s
          JOIN aue_events e ON e.scope=s.scope AND e.event_id=s.event_id
@@ -109,34 +110,37 @@ pub(super) async fn compare(
     .bind(other.1)
     .bind(id)
     .bind(check.include_conflicts())
-    .fetch(db);
+    .fetch(&mut *db);
     while let Some(row) = rows.next().await {
         let (basis, begin, end, payload) = row?;
         let fact: Fact = serde_json::from_str(&payload)?;
         let prior = reservation(&fact, span, (basis, begin, end));
-        // A guard from an older revision may lack comparable coordinates.
-        // Its primary coordinates remain authoritative for this interval.
-        if let Some(prior) = prior {
-            if first(span, prior).is_none() {
-                return Ok(None);
-            }
-            if let Some(summary) = &mut earlier {
-                summary.add(prior);
-            }
-        } else {
-            earlier = None;
-            if ranges(span)
-                .find(|r| r.0 == basis)
-                .is_none_or(|(_, a, b)| a < end && begin < b)
-            {
-                return Ok(None);
-            }
+        // Older revisions can lack secondary coordinates. The reserved
+        // primary range still constrains the next observation.
+        let primary = Span {
+            session: span.session,
+            basis,
+            start: begin,
+            end,
+            comparable: Vec::new(),
+            recovered: false,
+        };
+        let prior = prior.unwrap_or(&primary);
+        if first(span, prior).is_none() {
+            return Ok(None);
         }
+        mixed.get_or_insert_default().add(prior);
     }
-    Ok(Some(append::Evidence {
-        tail,
-        others: earlier,
-    }))
+    drop(rows);
+    if let Some(summary) = &mut mixed {
+        // Pairwise reservations can agree even when three partial
+        // observations together imply an impossible input or output.
+        let Some(active) = ordered_credits(db, scope, &session, Some((id, span))).await? else {
+            return Ok(None);
+        };
+        summary.include(active);
+    }
+    Ok(Some(append::Evidence { tail, mixed }))
 }
 
 pub(super) enum Coverage {

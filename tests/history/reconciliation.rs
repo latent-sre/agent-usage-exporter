@@ -344,53 +344,99 @@ fn mixed_counter_imports_require_a_shared_increasing_field_in_every_batch() {
 fn independently_imported_cache_and_uncached_floors_constrain_later_input() {
     // Each pair of files is consistent. Together the first two require
     // at least 100 uncached plus 20 cached tokens at the start of the third.
-    for order in permutations(["uncached", "cache", "input"]) {
+    for order in permutations([0, 1, 2]) {
         for final_input in [110, 120] {
-            let tmp = tempdir().unwrap();
-            let root = tmp.path();
-            let sample = |second, total, input: Option<u64>, cache: Option<u64>| {
-                let mut row = point(second, total);
-                row["payload"]["info"]["total_token_usage"] = json!({
-                    "total_tokens": total, "input_tokens": input, "cached_input_tokens": cache,
-                });
-                row
-            };
-            segment(
-                root,
-                "uncached",
-                &[
-                    sample(1, 190, Some(90), Some(0)),
-                    sample(2, 200, Some(100), Some(0)),
-                ],
-            );
-            segment(
-                root,
-                "cache",
-                &[
-                    sample(3, 220, None, Some(20)),
-                    sample(4, 230, None, Some(20)),
-                ],
-            );
-            segment(
-                root,
-                "input",
-                &[
-                    sample(5, 240, Some(final_input), None),
-                    sample(6, 250, Some(final_input + 10), None),
-                ],
-            );
-            for (index, name) in order.iter().enumerate() {
-                let since = format!("2025-12-0{}", index + 1);
-                let import = run(root, &[], &["import", "--codex", name, "--since", &since]);
-                let conflict = final_input == 110 && index == 2;
-                assert_eq!(
-                    import["conflicts"],
-                    u64::from(conflict),
-                    "{order:?} {name} input={final_input}"
+            for mixed in [false, true] {
+                let tmp = tempdir().unwrap();
+                let root = tmp.path();
+                let sample = |second: u8, input: Option<u64>, cache: Option<u64>| {
+                    let mut row = point(second, 0);
+                    let tick = usize::from(second - 1);
+                    let total = if mixed {
+                        [None, None, None, None, Some(160), Some(180)][tick]
+                    } else {
+                        Some([190, 200, 220, 230, 240, 250][tick])
+                    };
+                    let output = mixed.then_some([10, 20, 21, 25, 30, 40][tick]);
+                    row["payload"]["info"]["total_token_usage"] = json!({
+                        "total_tokens":total, "output_tokens":output, "input_tokens":input,
+                        "cached_input_tokens":cache,
+                    });
+                    row
+                };
+                segment(
+                    root,
+                    "uncached",
+                    &[sample(1, Some(90), Some(0)), sample(2, Some(100), Some(0))],
                 );
-                let expected = (index + 1 - usize::from(conflict)) * 10;
-                assert_eq!(run(root, &[], &["verify"])["tokens"], expected);
+                segment(
+                    root,
+                    "cache",
+                    &[sample(3, None, Some(20)), sample(4, None, Some(20))],
+                );
+                segment(
+                    root,
+                    "input",
+                    &[
+                        sample(5, Some(final_input), None),
+                        sample(6, Some(final_input + 10), None),
+                    ],
+                );
+                // The mixed case has 10 input + 10 output, then 4 output,
+                // then 20 reported. All single-basis segments add 10 each.
+                let increments = if mixed { [20, 4, 20] } else { [10; 3] };
+                let mut expected = 0;
+                for (index, part) in order.into_iter().enumerate() {
+                    let name = ["uncached", "cache", "input"][part];
+                    let since = format!("2025-12-0{}", index + 1);
+                    let import = run(root, &[], &["import", "--codex", name, "--since", &since]);
+                    let conflict = final_input == 110 && index == 2;
+                    assert_eq!(
+                        import["conflicts"],
+                        u64::from(conflict),
+                        "{order:?} {name} input={final_input} mixed={mixed}"
+                    );
+                    if !conflict {
+                        expected += increments[part];
+                    }
+                    assert_eq!(run(root, &[], &["verify"])["tokens"], expected);
+                }
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL"]
+fn verify_three_primary_counters_across_reader_and_replica_pages() {
+    let uri = std::env::var("AUE_TEST_POSTGRES_FILE").unwrap();
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fixture(root);
+    let store = replica(&uri, "three", "queue");
+    // One group credits 20 from total, then 10 input + 5 output without
+    // total, then 10 input while output stays flat. Each index crosses its
+    // 256-row page. Neither the reader nor sync ends on that same boundary.
+    let groups = 258;
+    let points = (0..=groups * 3)
+        .map(|n| {
+            json!({"type":"event_msg","payload":{"type":"token_count","info":{
+                "total_token_usage":{
+                    "input_tokens":10*n,"output_tokens":5*(n-n/3),
+                    "total_tokens":(n%3 != 2).then_some(20*n)
+                }
+            }}})
+        })
+        .collect::<Vec<_>>();
+    segment(root, "three", &points);
+    let imported = run(root, &store, &["import", "--codex", "three"]);
+    assert_eq!(imported["accepted"], groups * 3);
+    assert_eq!(run(root, &store, &["verify"])["tokens"], groups * 45);
+    for expected in [groups * 3, 0] {
+        let synced = run(root, &store, &["sync", "--batch-size", "127"]);
+        assert_eq!(synced["acknowledged"], expected);
+        let manifest = run(root, &store[..8], &["verify"]);
+        assert_eq!(manifest["tokens"], groups * 45);
+        assert_eq!(manifest["conflicts"], 0);
     }
 }

@@ -4,9 +4,9 @@ Unless dated separately, the synthetic benchmarks below ran on a Linux x86-64 VM
 
 ## Sparse Codex accounting
 
-On 2026-12-19 the [counter tests](../src/tokens/tests.rs) exercised all 21,952 triples of valid field selections across five independently omitted counters. Cache writes stayed at zero. On the earlier build a contradictory partial snapshot displaced the baseline and the [synthetic import](../tests/history/reconciliation.rs) retained 20 of 120 tokens. The corrected import retained 80 inclusive output and 40 unclassified. Two separate 30-token claims with overlapping input previously added 60. Both import orders now retain the first 30 and flag the other claim. Three separately imported segments proving 100 uncached, 20 cached, then 110 inclusive input were each compatible in pairs. Together they require at least 120 input. All six import orders now flag the last contradictory claim. All six accept exactly 120. The PostgreSQL tests also exercise all six delivery orders of an original, a correction and a suppression with lost acknowledgments.
+On 2026-12-19 the [counter tests](../src/tokens/tests.rs) exercised all 21,952 triples of valid field selections across five independently omitted counters. Cache writes stayed at zero. On the earlier build a contradictory partial snapshot displaced the baseline and the [synthetic import](../tests/history/reconciliation.rs) retained 20 of 120 tokens. The corrected import retained 80 inclusive output and 40 unclassified. Two separate 30-token claims with overlapping input previously added 60. Both import orders now retain the first 30 and flag the other claim. Three separately imported segments proving 100 uncached, 20 cached, then 110 inclusive input were each compatible in pairs. Together they require at least 120 input. All six import orders flag the last contradictory claim and all six accept exactly 120, both with a single primary counter and with a change from output to total. The PostgreSQL tests also exercise all six delivery orders of an original, a correction and a suppression with lost acknowledgments.
 
-An upgrade test used the release binary from `a3ea577` to create each ledger in both arrival orders. The [verifier](../src/history/intervals/verify.rs) flagged the 60-token projection with overlapping input and a 50-token projection on different primary counters that combined 90 input and at least 50 output into 120 total. It accepted the same 50 credited tokens with a consistent total of 140. All six reports stayed unchanged.
+An upgrade test used the release binary from `a3ea577` to create each ledger in both arrival orders. The [verifier](../src/history/intervals/mixed.rs) flagged the 60-token projection with overlapping input and a 50-token projection on different primary counters that combined 90 input and at least 50 output into 120 total. It accepted the same 50 credited tokens with a consistent total of 140. All six reports stayed unchanged.
 
 The [sparse stack check](../examples/README.md#sparse-codex-counters) matched 1,151 reported before the offline replay and 1,231 after the duplicated 80-token append. The ledger, raw scrape, Prometheus, Grafana query and decoded OTLP HTTP and gRPC outputs agreed. A separate restart from `a3ea577` recovered 1,105 Claude, 37 Codex and 531 agy tokens with zero live credit. These are synthetic results.
 
@@ -14,12 +14,23 @@ The [paired SQLite trial](../examples/README.md#sparse-codex-counters) compared 
 
 | Field coverage | Increments | Import before → after (ms) | Verify before → after (ms) | Idle import before → after (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Detailed | 4,096 | 1,475.9 → 688.6 | 104.3 → 106.2 | 11.7 → 17.6 |
-| Alternating input coverage | 4,096 | 1,466.4 → 690.0 | 103.7 → 104.3 | 16.0 → 10.4 |
-| Total only | 4,096 | 1,167.1 → 675.4 | 96.2 → 97.2 | 11.4 → 10.1 |
-| Mixed primary counters | 1,200 | 1,451.4 → 219.8 | 29.6 → 34.4 | 11.2 → 2.8 |
+| Detailed | 4,096 | 1,450.4 → 671.0 | 104.2 → 107.8 | 16.3 → 8.8 |
+| Alternating input coverage | 4,096 | 1,451.0 → 671.6 | 105.4 → 107.8 | 16.0 → 5.0 |
+| Total only | 4,096 | 1,145.0 → 660.4 | 99.7 → 99.1 | 10.3 → 8.6 |
+| Total and output only | 4,096 | 1,456.3 → 662.9 | 100.9 → 97.7 | 8.4 → 10.3 |
+| Mixed primary counters | 1,200 | 1,423.7 → 217.9 | 28.7 → 33.8 | 10.7 → 2.5 |
 
-The writer reuses ordered evidence only within the transaction holding the account lock. It can skip a backward scan for an ordered total-only append. Returning fields can require another lookup. Mixed streams require a shared increasing counter and compatible bounds. Verification spends an additional 4.8 ms on the mixed fixture to compare active intervals across counters. The short idle timings vary in both directions. Incomparable, out-of-order and disputed intervals still need database checks. These local measurements do not establish PostgreSQL or remote performance.
+The writer reuses ordered evidence only within the transaction holding the account lock. Each pair of mixed intervals requires a shared increasing counter and compatible bounds. Verification took an additional 5.1 ms on the mixed fixture to check active intervals across counters. Short idle timings varied in both directions. Returning fields, out-of-order observations and disputed intervals can still require more database pages. These local measurements do not establish PostgreSQL or remote performance.
+
+A separate [incremental trial](../examples/README.md#sparse-codex-counters) with a temporary memory filesystem measured the partial-counter regression identified during review of `3ec1303`. The old lookup kept reading earlier pages for fields the session never supplied. With only total and output present, one preceding endpoint now suffices. A returning input counter still requires checking earlier evidence. The [regression test](../src/history/intervals/append.rs) checks both cases.
+
+| Prior increments | Median single append before → after (ms) | Separate append before → after (`pread64` calls) |
+| ---: | ---: | ---: |
+| 1,024 | 10.74 → 3.02 | 340 → 36 |
+| 4,096 | 28.02 → 2.95 | 1,261 → 38 |
+| 16,384 | 108.84 → 2.98 | 13,075 → 42 |
+
+The counts include all positional reads by the process. SQLite page layout and caching can change the exact numbers. The [hybrid test](../tests/history/reconciliation.rs) also verified 774 intervals across all three primary counters. Local SQLite and PostgreSQL agreed on 11,610 tokens after 127-entry deliveries. A second sync acknowledged zero.
 
 ## Native cumulative input after RC3 preparation
 

@@ -38,6 +38,8 @@ Run the file test with `--codex-gaps --alloy` using the source build after PR #4
 
 To compare the [historical checks](../docs/qualification.md#sparse-codex-accounting) offline, run `python3 examples/codex-load.py BEFORE_BINARY AFTER_BINARY`. Use two release builds with the same Rust toolchain. The script creates a fresh SQLite directory per measurement, alternates build order and checks the imported total and idle replay before reporting timings. The mixed case changes which counter advances. A comparison across different primary counters can require scanning earlier reservations.
 
+Add `--incremental` on Linux with `strace` installed to test a single append after 1,024, 4,096 and 16,384 increments. Each synthetic snapshot supplies only total and output. The default trial times six fresh import processes, then counts `pread64` calls during a seventh append with a summary-only trace. Each append adds 20 tokens. Verification must account for the whole session without a conflict.
+
 ### Health and freshness
 
 Compare source availability, token collection health, the last successful scan and the age of dated usage. A working reader can be quiet or lack any timestamped events. A source can also be readable while the token format fails validation. Check scrape health separately if the entire exporter disappears.

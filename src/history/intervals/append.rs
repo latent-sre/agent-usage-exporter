@@ -10,37 +10,46 @@ pub(in crate::history) struct Appends([Option<Box<Evidence>>; 3]);
 
 pub(in crate::history) struct Evidence {
     pub(super) tail: Tail,
-    pub(super) others: Option<Earlier>,
+    // Absent for a single basis, where the ordered tail is sufficient.
+    pub(super) mixed: Option<Earlier>,
 }
 
-// Enough to prove separation, never enough to prove a conflict. Require one
-// increasing field shared with every earlier guard and ordered values for all
-// other available fields. Otherwise fall back to individual comparisons.
-pub(super) struct Earlier {
-    common: [bool; 3],
+// The three primary fields have seven non-empty combinations. Every
+// earlier combination must share an increasing field with the next span.
+// A pair can agree on input even if another pair agrees only on output.
+#[derive(Default)]
+pub(in crate::history) struct Earlier {
+    combinations: [bool; 8],
     highest: [Option<u64>; COUNTERS],
 }
 
-impl Earlier {
-    pub(super) fn new() -> Self {
-        Self {
-            common: [true; 3],
-            highest: [None; COUNTERS],
-        }
-    }
+fn increasing(span: &Span) -> usize {
+    ranges(span).fold(0, |mask, (basis, _, _)| mask | (1 << basis))
+}
 
+impl Earlier {
     pub(super) fn add(&mut self, prior: &Span) {
-        let bounds = prior.bounds();
-        for (shared, (a, b)) in self.common.iter_mut().zip(bounds) {
-            *shared &= a.zip(b).is_some_and(|(x, y)| x < y);
-        }
-        for (max, (a, b)) in self.highest.iter_mut().zip(bounds) {
+        self.combinations[increasing(prior)] = true;
+        for (max, (a, b)) in self.highest.iter_mut().zip(prior.bounds()) {
             *max = (*max).max(a).max(b);
         }
     }
 
+    pub(super) fn include(&mut self, other: Self) {
+        for (seen, known) in self.combinations.iter_mut().zip(other.combinations) {
+            *seen |= known;
+        }
+        for (max, known) in self.highest.iter_mut().zip(other.highest) {
+            *max = (*max).max(known);
+        }
+    }
+
     pub(super) fn precedes(&self, next: &Span) -> bool {
-        ranges(next).any(|(basis, _, _)| self.common.get(basis as usize) == Some(&true))
+        let fields = increasing(next);
+        self.combinations
+            .iter()
+            .enumerate()
+            .all(|(mask, seen)| !seen || mask & fields != 0)
             && next.fits_after(self.highest)
             && self
                 .highest
@@ -58,9 +67,9 @@ impl Appends {
         if let Some(proof) = slot
             && proof.tail.covers_fields(span)
             && proof
-                .others
+                .mixed
                 .as_ref()
-                .is_some_and(|other| other.precedes(span))
+                .is_none_or(|prior| prior.precedes(span))
             && proof.tail.extend(span)
         {
             return true;
@@ -71,22 +80,23 @@ impl Appends {
     }
 
     pub(in crate::history) fn remember(&mut self, proof: Evidence) {
-        if proof.others.is_some()
-            && let Some(slot) = self.0.get_mut(proof.tail.basis as usize)
-        {
+        if let Some(slot) = self.0.get_mut(proof.tail.basis as usize) {
             *slot = Some(Box::new(proof));
         }
     }
 
-    // The next candidate can use a different primary field. Include this
-    // new reservation in every other proof for the same session.
+    // The first switch of basis invalidates a single-basis shortcut.
+    // Established mixed runs must include every new reservation.
     pub(in crate::history) fn inserted(&mut self, span: &Span) {
-        for proof in self.0.iter_mut().flatten() {
-            if proof.tail.session == span.session
-                && proof.tail.basis != span.basis
-                && let Some(others) = &mut proof.others
+        for slot in &mut self.0 {
+            if let Some(proof) = slot
+                && proof.tail.same_session(span)
             {
-                others.add(span);
+                if let Some(mixed) = &mut proof.mixed {
+                    mixed.add(span);
+                } else if proof.tail.basis != span.basis {
+                    *slot = None;
+                }
             }
         }
     }
@@ -150,17 +160,17 @@ impl Tail {
             .all(|(known, (lo, hi))| known.is_some() || (lo < 0 && hi < 0))
     }
 
-    // A prior endpoint reporting total, output and input bounds their
-    // unreported components. Stop only if every other field seen since
-    // then is also present there. A returning field forces a fresh lookup.
+    // One observed endpoint bounds a continuation using only those fields.
+    // For example, total minus output already bounds all unreported input.
+    // Do not cross a missing field that appears in the candidate or anywhere
+    // between it and this endpoint. A returning field forces a fresh lookup.
     pub(super) fn covers_append(&self, prior: &Span, span: &Span) -> bool {
-        let fields = prior.endpoints();
-        fields[..3].iter().all(|&(_, n)| n >= 0)
-            && fields
+        self.covers_fields(span)
+            && prior
+                .endpoints()
                 .iter()
                 .zip(self.last)
                 .all(|(&(_, n), known)| n >= 0 || known.is_none())
-            && self.covers_fields(span)
     }
 
     pub(in crate::history) fn extend(&mut self, span: &Span) -> bool {
@@ -189,5 +199,48 @@ impl Tail {
         self.end = span.end;
         self.last = last;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn segment(start: i64, input: Option<i64>) -> Span {
+        let mut comparable = vec![(1, start - 40, start - 20)];
+        if let Some(n) = input {
+            comparable.push((2, n, n));
+        }
+        Span {
+            session: [0; 32],
+            basis: 0,
+            start,
+            end: start + 20,
+            comparable,
+            recovered: false,
+        }
+    }
+
+    #[test]
+    fn stable_partial_shape_needs_only_its_neighbor_until_a_field_returns() {
+        // Total and output alone are common. Their difference stays 40.
+        let prior = segment(100, None);
+        let next = segment(120, None);
+        let mut tail = Tail::before(&next);
+        tail.include_earlier(&prior);
+        assert!(tail.covers_append(&prior, &next), "unbounded prefix scan");
+        assert!(tail.extend(&next));
+
+        // A newly reported 30 input appears to fit but contradicts an
+        // earlier 40. Neither the fast path nor one neighbor can prove it.
+        let sparse = segment(140, Some(30));
+        assert!(!tail.covers_fields(&sparse));
+        let mut scan = Tail::before(&sparse);
+        for row in [&next, &prior] {
+            scan.include_earlier(row);
+            assert!(!scan.covers_append(row, &sparse));
+        }
+        scan.include_earlier(&segment(80, Some(40)));
+        assert!(!scan.extend(&sparse));
     }
 }
