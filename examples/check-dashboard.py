@@ -470,6 +470,11 @@ def verify_forecasts(page, binary, root):
             score = page.get_by_role("table", name="Forecast history", exact=False)
             score.wait_for(timeout=12000)
             assert "Support windows" in score.locator("th").all_text_contents()
+            calibration = page.get_by_role("table", name="Warning calibration", exact=False)
+            first = calibration.locator("tbody tr").first.locator("td").all_text_contents()
+            assert first[:5] == ["Recent", "Warned", "3", "3", "100%"] and first[-1] == "80%"
+            errors = page.get_by_role("table", name="Probability errors", exact=False)
+            assert errors.locator("tbody tr").first.locator("td").all_text_contents() == ["Recent", "2", "0.087", "0"]
             values = score.locator("tbody tr")
             assert values.first.locator("td").all_text_contents() == ["Recent", "3", "1", "0", "0", "0", "3", "60 s"]
             assert values.last.locator("td").all_text_contents() == ["Same weekday", "3", "2", "2", "0", "0", "1", "60 s"]

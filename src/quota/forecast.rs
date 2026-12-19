@@ -342,8 +342,74 @@ fn exhaustion(at: u64, remaining: f64, rate: f64, reset: u64) -> Option<u64> {
     (t < reset).then_some(t)
 }
 
+// Keep calibration separate for each meter, predictor and forecast class.
+// A reset contributes once, only after its outcome has become observable.
+#[derive(Default)]
+struct Outcomes {
+    windows: u32,
+    exhausted: u32,
+}
+
+impl Outcomes {
+    fn probability(&self) -> Option<f64> {
+        // Add one outcome of each kind to avoid certainty from a short run.
+        (self.windows > 0)
+            .then(|| (f64::from(self.exhausted) + 1.0) / (f64::from(self.windows) + 2.0))
+    }
+
+    fn summary(&self) -> Value {
+        if self.windows == 0 {
+            return json!({"windows":0,"exhausted":0,"rate":null,"wilson_95":null,"next_probability":null});
+        }
+        let n = f64::from(self.windows);
+        let p = f64::from(self.exhausted) / n;
+        let z = 1.959_963_984_540_054;
+        let scale = 1.0 + z * z / n;
+        let center = (p + z * z / (2.0 * n)) / scale;
+        let half = z * ((p * (1.0 - p) + z * z / (4.0 * n)) / n).sqrt() / scale;
+        json!({"windows":self.windows, "exhausted":self.exhausted,
+            "rate":rounded(p),"next_probability":self.probability().map(rounded),
+            "wilson_95":[rounded((center-half).max(0.0)),rounded((center+half).min(1.0))]})
+    }
+}
+
+#[derive(Default)]
+struct Calibration {
+    warning: Outcomes,
+    no_warning: Outcomes,
+    tested: u32,
+    squared_error: f64,
+    binary_errors: u32,
+}
+impl Calibration {
+    fn record(&mut self, warned: bool, exhausted: bool) {
+        let class = if warned {
+            &mut self.warning
+        } else {
+            &mut self.no_warning
+        };
+        // Score the earlier estimate before admitting this observation.
+        if let Some(probability) = class.probability() {
+            self.tested += 1;
+            self.squared_error += (probability - f64::from(exhausted)).powi(2);
+            self.binary_errors += u32::from(warned != exhausted);
+        }
+        class.windows += 1;
+        class.exhausted += u32::from(exhausted);
+    }
+
+    fn summary(&self) -> Value {
+        let mean = |sum| (self.tested > 0).then(|| rounded(sum / f64::from(self.tested)));
+        json!({"warning":self.warning.summary(),"no_warning":self.no_warning.summary(),
+            "tested":self.tested,"brier":mean(self.squared_error),
+            "binary_brier":mean(f64::from(self.binary_errors))})
+    }
+}
+
 #[derive(Default, Serialize)]
 struct Score {
+    #[serde(skip)]
+    calibration: Calibration,
     windows: usize,
     withheld: usize,
     false_warnings: usize,
@@ -365,6 +431,8 @@ impl Score {
             self.withheld += 1;
             return;
         };
+        self.calibration
+            .record(prediction.at.is_some(), actual.is_some());
         self.support_windows = prediction.support_windows;
         match (prediction.at, actual) {
             (Some(_), None) => self.false_warnings += 1,
@@ -565,7 +633,9 @@ fn meter(mut rows: Vec<Sample>, as_of: u64, ttl: u64) -> Result<Value> {
         "reset":last.reset,"observed_remaining_percent":last.remaining.map(|n|rounded(n*100.0)),
         "independent_windows":windows,"projection":estimate.as_ref().ok(),"withheld":estimate.err(),
         "backtest":{"prediction_at":"third_observation","excluded":backtest.excluded,
-            "recent":backtest.baseline,"same_weekday_utc":backtest.weekday}
+            "recent":backtest.baseline,"same_weekday_utc":backtest.weekday,
+            "calibration":{"recent":backtest.baseline.calibration.summary(),
+                "same_weekday_utc":backtest.weekday.calibration.summary()}}
     }))
 }
 
