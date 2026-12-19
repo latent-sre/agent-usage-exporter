@@ -1,12 +1,14 @@
 //! SDK readers enqueue immutable cumulative snapshots. A slow receiver can
 //! occupy one worker and its point budget but cannot hold another destination.
-use crate::{Result, metrics::Metrics};
-use opentelemetry_proto::tonic::{
-    collector::metrics::v1::{
-        ExportMetricsServiceRequest as Batch, ExportMetricsServiceResponse as Ack,
-        metrics_service_client::MetricsServiceClient,
-    },
-    metrics::v1::metric::Data,
+use crate::{
+    Result,
+    metrics::Metrics,
+    otlp::{self, Transport},
+};
+use axum::body::Bytes;
+use opentelemetry_proto::tonic::collector::metrics::v1::{
+    ExportMetricsServiceRequest as Batch, ExportMetricsServiceResponse as Ack,
+    metrics_service_client::MetricsServiceClient,
 };
 use opentelemetry_sdk::{
     error::{OTelSdkError, OTelSdkResult},
@@ -15,7 +17,7 @@ use opentelemetry_sdk::{
 use prost::Message;
 use std::{
     sync::{Arc, OnceLock, Weak},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tonic::{Code, transport::Channel};
@@ -25,7 +27,36 @@ const MAX_ACK: usize = 65536;
 const ATTEMPT_LIMIT: u32 = 3;
 const TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
-pub type Observer = Arc<OnceLock<Weak<Metrics>>>;
+
+/// Shared observation and shutdown state for the SDK reader threads.
+#[derive(Clone, Default)]
+pub struct Observer(Arc<Signals>);
+
+#[derive(Default)]
+struct Signals {
+    metrics: OnceLock<Weak<Metrics>>,
+    stopping: OnceLock<Shutdown>,
+}
+
+struct Shutdown {
+    runtime: tokio::runtime::Handle,
+    deadline: Instant,
+}
+
+impl Observer {
+    pub fn attach(&self, metrics: &Arc<Metrics>) {
+        self.0.metrics.get_or_init(|| Arc::downgrade(metrics));
+    }
+
+    /// Give a final cumulative snapshot one attempt timeout to fit in the
+    /// existing point budget. Periodic exports during normal operation never wait.
+    pub fn begin_shutdown(&self) {
+        self.0.stopping.get_or_init(|| Shutdown {
+            runtime: tokio::runtime::Handle::current(),
+            deadline: Instant::now() + TIMEOUT,
+        });
+    }
+}
 
 enum Client {
     Http(reqwest::Client, String),
@@ -47,12 +78,38 @@ struct Queue {
 
 impl Queue {
     fn metrics(&self) -> Option<Arc<Metrics>> {
-        self.observer.get()?.upgrade()
+        self.observer.0.metrics.get()?.upgrade()
     }
     fn update(&self) {
         if let Some(m) = self.metrics() {
             m.backlog(self.name, self.capacity - self.permits.available_permits());
         }
+    }
+
+    async fn reserve(&self, points: usize) -> Option<OwnedSemaphorePermit> {
+        if points > self.capacity {
+            return None;
+        }
+        let points = u32::try_from(points).ok()?;
+        if let Ok(permit) = self.permits.clone().try_acquire_many_owned(points) {
+            return Some(permit);
+        }
+        // The SDK runs the exporter on its own thread outside Tokio. Use
+        // the serving runtime for the timer, leaving both workers runnable.
+        let stop = self.observer.0.stopping.get()?;
+        let deadline = stop.deadline;
+        let permits = self.permits.clone();
+        stop.runtime
+            .spawn(async move {
+                let remaining = deadline.checked_duration_since(Instant::now())?;
+                tokio::time::timeout(remaining, permits.acquire_many_owned(points))
+                    .await
+                    .ok()?
+                    .ok()
+            })
+            .await
+            .ok()
+            .flatten()
     }
 
     async fn run(self, client: Client, mut rx: mpsc::Receiver<Delivery>) {
@@ -73,13 +130,14 @@ impl Queue {
     }
 
     async fn deliver(&self, client: &Client, batch: Batch, count: u64) -> bool {
+        let mut request = client.prepare(batch);
         for attempt in 0..ATTEMPT_LIMIT {
             if attempt > 0
                 && let Some(m) = self.metrics()
             {
                 m.retry(self.name)
             }
-            let result = tokio::time::timeout(TIMEOUT, client.send(&batch))
+            let result = tokio::time::timeout(TIMEOUT, request.send())
                 .await
                 .unwrap_or(Err(Fault::Timeout));
             let Some(m) = self.metrics() else {
@@ -121,9 +179,14 @@ pub struct Sink {
 }
 
 impl Sink {
-    pub fn new(port: u16, grpc: bool, observer: Observer, capacity: usize) -> Result<Self> {
+    pub fn new(
+        port: u16,
+        transport: Transport,
+        observer: Observer,
+        capacity: usize,
+    ) -> Result<Self> {
         let endpoint = format!("http://127.0.0.1:{port}");
-        let client = if grpc {
+        let client = if transport == Transport::Grpc {
             Client::Grpc(Channel::from_shared(endpoint)?.connect_lazy())
         } else {
             Client::Http(
@@ -135,7 +198,7 @@ impl Sink {
             )
         };
         let queue = Queue {
-            name: if grpc { "grpc" } else { "http" },
+            name: transport.name(),
             observer,
             permits: Arc::new(Semaphore::new(capacity)),
             capacity,
@@ -233,20 +296,50 @@ fn retry_after(header: &str) -> Option<Duration> {
         })
 }
 
+// Prepare a single immutable snapshot per delivery. HTTP retries share
+// encoded bytes. Tonic consumes a message on each call, so keep the original.
+enum Request<'client> {
+    Http {
+        client: &'client reqwest::Client,
+        url: &'client str,
+        body: Bytes,
+    },
+    Grpc {
+        client: MetricsServiceClient<Channel>,
+        batch: Batch,
+    },
+}
+
 impl Client {
-    async fn send(&self, batch: &Batch) -> std::result::Result<Ack, Fault> {
+    fn prepare(&self, batch: Batch) -> Request<'_> {
         match self {
-            Self::Grpc(channel) => MetricsServiceClient::new(channel.clone())
-                .max_decoding_message_size(MAX_ACK)
+            Self::Http(client, url) => Request::Http {
+                client,
+                url,
+                body: batch.encode_to_vec().into(),
+            },
+            Self::Grpc(channel) => Request::Grpc {
+                client: MetricsServiceClient::new(channel.clone())
+                    .max_decoding_message_size(MAX_ACK),
+                batch,
+            },
+        }
+    }
+}
+
+impl Request<'_> {
+    async fn send(&mut self) -> std::result::Result<Ack, Fault> {
+        match self {
+            Self::Grpc { client, batch } => client
                 .export(batch.clone())
                 .await
                 .map(|r| r.into_inner())
                 .map_err(Fault::grpc),
-            Self::Http(client, url) => {
+            Self::Http { client, url, body } => {
                 let mut response = client
-                    .post(url)
-                    .header("content-type", "application/x-protobuf")
-                    .body(batch.encode_to_vec())
+                    .post(*url)
+                    .header("content-type", otlp::PROTOBUF)
+                    .body(body.clone())
                     .send()
                     .await
                     .map_err(|_| Fault::Transport)?;
@@ -263,13 +356,11 @@ impl Client {
                     }
                     _ => return Err(Fault::Rejected),
                 }
-                if response
+                let media_type = response
                     .headers()
                     .get("content-type")
-                    .and_then(|s| s.to_str().ok())
-                    .and_then(|s| s.split(';').next())
-                    != Some("application/x-protobuf")
-                {
+                    .and_then(|s| s.to_str().ok());
+                if !otlp::is_protobuf(media_type) {
                     return Err(Fault::Protocol);
                 }
                 let mut data = Vec::new();
@@ -293,14 +384,7 @@ impl PushMetricExporter for Sink {
             .iter()
             .flat_map(|r| &r.scope_metrics)
             .flat_map(|s| &s.metrics)
-            .map(|m| match &m.data {
-                Some(Data::Sum(s)) => s.data_points.len(),
-                Some(Data::Gauge(g)) => g.data_points.len(),
-                Some(Data::Histogram(h)) => h.data_points.len(),
-                Some(Data::ExponentialHistogram(h)) => h.data_points.len(),
-                Some(Data::Summary(s)) => s.data_points.len(),
-                None => 0,
-            })
+            .map(|m| otlp::point_count(m.data.as_ref()))
             .sum::<usize>();
         if let Some(m) = self.queue.metrics() {
             m.snapshot_points(self.queue.name, points);
@@ -308,12 +392,7 @@ impl PushMetricExporter for Sink {
         if points == 0 {
             return Ok(());
         }
-        let Ok(permits) = self
-            .queue
-            .permits
-            .clone()
-            .try_acquire_many_owned(u32::try_from(points).map_err(|_| unavailable())?)
-        else {
+        let Some(permits) = self.queue.reserve(points).await else {
             if let Some(m) = self.queue.metrics() {
                 let reason = if points > self.queue.capacity {
                     "snapshot_too_large"

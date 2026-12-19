@@ -418,8 +418,7 @@ impl Source {
         );
         for (event, credit) in accepted {
             metrics.supported(AGENT, "tokens");
-            metrics.usage(AGENT, &event.usage, credit == Credit::Live);
-            metrics.recovery(AGENT, &event.usage.tokens, credit);
+            metrics.usage(AGENT, &event.usage, credit);
         }
         Ok(Status { ready: !more, more })
     }

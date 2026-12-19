@@ -38,6 +38,22 @@ On 2026-12-19, synthetic Linux amd64 tests with Rust 1.100.1 reproduced three fa
 
 The corrected receiver counted the first 80 once, rejected the conflicting histogram and credited 80 from the corrected sum of 200. The counter retained 100 and credited 80 at 180. The [Codex stack exercise](../examples/README.md) with the local release build matched 1,000 inclusive input, 80 inclusive output and a separate 1,080 reported total at the raw scrape, Prometheus, Grafana and decoded HTTP and gRPC outputs with both Collector and Alloy senders. These checks establish [receiver behavior](preview.md#native-claude-opt-in). They do not establish which client versions send empty histograms.
 
+## Live file retries and delivery
+
+On 2026-12-19 the isolated [rotation exercise](../examples/README.md#restart-recovery) timed out on `a3ea577` after a failed cursor write absorbed the next append into the baseline. With the updated reader, the raw scrape, Prometheus through Alloy, Grafana panel queries and decoded OTLP HTTP and gRPC outputs agreed. An upgrade recovered 1,105 Claude, 37 Codex and 531 agy tokens with zero live usage. A fresh duplicated request added 1,105 live Claude tokens. Rotation, a failed write and a second duplicated request brought that to 2,210, leaving recovery unchanged.
+
+The [file tests](../tests/live/recovery.rs) also killed the process after rejecting an append to the original file. The next start recovered 80 once with zero live credit. The [delivery tests](../tests/live/delivery.rs) filled the HTTP queue while gRPC delivered the new 80. A one-second retry hint let the original HTTP request and final cumulative snapshot finish. A 60-second hint exceeded the shutdown budget and the process exited unsuccessfully without an early retry. These tests do not cover a crash between commit and delivery.
+
+The [reader trial](../examples/README.md#reader-load) compared Linux amd64 release builds of `a3ea577` and the [buffered reader](../src/reader.rs) with Rust 1.100.1, a temporary memory filesystem, isolated loopback, a 50 ms poll interval and a scrape roughly every 10 ms. Each median covers six synthetic runs per revision in alternating order. The padded non-usage rows below precede two copies of a single 80-token event. Timing includes writing the fixture. The read column measures process-wide logical bytes from `/proc/PID/io` (`rchar`). Physical storage traffic can differ.
+
+| Rows × bytes | Logical bytes read before → after | Append to scrape before → after (ms) | Peak RSS before → after (KiB) |
+| --- | ---: | ---: | ---: |
+| 131,072 × 32 | 235,554,001 → 4,329,948 | 642 → 104 | 15,864 → 14,934 |
+| 32,768 × 256 | 63,474,601 → 8,422,876 | 208 → 69 | 15,918 → 14,948 |
+| 2,048 × 16,384 | 33,571,836 → 33,571,836 | 150 → 73 | 15,834 → 14,828 |
+
+In the five-second idle sample with an unfinished row, both builds read zero additional bytes. The process used two CPU ticks before and one after. A single short idle sample cannot establish a CPU saving. These are local synthetic measurements. The [operating limits](preview.md#recovery-boundaries) still apply.
+
 ## v0.2 RC3 preparation
 
 On 2026-12-18 UTC the [merged source](https://github.com/latent-sre/agent-usage-exporter/commit/a88be37b4c17a1d39ddf8cb2b097e185b7b9defe) matched the combined [accounting](https://github.com/latent-sre/agent-usage-exporter/pull/38) and [dashboard](https://github.com/latent-sre/agent-usage-exporter/pull/39) branches. The checked version step on that commit produced tree `1a24b2ccadedbbbbd040ff51e8f285c6364a0aac` before documentation edits.
