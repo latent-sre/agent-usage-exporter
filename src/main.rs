@@ -66,6 +66,8 @@ enum Command {
     Scan(Box<history::Import>),
     /// Import normalized historical facts without changing live metrics.
     Import(Box<history::Import>),
+    /// Compare a verified scope with a fresh, isolated import of the selected sources.
+    RecheckHistory(Box<history::Recheck>),
     /// Summarize reconciled usage across a half-open interval.
     Report(Box<history::Report>),
     /// Include private event references and revision evidence.
@@ -199,6 +201,10 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             "Upgrade failed. Check the existing store and both version markers.",
         ),
         Command::Verify(args) => args.verify().await,
+        Command::RecheckHistory(args) => finish(
+            args.run().await,
+            "History recheck failed. Verify the stored scope, selected inputs and private scratch space. Use a separate empty destination.",
+        ),
         Command::Backup(args) | Command::Restore(args) => finish(
             args.run().await,
             "Snapshot failed. Use a private empty destination and verify source history.",

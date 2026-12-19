@@ -50,7 +50,7 @@ For replicas using different fields, the ledger compares the other increasing cu
 
 ### Reassessing Codex subagents after RC2
 
-RC2 can classify a copied parent header as a session change and withhold subsequent child activity. The newer reader recognizes [the explicit child boundary](metrics.md#first-codex-response). RC2 can also exclude matching Claude fragments that differ only in time. Existing checkpoints do not revisit skipped rows or clear recorded conflicts. Keep the prior ledger and its key. Import the same selected sources into a separate, empty history directory, compare the two reports over the same interval and run `verify`. Reconcile assignments and corrections before switching. Never add the two reports together or delete live checkpoints to repair history.
+RC2 can classify a copied parent header as a session change and withhold subsequent child activity. The newer reader recognizes [the explicit child boundary](metrics.md#first-codex-response). RC2 can also exclude matching Claude fragments that differ only in time. Existing checkpoints do not revisit skipped rows or clear recorded conflicts. Keep the prior ledger and its key and [compare a fresh import](#compare-a-fresh-import).
 
 ### Rechecking older Codex ranges
 
@@ -59,6 +59,42 @@ Run `verify` for each selected scope before trusting totals from earlier builds.
 A [sparse reading](metrics.md#implemented-coverage-with-synthetic-fixtures) can also reveal a contradiction across separate import windows. Verification retains the minimum outside each component and checks whether the components can fit together, even if they appeared in different files. This can flag a previously accepted ledger without changing its stored totals. If earlier reports have unexpected counter regressions, compare a separate import from the original files even when verification passes. The verifier cannot restore missing readings.
 
 The new counter checks use the existing schema, delivery protocol and event identities. Old checkpoints supply only the bounds they retained. A later checkpoint can remember additional lower bounds, including the previously observed uncached and non-reasoning portions. Neither a reader upgrade nor an idle scan revisits previously excluded rows. Use matching builds on peers and restore the earlier binary and saved state together for rollback.
+
+## Compare a fresh import
+
+Use the RC3 source build when an older reader may have skipped usable observations. `verify` checks stored evidence. `recheck-history` also reads the selected originals from the beginning, reconciles copies and verifies the result in private temporary SQLite storage. It opens the original history read-only. Live counters, checkpoints and delivery queues stay unchanged.
+
+Stop writers and preserve a [backup](#recovery-commands). Allow space for a full replay under `TMPDIR`. Use the same paths, account or profile, installation, key, project, task and import bounds as before. The comparison covers the **whole selected scope**. `--since` and `--until` apply only to the input observations, just as for `import`. Different time windows can select different sources even at the same path.
+
+Continue the [local replay example](#local-replay) with the same directory and binary.
+
+```sh
+agent-usage-exporter recheck-history --claude-root sample
+```
+
+Expect 1,080 tokens on both sides, one credited event, two sources, zero `token_delta` and `saved: false`. Check the inventories even when the totals agree.
+
+- `stored` and `replayed` show the credited tokens, events, coverage, exclusions, corrections, deletions and pending deliveries. `token_delta` is replayed minus stored. A positive value can also reflect a deliberate correction or deletion.
+- `events` counts identities present on only one side and matching identities with a changed revision, normalized payload or conflict status. This includes disputed and suppressed entries. Changing interval boundaries can replace one event with two overlapping its former range. Never add the two inventories together.
+- `sources` compares keyed input selections. A changed source can indicate a rotated file, a different file boundary, an incomplete or retired scan, or an unresolved step. Matching row counts, positions and tail checks cannot prove the original archive is intact.
+
+When `save_blockers` is empty, add `--to` to keep a **separate copy of this scope only**. The command replays the inputs again, checks the conditions again and verifies the saved copy. Use an empty private directory outside the original. Keep using an explicit `--key-file` if you supplied one. Otherwise the copy includes the local key.
+
+```sh
+agent-usage-exporter recheck-history --claude-root sample --to candidate
+agent-usage-exporter verify --history-dir candidate
+agent-usage-exporter report --daily
+agent-usage-exporter report --history-dir candidate --daily
+```
+
+| Save blocker | What to check |
+| --- | --- |
+| `source_selection`, `source_boundary` | Check paths, archives, attribution bounds, scan completion and retirement. A replacement file can have the same name and omit earlier usage. |
+| `corrections`, `deletions`, `attribution` | Preserve operator decisions, including retention markers. Check the project and task. A single import cannot reproduce multiple sets of aliases. |
+| `snapshot_history` | An earlier OpenCode message changed or disappeared. A current snapshot cannot settle that disagreement. |
+| `shared_storage`, `pending_deliveries` | Direct PostgreSQL compares the shared scope. Hybrid compares its local scope. Both support preview only. Keep peer history and receipts together. |
+
+Compare daily totals, coverage and [private assignments](#scope-and-corrections) before choosing which history to use. Partial coverage can remain after recovery. An empty blocker list does not certify completeness. Preserve other scopes separately and keep the old ledger and keys for rollback. If verification fails, preserve the original and follow the [manual comparison procedure](#rechecking-older-codex-ranges). Never delete live checkpoints to repair history.
 
 ## Upgrading history
 

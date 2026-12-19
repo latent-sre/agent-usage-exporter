@@ -225,9 +225,25 @@ async fn compare_ledgers(order: [u8; 3], mixed: bool, returning: (u64, u64), cre
         "--key-file",
         "history/local.key",
     ];
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let started = now();
     let compare = |args: &[&str]| {
-        let actual = run(root, &[], args);
-        let rebuilt = run(root, &control, args);
+        let mut actual = run(root, &[], args);
+        let mut rebuilt = run(root, &control, args);
+        if args == ["report"] {
+            // Separate imports can commit on opposite sides of a second.
+            // Validate their observation times independently of accounting.
+            let window = started..=now();
+            for report in [&mut actual, &mut rebuilt] {
+                let last = report["source_lifetime"]["last_import"].take();
+                assert!(last.as_u64().is_some_and(|t| window.contains(&t)));
+            }
+        }
         assert!(
             actual == rebuilt,
             "mismatch for {args:?}, order {order:?}, mixed {mixed}, returning {returning:?}"

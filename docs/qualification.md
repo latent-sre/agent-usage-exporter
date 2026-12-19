@@ -2,6 +2,23 @@
 
 Unless dated separately, the synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The [installed CLI checks](#installed-cli-checks) and [earlier Antigravity check](#antigravity-cli-provider-check) used real clients. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
 
+## History recheck after RC2
+
+On 2026-12-19 the [published RC2](#private-v020-rc2-release) Linux amd64 binary wrote synthetic SQLite ledgers. The RC3 source build used Rust 1.100.1 and static musl. The [recheck](history.md#compare-a-fresh-import) verified the original and a separate replay. The original databases stayed byte-identical. These measurements do not estimate omissions in a particular installation.
+
+| Synthetic case | Stored | Fresh import |
+| --- | --- | --- |
+| Codex with a contradictory intermediate reading | 10 tokens, two ambiguous rows | 30 tokens, one ambiguous row, partial coverage |
+| Same sequence without the contradiction | 30 tokens | 30 tokens, no event changes |
+| Deleted 20-token event | Zero credited | 20 tokens, saving blocked by deletion |
+| 20,002 Claude fragments | 10,001 disputes | 10,000 credits totaling 10,800,000 tokens and one unresolved dispute |
+
+To reproduce the first two cases, use the [sparse fixture](../tests/history/recheck.rs) with initial total 100 on RC2. The next readings show input 50 and output 20 separately. A total of 110 cannot cover simultaneous increases to 60 and 30. Omit that reading for the control. The final two readings show input 50 with output 40 and 50 at totals 120 and 130. A full replay replaces one event identity with two. A second import of the saved copy read zero rows.
+
+The Claude trial paired 10,000 requests with identical 1,080-token usage on consecutive days. The last pair differed by one token. In one run on a temporary memory filesystem the preview took 4.24 seconds and the separate save took 4.55 seconds. The [live rotation exercise](../examples/README.md#sparse-codex-counters) retained 1,261 tokens when only 30 remained on disk. The raw scrape, Prometheus through Alloy, Grafana and decoded OTLP HTTP and gRPC stayed in agreement.
+
+Run `cargo test --locked --test history recheck::` for local regressions and `./ci/verify-postgres` for direct and hybrid previews. In the [paired cache test](../tests/history/append.rs), two otherwise identical reports at `be206a2` differed in `last_import` by one second. A controlled delay confirmed that both counts and verification manifests matched. Checking each timestamp within the trial interval allowed the delay and still rejected an injected one-token difference.
+
 ## Ordered append and settlement checks
 
 On 2026-12-19 a synthetic release-build trial against `ac23225` supplied 100 total tokens, followed by 20 input and 10 output growth while the total was missing. A return at 120 left partial coverage. A return at 130 kept all 50 measured tokens across the three segments. SQLite, direct PostgreSQL and hybrid delivery agreed for all six arrival orders using independent source windows or replicas. The [older-ledger checks](../tests/history/reconciliation.rs) also cover a cache-read increase while input is missing. The new verifier rejected all four contradictory two-file projections created by the old binary and accepted all four consistent controls without rewriting the totals. Alternating binaries on one SQLite history produced 60, 80, 100 and 120 tokens.

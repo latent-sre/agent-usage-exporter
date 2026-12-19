@@ -6,7 +6,7 @@ mod intervals;
 pub use changes::{Correct, Sync};
 pub use demo::demo;
 mod recovery;
-pub use recovery::{Backup, Migrate, Retention};
+pub use recovery::{Backup, Migrate, Recheck, Retention};
 mod report;
 mod retire;
 mod statement;

@@ -852,6 +852,12 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
         assert ledger("import", "--codex", "codex")["accepted"] == 2
         assert ledger("import", "--codex", "codex")["rows"] == 0
         assert ledger("verify")["tokens"] == 1261
+        # The current filename contains only the second generation. Replaying
+        # it must neither discard the earlier 1,231 nor credit the live SDK.
+        diff = ledger("recheck-history", "--codex", "codex")
+        assert diff["stored"]["tokens"] == 1261 and diff["replayed"]["tokens"] == 30
+        assert diff["token_delta"] == -1231 and diff["save_blockers"] == ["source_boundary"]
+        assert ledger("verify")["tokens"] == 1261
         usage([400, 600, 25, 80, 400, 600, 51, 30, 0, 110], live=True)
         print("Verified Codex +30 output, +10 reported and zero replay rows.", flush=True)
     def coverage(value):
