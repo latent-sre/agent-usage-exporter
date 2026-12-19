@@ -89,9 +89,9 @@ pub fn check<S: Snapshot>(dir: &Path) -> bool {
 // normalized file feeds. Codex quota comes from the session reader.
 pub fn sources(config: &crate::config::Serve) -> impl Iterator<Item = Source> {
     [
-        Source::configured::<super::claude::Snapshot>(&config.claude_quota_dir),
-        Source::configured::<super::agy::Snapshot>(&config.agy_quota_dir),
-        Source::configured::<super::opencode::Snapshot>(&config.opencode_quota_dir),
+        Source::configured::<super::claude::Snapshot>(config.claude_quota_dir.as_deref()),
+        Source::configured::<super::agy::Snapshot>(config.agy_quota_dir.as_deref()),
+        Source::configured::<super::opencode::Snapshot>(config.opencode_quota_dir.as_deref()),
     ]
     .into_iter()
     .flatten()
@@ -106,10 +106,10 @@ pub struct Source {
     last: Option<blake3::Hash>,
 }
 impl Source {
-    fn configured<S: Snapshot>(dir: &Option<PathBuf>) -> Option<Self> {
+    fn configured<S: Snapshot>(dir: Option<&Path>) -> Option<Self> {
         Some(Self {
             agent: S::AGENT,
-            dir: dir.clone()?,
+            dir: dir?.to_path_buf(),
             healthy: false,
             check: check::<S>,
             update: Self::read_new::<S>,
@@ -120,7 +120,7 @@ impl Source {
         (self.check)(&self.dir)
     }
     pub fn poll(&mut self, metrics: &Metrics) {
-        (self.update)(self, metrics)
+        (self.update)(self, metrics);
     }
     fn read_new<S: Snapshot>(&mut self, metrics: &Metrics) {
         let Some(quota) = &metrics.quota else {

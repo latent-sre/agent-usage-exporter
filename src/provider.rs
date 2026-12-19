@@ -342,6 +342,69 @@ pub fn observed(row: &[u8]) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(&header.timestamp.or(header.created_at)?, &Rfc3339).ok()
 }
 
+#[derive(Deserialize)]
+struct CodexEvent {
+    ordinal: Option<u64>,
+    payload: CodexPayload,
+}
+#[derive(Deserialize)]
+struct HistoryBase {
+    thread_id: String,
+    end_ordinal_exclusive: u64,
+}
+#[derive(Deserialize)]
+struct CodexPayload {
+    session_id: Option<String>,
+    parent_thread_id: Option<serde::de::IgnoredAny>,
+    subagent_history_start_ordinal: Option<u64>,
+    attached_thread: Option<bool>,
+    model_provider: Option<serde_json::Value>,
+    history_mode: Option<String>,
+    history_base: Option<HistoryBase>,
+    forked_from_ordinal_exclusive: Option<u64>,
+    id: Option<String>,
+    forked_from_id: Option<String>,
+    model: Option<String>,
+    r#type: Option<String>,
+    info: Option<CodexInfo>,
+    cli_version: Option<String>,
+    turn_id: Option<String>,
+    rate_limits: Option<serde::de::IgnoredAny>,
+}
+#[derive(Deserialize)]
+struct CodexInfo {
+    total_token_usage: Totals,
+}
+impl CodexPayload {
+    fn child_after(&self, id: &[u8], ordinal: Option<u64>) -> Option<u64> {
+        // A paginated child starts at the exact exclusive ordinal of
+        // its referenced prefix. Reverts can point to a different base.
+        match (
+            self.history_mode.as_deref(),
+            self.forked_from_id.as_deref(),
+            self.history_base.as_ref(),
+            self.forked_from_ordinal_exclusive,
+        ) {
+            (Some("paginated"), Some(parent), Some(base), Some(end))
+                if identity(Some(parent)).is_some_and(|v| v != id)
+                    && base.thread_id == parent
+                    && base.end_ordinal_exclusive == end
+                    && ordinal == Some(end) =>
+            {
+                Some(end)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Join {
+    Current,
+    Earlier,
+    AtFrontier,
+}
+
 impl Context {
     // A fork header occupies the cutoff ordinal. A subagent's first own
     // record is at its boundary, so that boundary is inclusive.
@@ -360,6 +423,10 @@ impl Context {
         self.root_started = None;
     }
 
+    #[expect(
+        clippy::large_types_passed_by_value,
+        reason = "The checkpoint moves directly into the context on both branches"
+    )]
     pub fn resume_history(&mut self, latest: Baseline) {
         if self.previous.is_none() || self.frontier.is_some() {
             self.frontier = Some(latest);
@@ -406,7 +473,7 @@ impl Context {
                 self.fork |= session_header;
                 Failure::Invalid
             })?;
-        let time = observed.map(|t| t.unix_timestamp());
+        let time = observed.map(time::OffsetDateTime::unix_timestamp);
         let usage = match (agent, header.kind.as_str()) {
             (Agent::Claude, "assistant") => {
                 let c: Claude = decode(row)?;
@@ -478,44 +545,11 @@ impl Context {
         observed: Option<OffsetDateTime>,
         live_cutoff: Option<i64>,
     ) -> Result<Record, Failure> {
-        let time = observed.map(|t| t.unix_timestamp());
-        #[derive(Deserialize)]
-        struct Event {
-            ordinal: Option<u64>,
-            payload: Payload,
-        }
-        #[derive(Deserialize)]
-        struct HistoryBase {
-            thread_id: String,
-            end_ordinal_exclusive: u64,
-        }
-        #[derive(Deserialize)]
-        struct Payload {
-            session_id: Option<String>,
-            parent_thread_id: Option<serde::de::IgnoredAny>,
-            subagent_history_start_ordinal: Option<u64>,
-            attached_thread: Option<bool>,
-            model_provider: Option<serde_json::Value>,
-            history_mode: Option<String>,
-            history_base: Option<HistoryBase>,
-            forked_from_ordinal_exclusive: Option<u64>,
-            id: Option<String>,
-            forked_from_id: Option<String>,
-            model: Option<String>,
-            r#type: Option<String>,
-            info: Option<Info>,
-            cli_version: Option<String>,
-            turn_id: Option<String>,
-            rate_limits: Option<serde::de::IgnoredAny>,
-        }
-        #[derive(Deserialize)]
-        struct Info {
-            total_token_usage: Totals,
-        }
-        let Event {
+        let time = observed.map(time::OffsetDateTime::unix_timestamp);
+        let CodexEvent {
             payload: p,
             ordinal,
-        } = decode::<Event>(row)?;
+        } = decode::<CodexEvent>(row)?;
         if kind == "event_msg"
             && p.r#type.as_deref() == Some("token_count")
             && p.info.is_none()
@@ -537,111 +571,7 @@ impl Context {
             return Err(Failure::Excluded(Exclusion::AmbiguousInheritance));
         }
         match kind {
-            "session_meta" => {
-                let id = identity(p.id.as_deref())
-                    .ok_or(Failure::Excluded(Exclusion::MissingIdentity))?;
-                let session = key(secret, &[b"codex", id]);
-                // Any part of a fork declaration requires a verified boundary,
-                // including when the parent identifier itself is missing.
-                let fork_evidence = p.forked_from_id.is_some()
-                    || p.forked_from_ordinal_exclusive.is_some()
-                    || p.history_base.is_some()
-                    || p.attached_thread.unwrap_or(false);
-                let root = ordinal == Some(0)
-                    && p.history_mode.as_deref() == Some("paginated")
-                    && p.session_id.as_deref() == p.id.as_deref()
-                    && !fork_evidence
-                    && p.subagent_history_start_ordinal.is_none()
-                    && p.parent_thread_id.is_none();
-                if let Some(CopiedPrefix::AwaitingParent(expected)) = self.copied
-                    && !self.fork
-                    && ordinal == Some(1)
-                    && expected == session
-                    && p.session_id.as_deref() == p.id.as_deref()
-                    && p.history_mode.as_deref() == Some("paginated")
-                    && !fork_evidence
-                    && p.parent_thread_id.is_none()
-                    && p.subagent_history_start_ordinal.is_none()
-                {
-                    self.copied = Some(CopiedPrefix::Confirmed);
-                    return Ok(Record::Ignore);
-                }
-                if self.copied.is_some() || self.session.is_some() && self.session != Some(session)
-                {
-                    self.fork = true;
-                    return Err(Failure::Excluded(Exclusion::SessionMismatch));
-                }
-                // A thread spawn is distinct from a referenced fork. An
-                // attached thread, history base, or fork cutoff cannot use
-                // this proof. Check the independent spawn source as well.
-                let parent_id = identity(p.session_id.as_deref());
-                let spawn = ordinal == Some(0)
-                    && p.history_mode.as_deref() == Some("paginated")
-                    && !p.attached_thread.unwrap_or(false)
-                    && p.history_base.is_none()
-                    && p.forked_from_ordinal_exclusive.is_none()
-                    && p.parent_thread_id.is_some()
-                    && parent_id
-                        .is_some_and(|root_id| root_id != id && spawn_matches(row, root_id));
-                let copied = if spawn
-                    && p.subagent_history_start_ordinal.is_some_and(|n| n > 1)
-                    && p.forked_from_id == p.session_id
-                {
-                    parent_id.map(|parent| {
-                        CopiedPrefix::AwaitingParent(key(secret, &[b"codex", parent]))
-                    })
-                } else {
-                    None
-                };
-                let fresh = root
-                    || copied.is_some()
-                    || (spawn && !fork_evidence && p.subagent_history_start_ordinal.is_none());
-                // A paginated child starts at the exact exclusive ordinal of
-                // its referenced prefix. Reverts can point to a different base.
-                let child_after = match (
-                    p.history_mode.as_deref(),
-                    p.forked_from_id.as_deref(),
-                    p.history_base,
-                    p.forked_from_ordinal_exclusive,
-                ) {
-                    (Some("paginated"), Some(parent), Some(base), Some(end))
-                        if identity(Some(parent)).is_some_and(|v| v != id)
-                            && base.thread_id == parent
-                            && base.end_ordinal_exclusive == end
-                            && ordinal == Some(end) =>
-                    {
-                        Some(end)
-                    }
-                    _ => None,
-                };
-                let provider = p.model_provider.map(|v| Service::parse(v.as_str()));
-                let unresolved = fork_evidence && child_after.is_none() && copied.is_none();
-                if self.session != Some(session) {
-                    *self = Self {
-                        session: Some(session),
-                        copied,
-                        provider,
-                        root_started: observed
-                            .filter(|_| fresh)
-                            .map(|t| (t.unix_timestamp(), t.nanosecond())),
-                        child_after,
-                        subagent_start: p.subagent_history_start_ordinal,
-                        fork: unresolved,
-                        ..Self::default()
-                    };
-                    self.version = p.cli_version.filter(|value| valid_version(value));
-                    return Ok(Record::SessionStart {
-                        time,
-                        version: self.version.clone(),
-                        start: (!fork_evidence).then(|| key(secret, &[b"session-start", &session])),
-                    });
-                }
-                self.provider = Service::merge(self.provider, provider);
-                self.fork |= unresolved
-                    || self.child_after != child_after
-                    || self.subagent_start != p.subagent_history_start_ordinal;
-                return Ok(Record::Ignore);
-            }
+            "session_meta" => return self.start_session(secret, row, observed, ordinal, p),
             "turn_context" => {
                 if let Some(t) = observed {
                     let at = (t.unix_timestamp(), t.nanosecond());
@@ -675,10 +605,106 @@ impl Context {
             _ if p.r#type.as_deref() != Some("token_count") => return Ok(Record::Ignore),
             _ => {}
         }
-        let session = self.codex_session()?;
-        let root = self.root_started.take();
-        let total = p.info.ok_or(Failure::Invalid)?.total_token_usage;
-        total.validate()?;
+        self.codex_usage(secret, row, ordinal, observed, live_cutoff, p.info)
+    }
+
+    fn start_session(
+        &mut self,
+        secret: &Key,
+        row: &[u8],
+        observed: Option<OffsetDateTime>,
+        ordinal: Option<u64>,
+        p: CodexPayload,
+    ) -> Result<Record, Failure> {
+        let time = observed.map(OffsetDateTime::unix_timestamp);
+        let id = identity(p.id.as_deref()).ok_or(Failure::Excluded(Exclusion::MissingIdentity))?;
+        let session = key(secret, &[b"codex", id]);
+        // Any part of a fork declaration requires a verified boundary,
+        // including when the parent identifier itself is missing.
+        let fork_evidence = p.forked_from_id.is_some()
+            || p.forked_from_ordinal_exclusive.is_some()
+            || p.history_base.is_some()
+            || p.attached_thread.unwrap_or(false);
+        let root = ordinal == Some(0)
+            && p.history_mode.as_deref() == Some("paginated")
+            && p.session_id.as_deref() == p.id.as_deref()
+            && !fork_evidence
+            && p.subagent_history_start_ordinal.is_none()
+            && p.parent_thread_id.is_none();
+        if let Some(CopiedPrefix::AwaitingParent(expected)) = self.copied
+            && !self.fork
+            && ordinal == Some(1)
+            && expected == session
+            && p.session_id.as_deref() == p.id.as_deref()
+            && p.history_mode.as_deref() == Some("paginated")
+            && !fork_evidence
+            && p.parent_thread_id.is_none()
+            && p.subagent_history_start_ordinal.is_none()
+        {
+            self.copied = Some(CopiedPrefix::Confirmed);
+            return Ok(Record::Ignore);
+        }
+        if self.copied.is_some() || self.session.is_some() && self.session != Some(session) {
+            self.fork = true;
+            return Err(Failure::Excluded(Exclusion::SessionMismatch));
+        }
+        // A thread spawn is distinct from a referenced fork. An
+        // attached thread, history base, or fork cutoff cannot use
+        // this proof. Check the independent spawn source as well.
+        let parent_id = identity(p.session_id.as_deref());
+        let spawn = ordinal == Some(0)
+            && p.history_mode.as_deref() == Some("paginated")
+            && !p.attached_thread.unwrap_or(false)
+            && p.history_base.is_none()
+            && p.forked_from_ordinal_exclusive.is_none()
+            && p.parent_thread_id.is_some()
+            && parent_id.is_some_and(|root_id| root_id != id && spawn_matches(row, root_id));
+        let copied = if spawn
+            && p.subagent_history_start_ordinal.is_some_and(|n| n > 1)
+            && p.forked_from_id == p.session_id
+        {
+            parent_id.map(|parent| CopiedPrefix::AwaitingParent(key(secret, &[b"codex", parent])))
+        } else {
+            None
+        };
+        let fresh = root
+            || copied.is_some()
+            || (spawn && !fork_evidence && p.subagent_history_start_ordinal.is_none());
+        let child_after = p.child_after(id, ordinal);
+        let provider = p.model_provider.map(|v| Service::parse(v.as_str()));
+        let unresolved = fork_evidence && child_after.is_none() && copied.is_none();
+        if self.session != Some(session) {
+            *self = Self {
+                session: Some(session),
+                copied,
+                provider,
+                root_started: observed
+                    .filter(|_| fresh)
+                    .map(|t| (t.unix_timestamp(), t.nanosecond())),
+                child_after,
+                subagent_start: p.subagent_history_start_ordinal,
+                fork: unresolved,
+                ..Self::default()
+            };
+            self.version = p.cli_version.filter(|value| valid_version(value));
+            return Ok(Record::SessionStart {
+                time,
+                version: self.version.clone(),
+                start: (!fork_evidence).then(|| key(secret, &[b"session-start", &session])),
+            });
+        }
+        self.provider = Service::merge(self.provider, provider);
+        self.fork |= unresolved
+            || self.child_after != child_after
+            || self.subagent_start != p.subagent_history_start_ordinal;
+        Ok(Record::Ignore)
+    }
+
+    fn check_live_time(
+        &mut self,
+        time: Option<i64>,
+        live_cutoff: Option<i64>,
+    ) -> Result<(), Failure> {
         if let Some(limit) = live_cutoff {
             // Apply the live time bound before even a baseline or repeat
             // mutates the durable session watermark.
@@ -695,6 +721,48 @@ impl Context {
                 self.previous = None;
             }
         }
+        Ok(())
+    }
+
+    fn join(&self, total: Totals, observed: Option<OffsetDateTime>, has_baseline: bool) -> Join {
+        let Some(latest) = self.frontier else {
+            return Join::Current;
+        };
+        let position = total.position_against(latest.last);
+        let before = position.is_some_and(std::cmp::Ordering::is_lt)
+            && match (observed, latest.timestamp()) {
+                (Some(t), Some(last)) => (t.unix_timestamp(), t.nanosecond()) <= last,
+                (None, None) => true,
+                _ => false,
+            };
+        // An exact join may be the only proof of usage up to a
+        // baseline-only tail. Let the ledger check for prior credit.
+        // A different breakdown at the same endpoint is evidence
+        // for comparison, never a replacement for the shared baseline.
+        if has_baseline && position == Some(std::cmp::Ordering::Equal) {
+            Join::AtFrontier
+        } else if before {
+            Join::Earlier
+        } else {
+            Join::Current
+        }
+    }
+
+    fn codex_usage(
+        &mut self,
+        secret: &Key,
+        row: &[u8],
+        ordinal: Option<u64>,
+        observed: Option<OffsetDateTime>,
+        live_cutoff: Option<i64>,
+        info: Option<CodexInfo>,
+    ) -> Result<Record, Failure> {
+        let time = observed.map(OffsetDateTime::unix_timestamp);
+        let session = self.codex_session()?;
+        let root = self.root_started.take();
+        let total = info.ok_or(Failure::Invalid)?.total_token_usage;
+        total.validate()?;
+        self.check_live_time(time, live_cutoff)?;
         // Stage the join on a copy. No invalid sample may evict the file
         // checkpoint or replace the shared session checkpoint.
         let mut base = self.previous;
@@ -706,25 +774,9 @@ impl Context {
         {
             base = total.root_baseline(start);
         }
-        let mut recovering = false;
-        let mut joining = false;
-        if let Some(latest) = self.frontier {
-            let position = total.position_against(latest.last);
-            let before = position.is_some_and(|p| p.is_lt())
-                && match (observed, latest.timestamp()) {
-                    (Some(t), Some(last)) => (t.unix_timestamp(), t.nanosecond()) <= last,
-                    (None, None) => true,
-                    _ => false,
-                };
-            // An exact join may be the only proof of usage up to a
-            // baseline-only tail. Let the ledger check for prior credit.
-            // A different breakdown at the same endpoint is evidence
-            // for comparison, never a replacement for the shared baseline.
-            joining = base.is_some() && position.is_some_and(|p| p.is_eq());
-            recovering = before || joining;
-            if !recovering {
-                base = Some(latest);
-            }
+        let join = self.join(total, observed, base.is_some());
+        if join == Join::Current {
+            base = self.frontier.or(base);
         }
         let Some(mut old) = base else {
             self.previous = Some(Baseline::new(total, observed));
@@ -732,7 +784,7 @@ impl Context {
         };
         if old.last == total {
             old.repeat(observed);
-            if !recovering {
+            if join == Join::Current {
                 self.frontier = None;
             }
             self.previous = Some(old);
@@ -744,7 +796,7 @@ impl Context {
         } else {
             None
         };
-        if recovering {
+        if join != Join::Current {
             let guard = span
                 .as_mut()
                 .ok_or(Failure::Excluded(Exclusion::InvalidTotal))?;
@@ -755,12 +807,14 @@ impl Context {
         }
         let interval_start = old.observed;
         let tokens = old.advance(total, observed)?;
-        if joining && let Some(mut latest) = self.frontier.take() {
+        if join == Join::AtFrontier
+            && let Some(mut latest) = self.frontier.take()
+        {
             if total == latest.last {
                 latest.repeat(observed);
             }
             old = latest;
-        } else if !recovering {
+        } else if join == Join::Current {
             self.frontier = None;
         }
         self.previous = Some(old);
@@ -866,6 +920,10 @@ fn headless(secret: &Key, row: &[u8]) -> Result<Record, Failure> {
         usage: Counts,
     }
     #[derive(Deserialize)]
+    #[expect(
+        clippy::struct_field_names,
+        reason = "Keep the upstream usage counters verbatim for deserialization"
+    )]
     struct Counts {
         input_tokens: u32,
         output_tokens: u32,

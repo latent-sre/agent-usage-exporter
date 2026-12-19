@@ -25,35 +25,22 @@ mod provider;
 mod quota;
 mod reader;
 mod receiver;
+mod service;
 mod state;
 mod tokens;
 mod watch;
 
-use axum::{Router, routing::get};
 use clap::{Parser, Subcommand};
 use config::{Inputs, Serve};
-use metrics::Metrics;
-use opentelemetry::metrics::MeterProvider;
-use opentelemetry_sdk::{
-    Resource,
-    metrics::{PeriodicReader, SdkMeterProvider},
-};
-use otlp::Transport;
-use prometheus::{Encoder, Registry, TextEncoder};
 use provider::Agent;
-use reader::{FileRole, Source};
-use state::State;
 use std::{
     path::PathBuf,
     process::ExitCode,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::net::TcpListener;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -103,7 +90,7 @@ enum Command {
     Retention(Box<history::Retention>),
     /// Serve one authenticated daily report for one fixed account and date range.
     Api(Box<history::Api>),
-    /// Print the OpenAPI document for the private reporting endpoint.
+    /// Print the `OpenAPI` document for the private reporting endpoint.
     Openapi,
     /// Show the agreement for the bundled TLS trust data.
     TrustDataLicense,
@@ -122,7 +109,7 @@ enum Command {
         /// Select a standard session directory. Repeat for multiple agents.
         #[arg(long, value_enum)]
         watch: Vec<Agent>,
-        /// An explicit OpenCode SQLite file, relative to the configuration directory.
+        /// An explicit `OpenCode` SQLite file, relative to the configuration directory.
         #[arg(long)]
         opencode_db: Option<PathBuf>,
         #[command(flatten)]
@@ -149,7 +136,7 @@ enum Command {
         #[arg(long)]
         directory: PathBuf,
     },
-    /// Read one OpenCode Go usage response from stdin. Never reads an API key.
+    /// Read one `OpenCode` Go usage response from stdin. Never reads an API key.
     OpencodeQuota {
         /// Trusted response Date header or RFC 3339 fetch time. Never use the replay time.
         #[arg(long)]
@@ -162,6 +149,7 @@ enum Command {
     /// Collect new usage and serve loopback metrics.
     Serve(Box<Serve>),
 }
+
 #[tokio::main(worker_threads = 2)]
 async fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
@@ -188,8 +176,10 @@ async fn main() -> ExitCode {
         }
     }
 }
+
 async fn run(command: Command) -> std::result::Result<(), &'static str> {
     use cli::finish;
+    use quota::status::capture;
     const REPORT: &str = "Check history access, schema, time zone and interval.";
     match command {
         Command::Forecast(args) => finish(
@@ -230,8 +220,10 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             "Check the private report token, scope, history and date range of 1 to 31 days.",
         ),
         Command::Openapi => cli::text(include_str!("../docs/openapi.json")).map_err(Into::into),
-        Command::TrustDataLicense => cli::text(include_str!("history/webpki-roots.LICENSE")).map_err(Into::into),
-        Command::Demo{directory} => finish(
+        Command::TrustDataLicense => {
+            cli::text(include_str!("history/webpki-roots.LICENSE")).map_err(Into::into)
+        }
+        Command::Demo { directory } => finish(
             history::demo(directory).await,
             "Demo failed. Use a new private directory with sufficient space.",
         ),
@@ -243,31 +235,28 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             args.run(true).await,
             "Check whole-second time bounds, source selection and access.",
         ),
-        Command::Report(args) => finish(args.run(false).await,REPORT),
-        Command::Explain(args) => finish(args.run(true).await,REPORT),
-        Command::Discover { defaults, inputs } => {
-            if defaults {
-                return watch::discover();
-            }
-            let paths = inputs.paths();
-            let mut ok = !paths.is_empty();
-            for (agent, path, _) in paths {
-                let readable = reader::open(&path).is_ok();
-                cli::line(format_args!("{} readable={readable}", agent.name()))?;
-                ok &= readable;
-            }
-            ok.then_some(()).ok_or("Select readable regular files without symlinks.")
-        }
-        Command::Init { config, watch, inputs, opencode_db } => config::init(&config, inputs, watch, opencode_db),
+        Command::Report(args) => finish(args.run(false).await, REPORT),
+        Command::Explain(args) => finish(args.run(true).await, REPORT),
+        Command::Discover { defaults: true, .. } => watch::discover(),
+        Command::Discover { inputs, .. } => inputs.discover(),
+        Command::Init {
+            config,
+            watch,
+            inputs,
+            opencode_db,
+        } => config::init(&config, inputs, watch, opencode_db),
         Command::Configure(args) => finish(
             args.run(),
             "Check source, provider mode and private config. Preserve existing rollback and concurrent edits.",
         ),
-        Command::ClaudeQuota {directory} => quota::status::capture::<quota::claude::Snapshot>(&directory,None)
+        Command::ClaudeQuota { directory } => capture::<quota::claude::Snapshot>(&directory, None)
             .map_err(|_| "Check Claude status line input and private quota directory."),
-        Command::AgyQuota {directory} => quota::status::capture::<quota::agy::Snapshot>(&directory,None)
+        Command::AgyQuota { directory } => capture::<quota::agy::Snapshot>(&directory, None)
             .map_err(|_| "Check Antigravity status line input and private quota directory."),
-        Command::OpencodeQuota {directory, observed_at} => quota::status::capture::<quota::opencode::Snapshot>(&directory,Some(&observed_at))
+        Command::OpencodeQuota {
+            directory,
+            observed_at,
+        } => capture::<quota::opencode::Snapshot>(&directory, Some(&observed_at))
             .map_err(|_| "Check Go input, observation time and private directory. Valid meters may have updated."),
         Command::ConfigSchema => config::schema(),
         Command::Doctor { config } => config::load(&config)?.doctor().await,
@@ -276,296 +265,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                 Some(path) => config::load(path)?,
                 None => *args,
             };
-            serve(settings).await
+            service::serve(settings).await
         }
     }
-}
-
-async fn serve(mut args: Serve) -> std::result::Result<(), &'static str> {
-    let access = args.validate()?;
-    let paths = std::mem::take(&mut args.inputs).paths();
-    let ports = [args.receive_http, args.receive_grpc];
-    let mapping = args.native_mapping.unwrap_or_default();
-    let native = access.receiver.map(|_| mapping.agent());
-    let mut state = State::open(&args.state_dir).await.map_err(
-        |_| "Cannot open private state. Check ownership, permissions, schema and writer lock.",
-    )?;
-    let mut sources = Vec::new();
-    for (agent, path, scope) in paths {
-        sources.push(
-            Source::load(agent, path, &scope, &mut state)
-                .await
-                .map_err(|_| "Cannot load checkpoint.")?,
-        );
-    }
-    let listener = TcpListener::bind(("127.0.0.1", args.port))
-        .await
-        .map_err(|_| "Scrape port unavailable.")?;
-    let addr = listener.local_addr().map_err(|_| "No listener.")?;
-    let registry = Registry::new();
-    let prom = opentelemetry_prometheus::exporter()
-        .with_registry(registry.clone())
-        .without_units()
-        .without_target_info()
-        .scope_info_enabled(false)
-        .build()
-        .map_err(|_| "Cannot configure Prometheus.")?;
-    let mut builder = SdkMeterProvider::builder()
-        .with_resource(Resource::builder_empty().build())
-        .with_reader(prom);
-    let observer = output::Observer::default();
-    let destinations = [
-        (args.otlp_http, Transport::Http),
-        (args.otlp_grpc, Transport::Grpc),
-    ];
-    for (port, transport) in destinations {
-        if let Some(port) = port {
-            if port == 0 || port == addr.port() || args.otlp_http == args.otlp_grpc {
-                return Err("Select distinct OTLP and scrape ports.");
-            }
-            let sink = output::Sink::new(
-                port,
-                transport,
-                observer.clone(),
-                args.queue_points as usize,
-            )
-            .map_err(|_| "Cannot configure OTLP.")?;
-            builder = builder.with_reader(
-                PeriodicReader::builder(sink)
-                    .with_interval(Duration::from_millis(args.export_ms))
-                    .build(),
-            );
-        }
-    }
-    let mut quota_sources: Vec<_> = quota::status::sources(&args).collect();
-    let sdk = builder.build();
-    let meter = sdk.meter("agent-usage-exporter");
-    let metrics = Arc::new(Metrics::new(
-        &meter,
-        quota::Quota::register(&meter, &args),
-        access.prices,
-    ));
-    let mut servers = tokio::task::JoinSet::new();
-    if let Some(auth) = access.receiver {
-        metrics.enable_source(mapping.agent(), true, false);
-        receiver::start(
-            ports,
-            mapping,
-            auth,
-            state.secret,
-            &meter,
-            metrics.clone(),
-            &mut servers,
-        )
-        .await
-        .map_err(|_| "Check OTLP receiver ports and private token file.")?;
-    }
-    observer.attach(&metrics);
-    for (port, transport) in destinations {
-        if port.is_some() {
-            metrics.enable_destination(transport.name(), args.queue_points);
-        }
-    }
-    let mut directories: Vec<_> = args.watch.selected().map(watch::Directory::new).collect();
-    for dir in &directories {
-        metrics.enable_source(dir.agent, native == Some(dir.agent), true);
-        metrics.scan(dir.agent, 0, 0, 0, 0, &Default::default());
-    }
-    for source in &sources {
-        metrics.enable_source(source.agent(), native == Some(source.agent()), true);
-        if let Some(version) = source.version() {
-            metrics.version(source.agent(), version)
-        }
-        metrics.scan(source.agent(), 0, 0, 0, 0, &Default::default())
-    }
-    let mut opencode = args.opencode_db.map(opencode::Source::new);
-    if opencode.is_some() {
-        metrics.enable_source(Agent::Opencode, false, true);
-        metrics.scan(Agent::Opencode, 0, 0, 0, 0, &Default::default());
-    }
-    if opencode.is_none() && args.opencode_quota_dir.is_some() {
-        metrics.enable_source(Agent::Opencode, false, false);
-    }
-    let ready = Arc::new(AtomicBool::default());
-    let check_ready = ready.clone();
-    let dashboard_registry = registry.clone();
-    let app = Router::new()
-        .route("/healthz", get(|| async { "ok\n" }))
-        .route(
-            "/readyz",
-            get(move || async move {
-                if check_ready.load(Ordering::Relaxed) {
-                    axum::http::StatusCode::OK
-                } else {
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE
-                }
-            }),
-        )
-        .route(
-            "/metrics",
-            get(move |headers: axum::http::HeaderMap| async move {
-                if access.scrape.is_some_and(|auth| {
-                    !auth.accepts(headers.get("authorization").map(|v| v.as_bytes()))
-                }) {
-                    return Err(axum::http::StatusCode::UNAUTHORIZED);
-                }
-                let mut bytes = Vec::new();
-                TextEncoder::new()
-                    .encode(&registry.gather(), &mut bytes)
-                    .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
-                Ok::<_, axum::http::StatusCode>((
-                    [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
-                    bytes,
-                ))
-            }),
-        );
-    let mut recorder = args
-        .forecast_dir
-        .as_deref()
-        .map(|dir| {
-            quota::forecast::Recorder::open(
-                dir,
-                args.quota_ttl,
-                args.forecast_profile.as_deref(),
-                &state.secret,
-            )
-        })
-        .transpose()
-        .map_err(|_| "Check the dedicated forecast directory, permissions and profile binding.")?;
-    let recording = meter
-        .u64_gauge("ai_forecast_recorder_up")
-        .with_unit("1")
-        .build();
-    if recorder.is_some() {
-        recording.record(1, &[]);
-    }
-    let app = match (args.forecast_dir, access.scrape) {
-        (Some(dir), Some(auth)) => quota::forecast::route(app, dir, auth, args.quota_ttl),
-        _ => app,
-    };
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|_| "Cannot handle shutdown.")?;
-    servers.spawn(async move {
-        let app = match (args.dashboard, access.scrape) {
-            (true, Some(auth)) => dashboard::live(app, dashboard_registry, auth),
-            _ => app,
-        };
-        let _ = axum::serve(listener, app).await;
-    });
-    cli::line(format_args!("http://{addr}/metrics"))?;
-    let mut next_discovery = std::time::Instant::now();
-    let mut recovering = true;
-    loop {
-        if std::time::Instant::now() >= next_discovery {
-            for source in &mut quota_sources {
-                source.poll(&metrics);
-            }
-            for dir in &mut directories {
-                dir.healthy = dir.refresh(&mut state).await.is_ok();
-            }
-            if let (Some(out), Some(quota)) = (&mut recorder, &metrics.quota)
-                && tokio::task::block_in_place(|| out.record(quota)).is_err()
-            {
-                cli::warn(
-                    "Quota history stopped. Check permissions, free space and the 4 MiB limit.",
-                );
-                recording.record(0, &[]);
-                recorder = None;
-            }
-            next_discovery =
-                std::time::Instant::now() + Duration::from_millis(args.poll_ms.max(1000));
-        }
-        let mut busy = false;
-        let mut more_recovery = false;
-        // Keep the last read result between polls. A balance can expire
-        // normally while its configured snapshot remains readable.
-        let mut usable = quota_sources.iter().all(|source| source.healthy);
-        for agent in [Agent::Claude, Agent::Codex, Agent::Agy] {
-            let directory = directories.iter_mut().find(|d| d.agent == agent);
-            let mut enabled = directory.is_some();
-            let mut healthy = directory.as_ref().is_none_or(|d| d.healthy);
-            // Hold newly copied sources while earlier checkpoints advance.
-            // An unreadable source cannot indefinitely stall other readers.
-            let resume_first = recovering
-                && (sources.iter().any(|s| s.agent() == agent && s.resuming())
-                    || directory
-                        .as_ref()
-                        .is_some_and(|d| d.sources.values().any(Source::resuming)));
-            let watched = directory.into_iter().flat_map(|d| d.sources.values_mut());
-            let role = if native == Some(agent) {
-                FileRole::Diagnostics
-            } else {
-                FileRole::Writer
-            };
-            let mut valid = true;
-            let mut discovered = 0;
-            let mut tracked = 0;
-            for source in sources
-                .iter_mut()
-                .filter(|s| s.agent() == agent)
-                .chain(watched)
-            {
-                enabled = true;
-                // Discovery describes the selected set even if a poll fails.
-                discovered += 1;
-                if resume_first && !source.resuming() {
-                    tracked += u64::from(source.tracked());
-                    busy = true;
-                    healthy = false;
-                    continue;
-                }
-                match source.poll(&mut state, &metrics, role).await {
-                    Ok(ready) => {
-                        valid &= source.valid();
-                        busy |= !ready;
-                        more_recovery |= !ready && source.resuming();
-                        healthy &= ready
-                    }
-                    Err(_) => {
-                        healthy = false;
-                    }
-                }
-                tracked += u64::from(source.tracked());
-            }
-            if enabled {
-                usable &= healthy;
-                metrics.health(
-                    agent,
-                    healthy,
-                    valid,
-                    discovered,
-                    tracked,
-                    native == Some(agent),
-                )
-            }
-        }
-        if let Some(source) = &mut opencode {
-            let status = source.poll(&mut state, &metrics).await;
-            usable &= status.ready;
-            busy |= status.more;
-        }
-        recovering &= more_recovery;
-        ready.store(usable, Ordering::Relaxed);
-        // Each busy reader made progress on a bounded page or yielded to
-        // a recovering peer. Give other tasks a turn without a timer per page.
-        let next_pass = async {
-            if busy {
-                tokio::task::yield_now().await;
-            } else {
-                tokio::time::sleep(Duration::from_millis(args.poll_ms)).await;
-            }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
-            _ = term.recv() => break,
-            _ = servers.join_next() => return Err("Listener failed."),
-            _ = next_pass => {}
-        }
-    }
-    servers.shutdown().await;
-    observer.begin_shutdown();
-    tokio::task::spawn_blocking(move || sdk.shutdown())
-        .await
-        .map_err(|_| "Shutdown failed.")?
-        .map_err(|_| "Final export failed.")
 }

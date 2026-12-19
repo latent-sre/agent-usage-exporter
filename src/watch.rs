@@ -14,6 +14,10 @@ use std::{
 };
 #[derive(Default, clap::Args, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "Use the same provider root names on the CLI and in saved TOML profiles"
+)]
 pub struct Roots {
     /// Follow JSONL under an explicit Claude projects directory.
     #[arg(long)]
@@ -78,7 +82,7 @@ pub fn discover() -> std::result::Result<(), &'static str> {
                 ))?;
             }
             Err(status) => {
-                crate::cli::line(format_args!("{name} status={status} access={access}"))?
+                crate::cli::line(format_args!("{name} status={status} access={access}"))?;
             }
         }
     }
@@ -155,7 +159,7 @@ pub fn walk(
             }
             FileType::Directory => walk(agent, &path, depth + 1, paths, remaining)?,
             FileType::RegularFile if name.ends_with(b".jsonl") => {
-                paths.push((agent, path, String::new()))
+                paths.push((agent, path, String::new()));
             }
             FileType::Unknown => return Err("unknown file type".into()),
             _ => {}

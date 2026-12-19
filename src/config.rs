@@ -35,6 +35,18 @@ pub struct Inputs {
     pub(crate) conversation: Option<String>,
 }
 impl Inputs {
+    pub fn discover(self) -> Check<()> {
+        let paths = self.paths();
+        let mut ok = !paths.is_empty();
+        for (agent, path, _) in paths {
+            let readable = reader::open(&path).is_ok();
+            crate::cli::line(format_args!("{} readable={readable}", agent.name()))?;
+            ok &= readable;
+        }
+        ok.then_some(())
+            .ok_or("Select readable regular files without symlinks.")
+    }
+
     pub fn paths(self) -> Vec<(Agent, PathBuf, String)> {
         let mut paths = Vec::new();
         for (agent, files) in [
@@ -44,10 +56,10 @@ impl Inputs {
             paths.extend(files.into_iter().map(|p| (agent, p, String::new())));
         }
         if let (Some(p), Some(id)) = (self.agy, self.conversation) {
-            paths.push((Agent::Agy, p, id))
+            paths.push((Agent::Agy, p, id));
         }
         if let Some(p) = self.agy_headless {
-            paths.push((Agent::Agy, p, String::new()))
+            paths.push((Agent::Agy, p, String::new()));
         }
         paths
     }
@@ -62,7 +74,7 @@ pub struct Serve {
     #[arg(skip = 1u32)]
     #[schemars(range(min = 1, max = 1))]
     pub version: u32,
-    /// One explicitly selected OpenCode session SQLite database (read-only).
+    /// One explicitly selected `OpenCode` session SQLite database (read-only).
     #[arg(long)]
     pub opencode_db: Option<PathBuf>,
     /// Private offline USD rate table. No prices are fetched.
@@ -110,7 +122,7 @@ pub struct Serve {
     /// Private snapshot directory for one Antigravity CLI account.
     #[arg(long)]
     pub agy_quota_dir: Option<PathBuf>,
-    /// Private snapshot directory for one OpenCode Go subscription.
+    /// Private snapshot directory for one `OpenCode` Go subscription.
     #[arg(long)]
     pub opencode_quota_dir: Option<PathBuf>,
     /// Quota freshness in seconds. Readings also expire at their reset.
@@ -145,7 +157,7 @@ impl Default for Serve {
             prices: None,
             opencode_db: None,
             inputs: Inputs::default(),
-            watch: Default::default(),
+            watch: crate::watch::Roots::default(),
             state_dir: "state".into(),
             port: 9108,
             poll_ms: 1000,
@@ -183,8 +195,8 @@ pub fn init(
     opencode_db: Option<PathBuf>,
 ) -> Check<()> {
     let mut settings = Serve {
-        inputs,
         opencode_db,
+        inputs,
         ..Serve::default()
     };
     if !watch.is_empty() {
@@ -267,10 +279,7 @@ fn writer_path(path: &Path) -> Check<PathBuf> {
 }
 
 impl Serve {
-    pub fn validate(&self) -> Check<Access> {
-        if self.codex_quota && self.inputs.codex.is_none() && self.watch.codex_root.is_none() {
-            return Err("Select a Codex file or root before enabling local quota.");
-        }
+    fn check_forecast(&self) -> Check<()> {
         if let Some(dir) = &self.forecast_dir {
             let mut feeds = crate::quota::status::sources(self).peekable();
             if !self.codex_quota && feeds.peek().is_none() {
@@ -300,22 +309,10 @@ impl Serve {
                 "Use an opaque forecast profile of 1–32 letters, digits, hyphens or underscores with a dedicated directory.",
             );
         }
-        if self.version != 1
-            || !(1..=86400).contains(&self.quota_ttl)
-            || !(50..=60000).contains(&self.poll_ms)
-            || !(100..=60000).contains(&self.export_ms)
-        {
-            return Err("Unsupported config version or out-of-range collection limits.");
-        }
-        if !(64..=65536).contains(&self.queue_points) {
-            return Err("Set queue_points to 64..=65536 and allow room for a full OTLP snapshot.");
-        }
-        let native = self.receive_http.is_some() || self.receive_grpc.is_some();
-        if native != self.receiver_token_file.is_some()
-            || (!native && self.native_mapping.is_some())
-        {
-            return Err("Select receiver ports and a private receiver token together.");
-        }
+        Ok(())
+    }
+
+    fn check_quota_sources(&self, native: bool) -> Check<()> {
         let mut directories = vec![self.state_dir.clone()];
         for source in crate::quota::status::sources(self) {
             if directories.contains(&source.dir) {
@@ -338,6 +335,31 @@ impl Serve {
         {
             return Err("Select a Claude source before enabling local quota.");
         }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Check<Access> {
+        if self.codex_quota && self.inputs.codex.is_none() && self.watch.codex_root.is_none() {
+            return Err("Select a Codex file or root before enabling local quota.");
+        }
+        self.check_forecast()?;
+        if self.version != 1
+            || !(1..=86400).contains(&self.quota_ttl)
+            || !(50..=60000).contains(&self.poll_ms)
+            || !(100..=60000).contains(&self.export_ms)
+        {
+            return Err("Unsupported config version or out-of-range collection limits.");
+        }
+        if !(64..=65536).contains(&self.queue_points) {
+            return Err("Set queue_points to 64..=65536 and allow room for a full OTLP snapshot.");
+        }
+        let native = self.receive_http.is_some() || self.receive_grpc.is_some();
+        if native != self.receiver_token_file.is_some()
+            || (!native && self.native_mapping.is_some())
+        {
+            return Err("Select receiver ports and a private receiver token together.");
+        }
+        self.check_quota_sources(native)?;
         let mut used = vec![self.port];
         for p in [
             self.receive_http,
@@ -351,7 +373,7 @@ impl Serve {
             if p == 0 || used.contains(&p) {
                 return Err("Use distinct nonzero OTLP ports separate from the scrape port.");
             }
-            used.push(p)
+            used.push(p);
         }
         if self.inputs.agy_headless.is_some() && self.inputs.agy.is_some() {
             return Err("Select one Antigravity representation per profile.");
@@ -492,6 +514,10 @@ impl Serve {
 }
 
 #[derive(Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Clap validates incompatible combinations of these CLI switches"
+)]
 pub struct Configure {
     #[arg(value_enum)]
     agent: Agent,
@@ -530,18 +556,23 @@ struct Previous {
 }
 
 impl Configure {
-    pub fn run(self) -> crate::Result<()> {
-        let parent = self
-            .config
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+    fn lock_directory(parent: &Path) -> crate::Result<std::fs::File> {
         let dir = reader::directory(parent)?;
         let meta = dir.metadata()?;
         if meta.uid() != rustix::process::getuid().as_raw() || meta.mode() & 0o022 != 0 {
             return Err("unsafe configuration directory".into());
         }
         dir.try_lock()?;
+        Ok(dir)
+    }
+
+    pub fn run(self) -> crate::Result<()> {
+        let parent = self
+            .config
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let dir = Self::lock_directory(parent)?;
         let original = access::private_text(&self.config, 65536)?;
         let mut current: Serve = toml::from_str(&original)?;
         let mut side = self.config.as_os_str().to_owned();
@@ -577,7 +608,7 @@ impl Configure {
                         if current.inputs.claude.contains(&source) {
                             return Err("already selected".into());
                         }
-                        current.inputs.claude.push(source)
+                        current.inputs.claude.push(source);
                     }
                     Agent::Opencode => return Err("Select an explicit database".into()),
                     Agent::Codex => current.inputs.codex = Some(source),

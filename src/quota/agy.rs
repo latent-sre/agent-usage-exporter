@@ -33,9 +33,9 @@ pub struct Window {
 
 pub(super) const SLOTS: [(&str, &str, u64); 4] = [
     ("gemini-5h", "five_hour", 18000),
-    ("gemini-weekly", "weekly", 604800),
+    ("gemini-weekly", "weekly", 604_800),
     ("3p-5h", "five_hour", 18000),
-    ("3p-weekly", "weekly", 604800),
+    ("3p-weekly", "weekly", 604_800),
 ];
 
 #[derive(Default, Serialize, Deserialize)]
@@ -88,9 +88,9 @@ impl Window {
             None
         };
         let saved = Saved {
+            observed_ns,
             balance,
             reset,
-            observed_ns,
         };
         Ok(old
             .filter(|s| s.balance == balance && s.reset == reset)

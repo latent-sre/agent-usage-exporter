@@ -10,6 +10,7 @@ use std::{
     io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 const HISTORY_FILE: &str = "observations.jsonl";
@@ -185,7 +186,7 @@ impl Recorder {
             .create(true)
             .append(true)
             .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .custom_flags(i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits())?)
             .open(path)?;
         let m = out.metadata()?;
         if m.nlink() != 1
@@ -218,20 +219,23 @@ impl Recorder {
             .lock()
             .map_err(|_| "quota unavailable")?
             .values()
-            .map(|r| Sample {
-                agent: r.agent,
-                bucket: r.bucket.into(),
-                window: r.window.into(),
-                at: r.observed.unix_timestamp() as u64,
-                subsec_ns: r.observed.nanosecond(),
-                reset: r.reset,
-                dispute: None,
-                remaining: match r.balance {
-                    Balance::Ratio(n) => Some(n),
-                    _ => None,
-                },
+            .map(|r| {
+                Some(Sample {
+                    agent: r.agent,
+                    bucket: r.bucket.into(),
+                    window: r.window.into(),
+                    at: r.observed_seconds()?,
+                    subsec_ns: r.observed.nanosecond(),
+                    reset: r.reset,
+                    dispute: None,
+                    remaining: match r.balance {
+                        Balance::Ratio(n) => Some(n),
+                        _ => None,
+                    },
+                })
             })
-            .collect();
+            .collect::<Option<_>>()
+            .ok_or("invalid observation timestamp")?;
         let mut buf = Vec::new();
         for r in current {
             let prior = self
@@ -312,10 +316,13 @@ fn rate(rows: &[Sample]) -> std::result::Result<Pace, Withheld> {
     }
     let consumed = first.remaining.ok_or(Withheld::MissingRatio)?
         - last.remaining.ok_or(Withheld::MissingRatio)?;
+    // The continuous suffix is at most six hours, including fractional seconds.
+    let duration =
+        Duration::from_nanos(u64::try_from(elapsed).map_err(|_| Withheld::Discontinuous)?);
     Ok(Pace {
-        speed: consumed * 100.0 * HOUR_NS as f64 / elapsed as f64,
+        speed: consumed * 100.0 * 3600.0 / duration.as_secs_f64(),
         observations: recent.len(),
-        span_seconds: (elapsed / NANOS_PER_SECOND) as u64,
+        span_seconds: duration.as_secs(),
     })
 }
 
@@ -330,7 +337,8 @@ fn exhaustion(at: u64, remaining: f64, rate: f64, reset: u64) -> Option<u64> {
     if rate <= 0.0 {
         return None;
     }
-    let t = at.saturating_add((remaining * 100.0 * HOUR as f64 / rate).round() as u64);
+    let wait = Duration::try_from_secs_f64((remaining * 100.0 * 3600.0 / rate).round()).ok()?;
+    let t = at.checked_add(wait.as_secs())?;
     (t < reset).then_some(t)
 }
 
@@ -343,12 +351,12 @@ struct Score {
     timed: usize,
     absolute_error_seconds: u64,
     // Distinct windows supporting the most recently issued prediction.
-    support_windows: u64,
+    support_windows: u32,
 }
 
 struct Prediction {
     at: Option<u64>,
-    support_windows: u64,
+    support_windows: u32,
 }
 impl Score {
     fn record(&mut self, prediction: Option<Prediction>, actual: Option<u64>) {
@@ -374,11 +382,12 @@ impl Score {
 struct Weekday {
     sum: f64,
     max: f64,
-    count: u64,
+    // The complete history fits in four MiB, even with one row per window.
+    count: u32,
 }
 impl Weekday {
     fn mean(&self) -> Option<f64> {
-        (self.count >= 2).then(|| self.sum / self.count as f64)
+        (self.count >= 2).then(|| self.sum / f64::from(self.count))
     }
 }
 
@@ -488,7 +497,7 @@ fn projection(
         return Err(Withheld::Stale);
     }
     let pace = rate(current)?;
-    let hours = (reset - last.at) as f64 / HOUR as f64;
+    let hours = Duration::from_secs(reset - last.at).as_secs_f64() / 3600.0;
     let sustainable = 100.0 * left / hours;
     let deadline = exhaustion(last.at, left, pace.speed, reset);
     if deadline.is_some_and(|t| t <= as_of && left > 0.0) {
@@ -675,7 +684,11 @@ pub fn route(app: axum::Router, dir: PathBuf, auth: access::Bearer, ttl: u64) ->
             let slots = slots.clone();
             let dir = dir.clone();
             async move {
-                if !auth.accepts(headers.get("authorization").map(|h| h.as_bytes())) {
+                if !auth.accepts(
+                    headers
+                        .get("authorization")
+                        .map(axum::http::HeaderValue::as_bytes),
+                ) {
                     return Err(StatusCode::UNAUTHORIZED);
                 }
                 if uri.query().is_some() {

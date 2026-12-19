@@ -89,6 +89,7 @@ pub(crate) enum FileRole {
     Diagnostics,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum ReadMode {
     History,
     Live { quota: bool },
@@ -103,10 +104,16 @@ enum Watch {
     Reopened,
 }
 
+struct ReadWindow {
+    boundary: u64,
+    live_cutoff: Option<i64>,
+    quota_enabled: bool,
+}
+
 pub struct Source {
     agent: Agent,
     path: PathBuf,
-    source: Key,
+    id: Key,
     scope: Option<Key>,
     cursor: Cursor,
     baseline: Option<u64>,
@@ -137,6 +144,10 @@ struct QuotaRow {
 }
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Generation, session, token observation and partial-tail flags are independent"
+)]
 pub(crate) struct Batch {
     pub(crate) inherited: u64,
     pub(crate) unfinished: u64,
@@ -219,11 +230,11 @@ pub(crate) fn source_keys(agent: Agent, path: &Path, scope: &str, secret: &Key) 
 impl Source {
     pub fn new(agent: Agent, path: PathBuf, scope: &str, secret: &Key) -> Self {
         let headless = agent == Agent::Agy && scope.is_empty();
-        let (scope, source) = source_keys(agent, &path, scope, secret);
+        let (scope, id) = source_keys(agent, &path, scope, secret);
         Self {
             agent,
             path,
-            source,
+            id,
             scope: (!headless).then_some(scope),
             cursor: Cursor::default(),
             baseline: None,
@@ -249,7 +260,7 @@ impl Source {
         });
     }
     pub fn id(&self) -> Key {
-        self.source
+        self.id
     }
     pub fn context(&mut self) -> &mut Context {
         &mut self.cursor.context
@@ -264,7 +275,7 @@ impl Source {
         let mut input = Self::new(agent, path, scope, &state.secret);
         let mut cursor: Cursor =
             sqlx::query_scalar::<_, String>("SELECT cursor FROM cursors WHERE source=?")
-                .bind(input.source.to_vec())
+                .bind(input.id.to_vec())
                 .fetch_optional(&mut state.db)
                 .await?
                 .map(|data| serde_json::from_str(&data))
@@ -305,12 +316,38 @@ impl Source {
     pub fn agent(&self) -> Agent {
         self.agent
     }
+    fn start_generation(
+        &mut self,
+        file: &mut File,
+        m: &std::fs::Metadata,
+        secret: &Key,
+        mode: ReadMode,
+    ) -> Result<Cursor> {
+        let cursor = Cursor {
+            device: m.dev(),
+            inode: m.ino(),
+            guard: key(secret, &[b""]),
+            ..Cursor::default()
+        };
+        if self.tracked() && self.watched.is_some() {
+            self.watched = Some(Watch::Reopened);
+        }
+        if matches!(mode, ReadMode::Live { .. }) {
+            self.stage_boundary(file, m, secret)?;
+        } else {
+            self.baseline = Some(m.len());
+        }
+        Ok(cursor)
+    }
+
     // A new file generation is a coverage boundary. Never assume a replacement
     // contains only fresh records, even if its length exceeds the previous one.
     pub(crate) fn read(&mut self, secret: &Key, mode: ReadMode) -> Result<(Cursor, Batch, bool)> {
         let (live_cutoff, quota_enabled) = match mode {
             ReadMode::History => (None, false),
-            ReadMode::Live { quota } => (Some(crate::now() as i64 + 60), quota),
+            ReadMode::Live { quota } => {
+                (Some(i64::try_from(crate::now())?.saturating_add(60)), quota)
+            }
         };
         let mut file = open(&self.path)?;
         let m = file.metadata()?;
@@ -335,20 +372,7 @@ impl Source {
             || guard(&mut file, c.offset, secret)? != c.guard
         {
             batch.new_generation = true;
-            c = Cursor {
-                device: m.dev(),
-                inode: m.ino(),
-                guard: key(secret, &[b""]),
-                ..Cursor::default()
-            };
-            if self.tracked() && self.watched.is_some() {
-                self.watched = Some(Watch::Reopened);
-            }
-            if live_cutoff.is_some() {
-                self.stage_boundary(&mut file, &m, secret)?;
-            } else {
-                self.baseline = Some(m.len());
-            }
+            c = self.start_generation(&mut file, &m, secret, mode)?;
             // A copy can appear between batches while another source is
             // resuming. Test only the previous committed boundary here.
             if self.resuming() {
@@ -358,8 +382,12 @@ impl Source {
             self.pending = None;
             self.baseline.get_or_insert(m.len());
         }
-        let boundary = self.boundary().ok_or("missing file boundary")?;
-        let len = (m.len() - c.offset).min((LIMIT + 1) as u64) as usize;
+        let window = ReadWindow {
+            boundary: self.boundary().ok_or("missing file boundary")?,
+            live_cutoff,
+            quota_enabled,
+        };
+        let len = usize::try_from((m.len() - c.offset).min((LIMIT + 1) as u64))?;
         if len == 0 {
             batch.unread = c.skip;
             return Ok((c, batch, true));
@@ -388,7 +416,7 @@ impl Source {
             }
             // A newly discovered file can contain a complete fresh turn.
             // Its existing quota prefix may also contain historical copies.
-            let prefix = c.offset < boundary;
+            let prefix = c.offset < window.boundary;
             c.offset += line.len() as u64;
             consumed += line.len();
             if !c.skip && line.len() > LIMIT {
@@ -408,81 +436,9 @@ impl Source {
                 }
                 continue;
             }
-            let eligible = |time: Option<i64>| {
-                if prefix && self.watched != Some(Watch::New) {
-                    return false;
-                }
-                let Some(t) = time else {
-                    return self.watched.is_none();
-                };
-                if live_cutoff.is_some_and(|limit| t > limit) {
-                    return false;
-                }
-                // Re-read fractional seconds only within the startup second.
-                let start = self.started.unix_timestamp();
-                t > start
-                    || t == start
-                        && crate::provider::observed(line).is_some_and(|stamp| stamp > self.started)
-            };
-            if quota_enabled && self.agent == Agent::Codex && quota::present(line, &c.context) {
-                batch.quotas.push(QuotaRow {
-                    readings: quota::decode(line),
-                    historical: self.watched.is_some() && prefix,
-                });
-            }
-            match c
-                .context
-                .parse(self.agent, secret, self.scope.as_ref(), line, live_cutoff)
-            {
-                Ok(Record::Ignore) => {}
-                Ok(Record::Turn { id, time }) => {
-                    batch.activity.push((Activity::Turn, id, eligible(time)))
-                }
-                Ok(Record::Baseline) => {
-                    batch.token_seen = true;
-                    batch.baselines += 1;
-                    if live_cutoff.is_none()
-                        && let (Some(session), Some(base)) = (c.context.session, c.context.previous)
-                    {
-                        batch.prefixes.push(Prefix {
-                            session,
-                            at: base.observed,
-                            total: base.last.initial_total(),
-                            endpoint: base
-                                .last
-                                .initial_total()
-                                .is_none()
-                                .then(|| base.last.identity(secret, &session)),
-                        });
-                    }
-                }
-                Ok(Record::SessionStart {
-                    time,
-                    start,
-                    version,
-                }) => {
-                    if let Some(id) = start {
-                        batch.activity.push((Activity::Session, id, eligible(time)))
-                    }
-                    batch.version = version;
-                    // Resume the session before decoding any running totals.
-                    batch.new_session = true;
-                    break;
-                }
-                Err(Failure::Invalid) => batch.invalid += 1,
-                Ok(Record::Repeat) => batch.duplicates += 1,
-                Err(Failure::Excluded(reason)) => *batch.exclusions.entry(reason).or_default() += 1,
-                Ok(Record::Usage(u)) => {
-                    batch.token_seen = true;
-                    let credit = if eligible(u.time) {
-                        Credit::Live
-                    } else if c.offset <= boundary {
-                        self.recovery_credit(c.recover_after, line)
-                    } else {
-                        Credit::Baseline
-                    };
-                    batch.usage.push((u, credit))
-                }
+            self.decode_line(&mut c, &mut batch, secret, line, prefix, &window);
+            if batch.new_session {
+                break;
             }
         }
         if consumed > 0 {
@@ -494,6 +450,95 @@ impl Source {
         let caught_up = c.offset == m.len()
             || (!batch.new_session && len <= LIMIT && batch.rows < BATCH as u64);
         Ok((c, batch, caught_up))
+    }
+
+    fn decode_line(
+        &self,
+        c: &mut Cursor,
+        batch: &mut Batch,
+        secret: &Key,
+        line: &[u8],
+        prefix: bool,
+        window: &ReadWindow,
+    ) {
+        let eligible = |time: Option<i64>| {
+            if prefix && self.watched != Some(Watch::New) {
+                return false;
+            }
+            let Some(t) = time else {
+                return self.watched.is_none();
+            };
+            if window.live_cutoff.is_some_and(|limit| t > limit) {
+                return false;
+            }
+            // Re-read fractional seconds only within the startup second.
+            let start = self.started.unix_timestamp();
+            t > start
+                || t == start
+                    && crate::provider::observed(line).is_some_and(|stamp| stamp > self.started)
+        };
+        if window.quota_enabled && self.agent == Agent::Codex && quota::present(line, &c.context) {
+            batch.quotas.push(QuotaRow {
+                readings: quota::decode(line),
+                historical: self.watched.is_some() && prefix,
+            });
+        }
+        match c.context.parse(
+            self.agent,
+            secret,
+            self.scope.as_ref(),
+            line,
+            window.live_cutoff,
+        ) {
+            Ok(Record::Ignore) => {}
+            Ok(Record::Turn { id, time }) => {
+                batch.activity.push((Activity::Turn, id, eligible(time)));
+            }
+            Ok(Record::Baseline) => {
+                batch.token_seen = true;
+                batch.baselines += 1;
+                if window.live_cutoff.is_none()
+                    && let (Some(session), Some(base)) = (c.context.session, c.context.previous)
+                {
+                    batch.prefixes.push(Prefix {
+                        session,
+                        at: base.observed,
+                        total: base.last.initial_total(),
+                        endpoint: base
+                            .last
+                            .initial_total()
+                            .is_none()
+                            .then(|| base.last.identity(secret, &session)),
+                    });
+                }
+            }
+            Ok(Record::SessionStart {
+                time,
+                start,
+                version,
+            }) => {
+                if let Some(id) = start {
+                    batch.activity.push((Activity::Session, id, eligible(time)));
+                }
+                batch.version = version;
+                // Resume the session before decoding any running totals.
+                batch.new_session = true;
+            }
+            Err(Failure::Invalid) => batch.invalid += 1,
+            Ok(Record::Repeat) => batch.duplicates += 1,
+            Err(Failure::Excluded(reason)) => *batch.exclusions.entry(reason).or_default() += 1,
+            Ok(Record::Usage(u)) => {
+                batch.token_seen = true;
+                let credit = if eligible(u.time) {
+                    Credit::Live
+                } else if c.offset <= window.boundary {
+                    self.recovery_credit(c.recover_after, line)
+                } else {
+                    Credit::Baseline
+                };
+                batch.usage.push((u, credit));
+            }
+        }
     }
 
     fn publish_quota(&mut self, metrics: &Metrics, rows: Vec<QuotaRow>) {
@@ -544,6 +589,62 @@ impl Source {
         if observed {
             metrics.supported(self.agent, "quota");
         }
+    }
+
+    /// Return only the activity and token credits that survived commit.
+    async fn commit_page(
+        &self,
+        state: &mut State,
+        c: &mut Cursor,
+        batch: &mut Batch,
+        role: FileRole,
+    ) -> Result<(Vec<Activity>, Vec<(Usage, Credit)>)> {
+        let mut tx = state.db.begin().await?;
+        if let Some(session) = c.context.session {
+            if batch.new_session {
+                let saved: Option<String> =
+                    sqlx::query_scalar("SELECT totals FROM streams WHERE id=?")
+                        .bind(session.to_vec())
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                c.context.previous = saved.map(|s| serde_json::from_str(&s)).transpose()?;
+            } else if let Some(total) = c.context.previous {
+                sqlx::query("INSERT OR REPLACE INTO streams VALUES(?,?)")
+                    .bind(session.to_vec())
+                    .bind(serde_json::to_string(&total)?)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        let mut accepted = Vec::new();
+        let mut activity = Vec::new();
+        for (kind, id, live) in std::mem::take(&mut batch.activity) {
+            let result = sqlx::query("INSERT INTO seen VALUES(?,?) ON CONFLICT(id) DO NOTHING")
+                .bind(id.to_vec())
+                .bind(Vec::<u8>::new())
+                .execute(&mut *tx)
+                .await?;
+            if result.rows_affected() == 0 {
+                batch.duplicates += 1;
+            } else if live {
+                activity.push(kind);
+            }
+        }
+        for (usage, live) in std::mem::take(&mut batch.usage) {
+            let evidence = usage.tokens.evidence(&state.secret, usage.model.name());
+            if batch.reserve(&mut tx, usage.id, evidence).await? == Reservation::New
+                && role == FileRole::Writer
+            {
+                accepted.push((usage, live));
+            }
+        }
+        sqlx::query("INSERT OR REPLACE INTO cursors VALUES(?,?)")
+            .bind(self.id.to_vec())
+            .bind(serde_json::to_string(c)?)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok((activity, accepted))
     }
 
     pub async fn poll(
@@ -620,51 +721,7 @@ impl Source {
             }
             return Ok(ready);
         }
-        let mut tx = state.db.begin().await?;
-        if let Some(session) = c.context.session {
-            if batch.new_session {
-                let saved: Option<String> =
-                    sqlx::query_scalar("SELECT totals FROM streams WHERE id=?")
-                        .bind(session.to_vec())
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                c.context.previous = saved.map(|s| serde_json::from_str(&s)).transpose()?;
-            } else if let Some(total) = c.context.previous {
-                sqlx::query("INSERT OR REPLACE INTO streams VALUES(?,?)")
-                    .bind(session.to_vec())
-                    .bind(serde_json::to_string(&total)?)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-        }
-        let mut accepted = Vec::new();
-        let mut activity = Vec::new();
-        for (kind, id, live) in std::mem::take(&mut batch.activity) {
-            let result = sqlx::query("INSERT INTO seen VALUES(?,?) ON CONFLICT(id) DO NOTHING")
-                .bind(id.to_vec())
-                .bind(Vec::<u8>::new())
-                .execute(&mut *tx)
-                .await?;
-            if result.rows_affected() == 0 {
-                batch.duplicates += 1
-            } else if live {
-                activity.push(kind)
-            }
-        }
-        for (usage, live) in std::mem::take(&mut batch.usage) {
-            let evidence = usage.tokens.evidence(&state.secret, usage.model.name());
-            if batch.reserve(&mut tx, usage.id, evidence).await? == Reservation::New
-                && role == FileRole::Writer
-            {
-                accepted.push((usage, live))
-            }
-        }
-        sqlx::query("INSERT OR REPLACE INTO cursors VALUES(?,?)")
-            .bind(self.source.to_vec())
-            .bind(serde_json::to_string(&c)?)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
+        let (activity, accepted) = self.commit_page(state, &mut c, &mut batch, role).await?;
         self.resume(c);
         if batch.new_generation {
             self.quota_order = quota::FileOrder::default();
@@ -675,13 +732,13 @@ impl Source {
             self.token_valid = true;
         }
         if batch.token_seen {
-            metrics.supported(self.agent, "tokens")
+            metrics.supported(self.agent, "tokens");
         }
         for kind in activity {
-            metrics.activity(self.agent, kind)
+            metrics.activity(self.agent, kind);
         }
         if let Some(version) = batch.version {
-            metrics.version(self.agent, &version)
+            metrics.version(self.agent, &version);
         }
         self.publish_quota(metrics, batch.quotas);
         metrics.scan(
@@ -701,13 +758,13 @@ impl Source {
 
 #[test]
 fn watched_and_explicit_sources_check_fractional_startup_boundary() {
+    use std::fmt::Write;
     use time::{OffsetDateTime, format_description::well_known::Rfc3339};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log");
     let mut rows = String::new();
     for (id, suffix) in ["", ".100", ".500", ".900"].into_iter().enumerate() {
-        rows.push_str(&format!(r#"{{"type":"assistant","requestId":"{id}","timestamp":"2026-03-08T00:00:00{suffix}Z","message":{{"id":"m","usage":{{"output_tokens":80}}}}}}
-"#));
+        writeln!(rows, r#"{{"type":"assistant","requestId":"{id}","timestamp":"2026-03-08T00:00:00{suffix}Z","message":{{"id":"m","usage":{{"output_tokens":80}}}}}}"#).unwrap();
     }
     let secret = [0; 32];
     let start = OffsetDateTime::parse("2026-03-08T00:00:00.500Z", &Rfc3339).unwrap();
