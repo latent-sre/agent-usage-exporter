@@ -2,13 +2,17 @@
 use super::*;
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 
-fn seed(root: &Path, name: &str) {
+fn write_seed(root: &Path, name: &str) {
     let mut file = fs::File::create(root.join(name)).unwrap();
     let header = json!({"type":"session_meta","payload":{"id":name}});
     writeln!(file, "{header}").unwrap();
     for (second, input, output) in [(1, 0, 0), (2, 15, 5), (3, 30, 5), (4, 45, 15)] {
         writeln!(file, "{}", input_output(second, input, output)).unwrap();
     }
+}
+
+fn seed(root: &Path, name: &str) {
+    write_seed(root, name);
     assert_eq!(run(root, &[], &["import", "--codex", name])["accepted"], 3);
 }
 
@@ -170,4 +174,118 @@ async fn failed_cache_write_rolls_back_the_projection_and_checkpoint() {
     assert_eq!(run(root, &[], &cmd)["accepted"], 1);
     assert_eq!(run(root, &[], &cmd)["accepted"], 0);
     assert_eq!(run(root, &[], &["verify"])["tokens"], 140);
+}
+
+// Separate windows leave cross-file checks to the ledger. The first three
+// reach 45 input including 15 cached. The fourth shows only output.
+fn write_windows(root: &Path, mixed: bool, returning: (u64, u64)) {
+    for index in 0..5 {
+        let snapshot = |offset: u8| {
+            let step = u64::from(index + offset);
+            let mut value = input_output(2 * index + offset, 15 * step, 5 * step);
+            let counts = &mut value["payload"]["info"]["total_token_usage"];
+            if mixed && index == 0 {
+                counts["total_tokens"] = json!(20 * step);
+            }
+            match (index, offset) {
+                (3, _) => counts["input_tokens"] = Value::Null,
+                (4, 0) => {
+                    counts["input_tokens"] = json!(returning.0);
+                    counts["cached_input_tokens"] = json!(returning.1);
+                }
+                _ => counts["cached_input_tokens"] = json!(5 * step),
+            }
+            value
+        };
+        segment(root, &format!("part-{index}"), &[snapshot(0), snapshot(1)]);
+    }
+}
+
+async fn discard_cache(root: &Path) -> u64 {
+    let mut db = connection(root).await;
+    let deleted = sqlx::query("DELETE FROM aue_append_cache")
+        .execute(&mut db)
+        .await
+        .unwrap()
+        .rows_affected();
+    db.close().await.unwrap();
+    deleted
+}
+
+async fn compare_ledgers(order: [u8; 3], mixed: bool, returning: (u64, u64), credit: Option<u64>) {
+    let trial = tempdir().unwrap();
+    let reference = tempdir().unwrap();
+    let root = trial.path();
+    let directory = reference.path().join("history");
+    // The first import creates a disposable key. Share it so even the
+    // complete verification manifests must agree across fresh processes.
+    let control = [
+        "--history-dir",
+        directory.to_str().unwrap(),
+        "--key-file",
+        "history/local.key",
+    ];
+    let compare = |args: &[&str]| {
+        let actual = run(root, &[], args);
+        let rebuilt = run(root, &control, args);
+        assert!(
+            actual == rebuilt,
+            "mismatch for {args:?}, order {order:?}, mixed {mixed}, returning {returning:?}"
+        );
+        actual
+    };
+    write_windows(root, mixed, returning);
+    let import = |index: u8| {
+        let name = format!("part-{index}");
+        let since = format!("2025-12-0{}", index + 1);
+        compare(&["import", "--codex", &name, "--since", &since])
+    };
+    for index in order.into_iter().chain([3]) {
+        assert_eq!(import(index)["accepted"], 1);
+        discard_cache(reference.path()).await;
+    }
+
+    // A different Codex session and then a fresh Claude credit exercise
+    // the reuse of unaffected evidence under the lock.
+    write_seed(root, "other");
+    assert_eq!(compare(&["import", "--codex", "other"])["accepted"], 3);
+    fs::write(root.join("request"), row("new", START, 80)).unwrap();
+    assert_eq!(compare(&["import", "--claude", "request"])["accepted"], 1);
+    assert_eq!(cached(root).await["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(discard_cache(reference.path()).await, 1);
+    let result = import(4);
+    assert_eq!(result["conflicts"], u64::from(credit.is_none()));
+    assert_eq!(result["accepted"], u64::from(credit.is_some()));
+    assert_eq!(import(4)["rows"], 0);
+
+    // Three 20-token spans, five output-only tokens, 60 from the other
+    // session and 1,080 from Claude. Only a consistent tail adds tokens.
+    let expected = 65 + 60 + 1080 + credit.unwrap_or(0);
+    assert_eq!(compare(&["verify"])["tokens"], expected);
+    let report = compare(&["report"]);
+    assert_eq!(report["total"]["tokens"], expected);
+    let coverage = if credit.is_some() {
+        "selected_inputs"
+    } else {
+        "partial"
+    };
+    assert_eq!(report["coverage"], coverage);
+}
+
+#[tokio::test]
+async fn cached_imports_match_rebuilt_ledgers_after_other_writes() {
+    for mixed in [false, true] {
+        for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0]] {
+            // The final window ends with 75 input and adds five output.
+            // Check a gap, an exact join, and two kinds of overlap.
+            for (returning, credit) in [
+                ((60, 20), Some(20)),
+                ((45, 15), Some(35)),
+                ((44, 15), None),
+                ((45, 16), None), // 29 uncached would reuse one of the prior 30.
+            ] {
+                compare_ledgers(order, mixed, returning, credit).await;
+            }
+        }
+    }
 }
