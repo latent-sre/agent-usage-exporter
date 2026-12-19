@@ -2,6 +2,7 @@ use crate::{
     now,
     provider::{Agent, Exclusion, Model, Usage},
     quota::Quota,
+    reader::Credit,
 };
 use opentelemetry::{
     KeyValue,
@@ -273,7 +274,8 @@ impl Metrics {
                 .add(count, &[labels[0].clone(), KeyValue::new("reason", reason)]);
         }
     }
-    pub fn usage(&self, agent: Agent, u: &Usage, live: bool) {
+    pub fn usage(&self, agent: Agent, u: &Usage, credit: Credit) {
+        let live = credit == Credit::Live;
         let provider = u.provider.map(|p| p.name());
         let label = KeyValue::new("agent", agent.name());
         // Once an input class is missing, the cumulative denominator stays
@@ -341,20 +343,14 @@ impl Metrics {
         if let Some(n) = u.tokens.unclassified {
             self.unclassified.add(if live { n } else { 0 }, &labels);
         }
-    }
-    pub fn recovery(
-        &self,
-        agent: Agent,
-        tokens: &crate::tokens::Tokens,
-        credit: crate::reader::Credit,
-    ) {
-        use crate::reader::Credit;
+        // Publish recovery status from the same credit decision. Neither
+        // file reader can accidentally publish a recovered row as live.
         let result = match credit {
             Credit::Live | Credit::Baseline => return,
             Credit::Undated => "undated",
             Credit::OutsideWindow => "outside_window",
             Credit::Recovered => {
-                let n = tokens.accounted();
+                let n = u.tokens.accounted();
                 self.recovered
                     .add(n, &[KeyValue::new("agent", agent.name())]);
                 "recovered"

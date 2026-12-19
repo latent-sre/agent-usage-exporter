@@ -11,6 +11,7 @@ mod history;
 mod mapping;
 mod metrics;
 mod opencode;
+mod otlp;
 mod output;
 mod prices;
 mod provider;
@@ -30,9 +31,10 @@ use opentelemetry_sdk::{
     Resource,
     metrics::{PeriodicReader, SdkMeterProvider},
 };
+use otlp::Transport;
 use prometheus::{Encoder, Registry, TextEncoder};
 use provider::Agent;
-use reader::Source;
+use reader::{FileRole, Source};
 use state::State;
 use std::{
     path::PathBuf,
@@ -319,13 +321,22 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
         .with_resource(Resource::builder_empty().build())
         .with_reader(prom);
     let observer = output::Observer::default();
-    for (port, grpc) in [(args.otlp_http, false), (args.otlp_grpc, true)] {
+    let destinations = [
+        (args.otlp_http, Transport::Http),
+        (args.otlp_grpc, Transport::Grpc),
+    ];
+    for (port, transport) in destinations {
         if let Some(port) = port {
             if port == 0 || port == addr.port() || args.otlp_http == args.otlp_grpc {
                 return Err("Select distinct OTLP and scrape ports.");
             }
-            let sink = output::Sink::new(port, grpc, observer.clone(), args.queue_points as usize)
-                .map_err(|_| "Cannot configure OTLP.")?;
+            let sink = output::Sink::new(
+                port,
+                transport,
+                observer.clone(),
+                args.queue_points as usize,
+            )
+            .map_err(|_| "Cannot configure OTLP.")?;
             builder = builder.with_reader(
                 PeriodicReader::builder(sink)
                     .with_interval(Duration::from_millis(args.export_ms))
@@ -356,12 +367,11 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
         .await
         .map_err(|_| "Check OTLP receiver ports and private token file.")?;
     }
-    let _ = observer.set(Arc::downgrade(&metrics));
-    if args.otlp_http.is_some() {
-        metrics.enable_destination("http", args.queue_points)
-    }
-    if args.otlp_grpc.is_some() {
-        metrics.enable_destination("grpc", args.queue_points)
+    observer.attach(&metrics);
+    for (port, transport) in destinations {
+        if port.is_some() {
+            metrics.enable_destination(transport.name(), args.queue_points);
+        }
     }
     let mut directories: Vec<_> = args.watch.selected().map(watch::Directory::new).collect();
     for dir in &directories {
@@ -489,6 +499,11 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                         .as_ref()
                         .is_some_and(|d| d.sources.values().any(Source::resuming)));
             let watched = directory.into_iter().flat_map(|d| d.sources.values_mut());
+            let role = if native == Some(agent) {
+                FileRole::Diagnostics
+            } else {
+                FileRole::Writer
+            };
             let mut valid = true;
             let mut discovered = 0;
             let mut tracked = 0;
@@ -506,10 +521,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
                     healthy = false;
                     continue;
                 }
-                match source
-                    .poll(&mut state, &metrics, native != Some(agent))
-                    .await
-                {
+                match source.poll(&mut state, &metrics, role).await {
                     Ok(ready) => {
                         valid &= source.valid();
                         busy |= !ready;
@@ -541,14 +553,24 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
         }
         recovering &= more_recovery;
         ready.store(usable, Ordering::Relaxed);
+        // Each busy reader made progress on a bounded page or yielded to
+        // a recovering peer. Give other tasks a turn without a timer per page.
+        let next_pass = async {
+            if busy {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(args.poll_ms)).await;
+            }
+        };
         tokio::select! {
-        _=tokio::signal::ctrl_c()=>break,
-        _=term.recv()=>break,
-        _=servers.join_next()=>return Err("Listener failed."),
-        _=tokio::time::sleep(Duration::from_millis(if busy{1}else{args.poll_ms}))=>{}
+            _ = tokio::signal::ctrl_c() => break,
+            _ = term.recv() => break,
+            _ = servers.join_next() => return Err("Listener failed."),
+            _ = next_pass => {}
         }
     }
     servers.shutdown().await;
+    observer.begin_shutdown();
     tokio::task::spawn_blocking(move || sdk.shutdown())
         .await
         .map_err(|_| "Shutdown failed.")?

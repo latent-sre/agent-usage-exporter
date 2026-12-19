@@ -68,6 +68,12 @@ Run `python3 examples/verify.py --grafana-home /usr/share/grafana --recovery` in
 
 To exercise a binary upgrade, add `--upgrade-from /path/to/previous/agent-usage-exporter --binary /path/to/candidate/agent-usage-exporter` to the recovery command. Use two verified local builds that support the same fixture. The previous executable creates the live state and quota snapshots. After it exits, the candidate runs `doctor` against that profile and reuses the checkpoints. Both restart modes finish by appending the same new Claude request twice and checking a single live increment of 1,105 tokens at all five destinations. Only the temporary profile is used.
 
+Add `--rotation-retry` to the three-agent `--recovery` test to force a checkpoint failure in the temporary SQLite database. The replacement includes an older record and an unfinished one. After the failure, the harness finishes that line and appends a fresh request twice. The collector should report down until writes succeed. Live Claude usage must stay at 1,105 during the outage, then reach 2,210. Recovery must stay at 1,105. The script checks all five outputs.
+
+### Reader load
+
+On an isolated Linux host, run `python3 examples/reader-load.py /path/to/before /path/to/after` with two local release executables. The trial alternates their order across six runs of each fixture. It times a synthetic file append through the first healthy scrape showing 80 output tokens and one suppressed duplicate. It also leaves an unfinished 1 MiB row idle for five seconds in the first pair. See the [measurements and limits](../docs/qualification.md#live-file-retries-and-delivery).
+
 ### Pricing, efficiency and alerts
 
 The [invented table](prices.toml) is for the synthetic Claude model. The expected estimate is USD 0.00225 across 400 input, 600 cache reads, 25 cache writes and 80 output. The harness checks each component and the other agents' unpriced usage at all five destinations. The cache panel divides Claude cache reads by classified input including reads and writes. The [coverage gauge](../docs/metrics.md#token-consumption) gates the ratio. With a complete input breakdown the example shows 600 / 1,025 (58.5%). Zero denominators and independent native Claude streams show Unknown. In automated file mode the final check appends one request without a cache creation count and verifies that the ratio disappears even though all three token series still exist. The interactive `--hold` run leaves the example totals intact.

@@ -1,5 +1,6 @@
 //! Recovery belongs to a resumed file checkpoint. Only aggregate counts leave the reader.
-use super::{Server, UP, append, codex, fs, row, tempdir};
+use super::{EIGHTY, Server, UP, append, codex, fs, row, tempdir};
+use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 fn dated(value: &str) -> String {
@@ -137,7 +138,6 @@ async fn a_replaced_copy_does_not_consume_recovery_from_the_original() {
 
 #[tokio::test]
 async fn unmarked_cursor_and_native_writer_do_not_claim_recovery() {
-    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
     let dir = tempdir().unwrap();
     let path = dir.path().join("a");
     fs::write(&path, row("first", 100)).unwrap();
@@ -199,4 +199,133 @@ async fn unmarked_cursor_and_native_writer_do_not_claim_recovery() {
             r#"ai_recovered_tokens_total{agent="claude"} 0"#,
         ])
         .await;
+}
+
+async fn reject_checkpoint(root: &std::path::Path) -> SqliteConnection {
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(root.join("state/live.sqlite")),
+    )
+    .await
+    .unwrap();
+    // Inject failure after insertion of the new identity, before cursor commit.
+    sqlx::raw_sql(
+        "CREATE TRIGGER fail_checkpoint BEFORE INSERT ON cursors
+                   BEGIN SELECT RAISE(ABORT, 'PRIVATE'); END;",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    db
+}
+
+async fn restore_checkpoint(mut db: SqliteConnection) {
+    sqlx::query("DROP TRIGGER fail_checkpoint")
+        .execute(&mut db)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn rejected_checkpoint_rolls_back_identity_and_live_credit() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("claude");
+    fs::write(&path, row("old", 500)).unwrap();
+    let server = Server::start(dir.path(), &["--claude", "claude"]);
+    server.expect(&[UP, NO_LIVE]).await;
+    let mut db = reject_checkpoint(dir.path()).await;
+    append(&path, &row("new", 80));
+    server
+        .expect(&[r#"ai_collector_up{agent="claude"} 0"#, NO_LIVE])
+        .await;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM seen")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    restore_checkpoint(db).await;
+    server
+        .expect(&[
+            UP,
+            EIGHTY,
+            r#"ai_collector_duplicates_suppressed_total{agent="claude"} 0"#,
+        ])
+        .await;
+}
+
+#[tokio::test]
+async fn crash_after_a_rejected_append_recovers_once_without_live_credit() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    fs::write(&path, row("original", 500)).unwrap();
+    let args = ["--claude", "session"];
+    let server = Server::start(dir.path(), &args);
+    server.expect(&[UP, NO_LIVE]).await;
+    let db = reject_checkpoint(dir.path()).await;
+    append(&path, &dated(&row("new", 80)).repeat(2));
+    server
+        .expect(&[r#"ai_collector_up{agent="claude"} 0"#, NO_LIVE])
+        .await;
+    // SIGKILL while the failed write still cannot be retried.
+    drop(server);
+    restore_checkpoint(db).await;
+    let retry = Server::start(dir.path(), &args);
+    retry
+        .expect(&[
+            UP,
+            NO_LIVE,
+            CLAUDE,
+            r#"ai_collector_duplicates_suppressed_total{agent="claude"} 1"#,
+        ])
+        .await;
+    drop(retry);
+    let restart = Server::start(dir.path(), &args);
+    let body = restart
+        .expect(&[UP, r#"ai_recovered_tokens_total{agent="claude"} 0"#])
+        .await;
+    assert!(!body.contains("ai_tokens_total{"));
+}
+
+#[tokio::test]
+async fn failed_rotation_checkpoint_keeps_only_the_original_prefix_out_of_live_usage() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("session");
+    fs::write(&path, row("original", 500)).unwrap();
+    let server = Server::start(dir.path(), &["--claude", "session"]);
+    server.expect(&[UP, NO_LIVE]).await;
+    let db = reject_checkpoint(dir.path()).await;
+
+    // Keep a complete historical record and part of a second at the boundary.
+    let replacement = dir.path().join("new");
+    fs::write(
+        &replacement,
+        format!("{}{}", row("old", 700), row("partial", 600).trim_end()),
+    )
+    .unwrap();
+    fs::rename(replacement, &path).unwrap();
+    server
+        .expect(&[r#"ai_collector_up{agent="claude"} 0"#, NO_LIVE])
+        .await;
+    let fresh = row("live", 80);
+    append(&path, &format!("\n{fresh}{fresh}"));
+    restore_checkpoint(db).await;
+    let scrape = server
+        .expect(&[
+            UP,
+            r#"ai_collector_records_processed_total{agent="claude"} 5"#,
+            r#"ai_collector_duplicates_suppressed_total{agent="claude"} 1"#,
+        ])
+        .await;
+    assert!(
+        scrape.lines().any(|line| line == EIGHTY),
+        "the committed retry must credit 80 once, got {:?}",
+        scrape
+            .lines()
+            .find(|line| line.starts_with("ai_tokens_total{"))
+    );
+    drop(server);
+    let resumed = Server::start(dir.path(), &["--claude", "session"]);
+    let replay = resumed
+        .expect(&[UP, r#"ai_recovered_tokens_total{agent="claude"} 0"#])
+        .await;
+    assert!(!replay.contains("ai_tokens_total{"));
 }

@@ -7,6 +7,8 @@ use std::{
 };
 use tempfile::tempdir;
 
+#[path = "live/delivery.rs"]
+mod delivery;
 #[path = "live/diagnostics.rs"]
 mod diagnostics;
 #[path = "live/histogram.rs"]
@@ -86,11 +88,13 @@ impl Server {
                 "50",
             ])
             .args(args)
-            .stderr(if args.contains(&"--receive-http") {
-                Stdio::piped()
-            } else {
-                Stdio::inherit()
-            })
+            .stderr(
+                if args.contains(&"--receive-http") || args.contains(&"--otlp-http") {
+                    Stdio::piped()
+                } else {
+                    Stdio::inherit()
+                },
+            )
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -343,11 +347,8 @@ struct Capture {
 
 async fn collectors(reject_point: bool) -> (Capture, Capture) {
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let rpc = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let hp = http.local_addr().unwrap().port().to_string();
-    let gp = rpc.local_addr().unwrap().port().to_string();
     let (ht, hr) = mpsc::channel(32);
-    let (gt, gr) = mpsc::channel(32);
     let router = Router::new().route(
         "/v1/metrics",
         post(move |body: Bytes| async move {
@@ -365,6 +366,20 @@ async fn collectors(reject_point: bool) -> (Capture, Capture) {
         }),
     );
     let http_task = tokio::spawn(async move { axum::serve(http, router).await.unwrap() });
+    (
+        Capture {
+            port: hp,
+            batches: hr,
+            task: http_task,
+        },
+        grpc_collector().await,
+    )
+}
+
+async fn grpc_collector() -> Capture {
+    let rpc = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gp = rpc.local_addr().unwrap().port().to_string();
+    let (gt, gr) = mpsc::channel(32);
     let grpc_task = tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(MetricsServiceServer::new(Grpc(gt)))
@@ -372,18 +387,11 @@ async fn collectors(reject_point: bool) -> (Capture, Capture) {
             .await
             .unwrap()
     });
-    (
-        Capture {
-            port: hp,
-            batches: hr,
-            task: http_task,
-        },
-        Capture {
-            port: gp,
-            batches: gr,
-            task: grpc_task,
-        },
-    )
+    Capture {
+        port: gp,
+        batches: gr,
+        task: grpc_task,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -851,6 +859,20 @@ async fn native_writer_authenticated_replay_and_overlap() {
             .status(),
         400
     );
+    for (kind, expected) in [
+        ("Application/X-Protobuf ; version=1", 200),
+        ("application/x-protobuf-other", 415),
+    ] {
+        let response = client
+            .post(format!("http://127.0.0.1:{hp}/v1/metrics"))
+            .header("content-type", kind)
+            .bearer_auth(&token)
+            .body(Batch::default().encode_to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{kind}");
+    }
     let send = async |batch: Batch| post_native(&client, &hp, &token, &batch).await;
     let mut rpc = MetricsServiceClient::connect(format!("http://127.0.0.1:{gp}"))
         .await
@@ -1083,50 +1105,6 @@ async fn rotated_codex_missing_intermediate_snapshot() {
     append(&path, &codex(280, 10));
     server
         .expect(&[r#"ai_tokens_total{agent="codex",model="unknown",type="output"} 160"#])
-        .await;
-}
-
-#[tokio::test]
-async fn rejected_checkpoint_rolls_back_identity_and_live_credit() {
-    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("claude");
-    fs::write(&path, row("old", 500)).unwrap();
-    let server = Server::start(dir.path(), &["--claude", "claude"]);
-    let zero = r#"ai_tokens_total{agent="claude",model="demo",type="output"} 0"#;
-    server.expect(&[UP, zero]).await;
-    let mut db = SqliteConnection::connect_with(
-        &SqliteConnectOptions::new().filename(dir.path().join("state/live.sqlite")),
-    )
-    .await
-    .unwrap();
-    // Inject failure after insertion of the new identity, before cursor commit.
-    sqlx::raw_sql(
-        "CREATE TRIGGER fail_checkpoint BEFORE INSERT ON cursors
-                   BEGIN SELECT RAISE(ABORT, 'PRIVATE'); END;",
-    )
-    .execute(&mut db)
-    .await
-    .unwrap();
-    append(&path, &row("new", 80));
-    server
-        .expect(&[r#"ai_collector_up{agent="claude"} 0"#, zero])
-        .await;
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM seen")
-        .fetch_one(&mut db)
-        .await
-        .unwrap();
-    assert_eq!(count, 1);
-    sqlx::query("DROP TRIGGER fail_checkpoint")
-        .execute(&mut db)
-        .await
-        .unwrap();
-    server
-        .expect(&[
-            UP,
-            EIGHTY,
-            r#"ai_collector_duplicates_suppressed_total{agent="claude"} 0"#,
-        ])
         .await;
 }
 

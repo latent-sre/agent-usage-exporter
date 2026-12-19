@@ -5,6 +5,7 @@ use crate::{
     access::Bearer,
     mapping::{Interval, Kind, Mapping, Observation},
     metrics::Metrics,
+    otlp::{self, Transport},
     provider::{Key, Usage},
 };
 use axum::{Router, body::to_bytes, extract::Request, http::StatusCode, routing::post};
@@ -28,7 +29,8 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet};
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::{Response, Status};
+use tonic::{Code, Response, Status};
+use tonic_types::{ErrorDetails, StatusExt};
 
 const MAX_BYTES: usize = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -191,14 +193,14 @@ impl Receiver {
                         tokens: kind.tokens(value),
                         time: Some((end / 1_000_000_000) as i64),
                     },
-                    true,
+                    crate::reader::Credit::Live,
                 )
             }
         }
         result
     }
-    fn accept(&self, batch: Batch, transport: &'static str) -> Ack {
-        let labels = [KeyValue::new("transport", transport)];
+    fn accept(&self, batch: Batch, transport: Transport) -> Ack {
+        let labels = [KeyValue::new("transport", transport.name())];
         self.0.requests.add(1, &labels);
         let mut received = 0;
         let mut unmapped = 0;
@@ -211,14 +213,7 @@ impl Receiver {
             .flat_map(|r| r.scope_metrics)
             .flat_map(|s| s.metrics)
         {
-            let n = match &m.data {
-                Some(Data::Sum(s)) => s.data_points.len(),
-                Some(Data::Gauge(g)) => g.data_points.len(),
-                Some(Data::Histogram(h)) => h.data_points.len(),
-                Some(Data::ExponentialHistogram(h)) => h.data_points.len(),
-                Some(Data::Summary(s)) => s.data_points.len(),
-                None => 0,
-            } as u64;
+            let n = otlp::point_count(m.data.as_ref()) as u64;
             received += n;
             if !mapper.recognizes(&m.name) {
                 unmapped += n;
@@ -303,12 +298,11 @@ impl Receiver {
         if !self.authorized(req.headers().get("authorization").map(|h| h.as_bytes())) {
             return Err(StatusCode::UNAUTHORIZED);
         }
-        if req
+        let media_type = req
             .headers()
             .get("content-type")
-            .is_none_or(|v| v != "application/x-protobuf")
-            || req.headers().contains_key("content-encoding")
-        {
+            .and_then(|v| v.to_str().ok());
+        if !otlp::is_protobuf(media_type) || req.headers().contains_key("content-encoding") {
             return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
         let _permit = self
@@ -322,8 +316,8 @@ impl Receiver {
             .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
         let batch = Batch::decode(bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
         Ok((
-            [("content-type", "application/x-protobuf")],
-            self.accept(batch, "http").encode_to_vec(),
+            [("content-type", otlp::PROTOBUF)],
+            self.accept(batch, Transport::Http).encode_to_vec(),
         ))
     }
 }
@@ -340,12 +334,18 @@ impl MetricsService for Receiver {
         ) {
             return Err(Status::unauthenticated("unauthorized"));
         }
-        let _permit = self
-            .0
-            .permits
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("busy"))?;
-        Ok(Response::new(self.accept(req.into_inner(), "grpc")))
+        let _permit = self.0.permits.try_acquire().map_err(|_| {
+            // Unlike an oversized message, a full request pool can recover.
+            // OTLP clients need RetryInfo to retry RESOURCE_EXHAUSTED.
+            Status::with_error_details(
+                Code::ResourceExhausted,
+                "busy",
+                ErrorDetails::with_retry_info(Some(Duration::from_millis(100))),
+            )
+        })?;
+        Ok(Response::new(
+            self.accept(req.into_inner(), Transport::Grpc),
+        ))
     }
 }
 pub async fn start(
@@ -380,5 +380,59 @@ pub async fn start(
                 .await;
         });
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn grpc_busy_signals_temporary_backpressure_and_recovers() -> crate::Result<()> {
+    use opentelemetry::metrics::MeterProvider;
+    use opentelemetry_sdk::metrics::SdkMeterProvider;
+    use std::io::Write;
+
+    let mut token = tempfile::NamedTempFile::new()?;
+    let value = "synthetic-012345678901234567890123456789";
+    token.write_all(value.as_bytes())?;
+    let sdk = SdkMeterProvider::default();
+    let meter = sdk.meter("test");
+    let metrics = Arc::new(Metrics::new(&meter, None, None));
+    let receiver = Receiver::new(
+        Mapping::Claude,
+        Bearer::read(token.path())?,
+        [0; 32],
+        &meter,
+        metrics,
+    );
+    let held = receiver
+        .0
+        .permits
+        .try_acquire_many(receiver.0.permits.available_permits() as u32)?;
+    let request = || {
+        let mut req = tonic::Request::new(Batch::default());
+        req.metadata_mut()
+            .insert("authorization", format!("Bearer {value}").parse().unwrap());
+        req
+    };
+    let status = receiver
+        .export(request())
+        .await
+        .expect_err("all receiver slots are held");
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    assert!(
+        status
+            .get_details_retry_info()
+            .and_then(|hint| hint.retry_delay)
+            .is_some_and(|d| !d.is_zero()),
+        "a retryable overload must include a delay"
+    );
+    drop(held);
+    assert!(
+        receiver
+            .export(request())
+            .await?
+            .into_inner()
+            .partial_success
+            .is_none()
+    );
     Ok(())
 }

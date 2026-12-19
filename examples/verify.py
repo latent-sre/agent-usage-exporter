@@ -920,6 +920,31 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
                 print(json.dumps(fresh), file=out)
         usage([400, 600, 25, 80], recovery=True)
         print("Verified one fresh Claude increment of 1105 after restart.", flush=True)
+        if args.rotation_retry:
+            # Only the temporary state's cursor insert fails. Its prior
+            # identity writes must also roll back until the retry succeeds.
+            checkpoint = sqlite3.connect(work / "state/live.sqlite")
+            try:
+                checkpoint.execute("""CREATE TRIGGER fail_rotation BEFORE INSERT ON cursors
+                                    BEGIN SELECT RAISE(ABORT, 'synthetic'); END""")
+                historical = json.dumps(fixture(7, 0)[0])
+                partial = json.dumps(fixture(8, 0)[0])
+                replacement.write_text(historical + "\n" + partial)
+                replacement.replace(sources[0])
+                up = 'ai_collector_up{agent="claude"} '
+                wait(lambda: up + "0" in read(metrics, token=scrape_token).splitlines(), "rejected checkpoint")
+                fresh = json.dumps(fixture(9, 0)[0])
+                with sources[0].open("a") as out:
+                    out.write("\n" + (fresh + "\n") * 2)
+                usage([400, 600, 25, 80], recovery=True)
+                checkpoint.execute("DROP TRIGGER fail_rotation")
+            finally:
+                checkpoint.close()
+            wait(lambda: up + "1" in read(metrics, token=scrape_token).splitlines(), "resumed checkpoint")
+            usage([800, 1200, 50, 160], recovery=True)
+            check(31, "ai_recovered_tokens", {("claude",): 1105, ("codex",): 37, ("agy",): 531},
+                  ("agent",))
+            print("Verified one additional Claude +1105 after rotation and checkpoint failure.", flush=True)
     if args.hold:
         input("Press Enter to stop the temporary stack. ")
 
@@ -942,6 +967,8 @@ if __name__ == "__main__":
                         help="test the materialized Codex subagent instead of a standalone session")
     parser.add_argument("--check-activity", action="store_true",
                         help="also require the post-RC1 OpenCode provider and reader dashboard fields")
+    parser.add_argument("--rotation-retry", action="store_true",
+                        help="exercise a failed cursor write during Claude file replacement after recovery")
     parser.add_argument("--recovery", action="store_true",
                         help="restart the file exporter and verify recovery separately from live usage")
     parser.add_argument("--upgrade-from", type=Path,
@@ -955,6 +982,8 @@ if __name__ == "__main__":
         parser.error("--opencode requires the automated OpenCode and Codex file test")
     if args.forecast and (args.opencode or args.recovery or args.hold or args.native or args.headless):
         parser.error("--forecast requires the automated three-agent file test")
+    if args.rotation_retry and (not args.recovery or args.opencode):
+        parser.error("--rotation-retry requires the three-agent --recovery exercise")
     if args.upgrade_from and not args.recovery:
         parser.error("--upgrade-from requires --recovery")
     if args.recovery and (args.native or args.headless or args.hold):

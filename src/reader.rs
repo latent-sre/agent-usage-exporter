@@ -13,13 +13,16 @@ use serde::{Deserialize, Serialize};
 use sqlx::Connection;
 use std::{
     fs::File,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
 };
 
 const LIMIT: usize = 1024 * 1024;
 const BATCH: usize = 512;
+// A short-row batch can end far before the byte limit. Bound read-ahead to
+// one 16 KiB trial record, and discard the buffer at the end of each pass.
+const READ_AHEAD: usize = 16 * 1024;
 
 pub fn open(path: &Path) -> io::Result<File> {
     let file = walk(path, OFlags::RDONLY)?;
@@ -79,6 +82,13 @@ pub(crate) struct Cursor {
     recover_after: Option<(i64, u32)>,
     pub(crate) context: Context,
 }
+/// Native OTLP can own live token credit while file diagnostics stay active.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileRole {
+    Writer,
+    Diagnostics,
+}
+
 pub(crate) enum ReadMode {
     History,
     Live { quota: bool },
@@ -100,6 +110,7 @@ pub struct Source {
     scope: Option<Key>,
     cursor: Cursor,
     baseline: Option<u64>,
+    pending: Option<recovery::Boundary>,
     started: time::OffsetDateTime,
     watched: Option<Watch>,
     quota_order: quota::FileOrder,
@@ -210,6 +221,7 @@ impl Source {
             scope: (!headless).then_some(scope),
             cursor: Cursor::default(),
             baseline: None,
+            pending: None,
             started: time::OffsetDateTime::now_utc(),
             watched: None,
             quota_order: quota::FileOrder::default(),
@@ -237,7 +249,10 @@ impl Source {
         &mut self.cursor.context
     }
     pub fn resume(&mut self, cursor: Cursor) {
-        self.cursor = cursor
+        if let Some(boundary) = self.pending.take() {
+            self.baseline = Some(boundary.end);
+        }
+        self.cursor = cursor;
     }
     pub async fn load(agent: Agent, path: PathBuf, scope: &str, state: &mut State) -> Result<Self> {
         let mut input = Self::new(agent, path, scope, &state.secret);
@@ -297,7 +312,14 @@ impl Source {
         // An unfinished row may be large. Revisit only when the file changes.
         let stamp = (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
         if self.partial == Some(stamp) {
-            return Ok((c, Batch::default(), true));
+            return Ok((
+                c,
+                Batch {
+                    unread: true,
+                    ..Batch::default()
+                },
+                true,
+            ));
         }
         self.partial = None;
         let mut batch = Batch::default();
@@ -316,28 +338,44 @@ impl Source {
             if self.tracked() && self.watched.is_some() {
                 self.watched = Some(Watch::Reopened);
             }
-            // Check the old boundary before replacing it. A copy can appear
-            // between any two batches while another source is still resuming.
-            let lost_resume = self.resuming();
-            self.baseline = Some(m.len());
-            if lost_resume {
+            if live_cutoff.is_some() {
+                self.stage_boundary(&mut file, &m, secret)?;
+            } else {
+                self.baseline = Some(m.len());
+            }
+            // A copy can appear between batches while another source is
+            // resuming. Test only the previous committed boundary here.
+            if self.resuming() {
                 return Ok((c, batch, false));
             }
+        } else {
+            self.pending = None;
+            self.baseline.get_or_insert(m.len());
         }
-        let boundary = *self.baseline.get_or_insert(m.len());
+        let boundary = self.boundary().ok_or("missing file boundary")?;
         let len = (m.len() - c.offset).min((LIMIT + 1) as u64) as usize;
         if len == 0 {
             batch.unread = c.skip;
             return Ok((c, batch, true));
         }
         file.seek(SeekFrom::Start(c.offset))?;
-        let mut bytes = vec![0; len];
-        file.read_exact(&mut bytes)?;
+        let mut input = BufReader::with_capacity(len.min(READ_AHEAD), (&mut file).take(len as u64));
+        let mut buffer = Vec::new();
         let mut consumed = 0;
-        for line in bytes.split_inclusive(|b| *b == b'\n').take(BATCH) {
+        for _ in 0..BATCH {
+            if consumed == len {
+                break;
+            }
+            buffer.clear();
+            input.read_until(b'\n', &mut buffer)?;
+            let line = buffer.as_slice();
             let complete = line.ends_with(b"\n");
+            if !complete && consumed + line.len() != len {
+                // The file shrank during this pass. Retry from the committed cursor.
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            }
             if !complete && !c.skip && line.len() <= LIMIT {
-                if consumed == 0 && c.inode == self.cursor.inode && c.offset == self.cursor.offset {
+                if consumed == 0 && !batch.new_generation {
                     self.partial = Some(stamp);
                 }
                 break;
@@ -433,12 +471,13 @@ impl Source {
                 Err(Failure::Excluded(reason)) => *batch.exclusions.entry(reason).or_default() += 1,
                 Ok(Record::Usage(u)) => {
                     batch.token_seen = true;
-                    let credit = self.credit(
-                        eligible(u.time),
-                        c.recover_after,
-                        prefix && c.offset <= boundary,
-                        line,
-                    );
+                    let credit = if eligible(u.time) {
+                        Credit::Live
+                    } else if c.offset <= boundary {
+                        self.recovery_credit(c.recover_after, line)
+                    } else {
+                        Credit::Baseline
+                    };
                     batch.usage.push((u, credit))
                 }
             }
@@ -458,7 +497,7 @@ impl Source {
         &mut self,
         state: &mut State,
         metrics: &Metrics,
-        writer: bool,
+        role: FileRole,
     ) -> Result<bool> {
         if self
             .next_poll
@@ -513,10 +552,10 @@ impl Source {
             && c.inode == self.cursor.inode
             && c.device == self.cursor.device
             && c.guard == self.cursor.guard;
-        if !writer {
+        if role == FileRole::Diagnostics {
             c.recover_after = None;
         } else if ready
-            && self.baseline.is_some_and(|end| c.offset >= end)
+            && self.boundary().is_some_and(|end| c.offset >= end)
             && (!unchanged || c.recover_after.is_none())
         {
             c.recover_after = Some(read_at);
@@ -561,7 +600,9 @@ impl Source {
         }
         for (usage, live) in std::mem::take(&mut batch.usage) {
             let evidence = usage.tokens.evidence(&state.secret, usage.model.name());
-            if batch.reserve(&mut tx, usage.id, evidence).await? == Reservation::New && writer {
+            if batch.reserve(&mut tx, usage.id, evidence).await? == Reservation::New
+                && role == FileRole::Writer
+            {
                 accepted.push((usage, live))
             }
         }
@@ -571,7 +612,7 @@ impl Source {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        self.cursor = c;
+        self.resume(c);
         if batch.new_generation {
             self.quota_order = quota::FileOrder::default();
         }
@@ -637,8 +678,7 @@ impl Source {
             &batch.exclusions,
         );
         for (u, credit) in accepted {
-            metrics.usage(self.agent, &u, credit == Credit::Live);
-            metrics.recovery(self.agent, &u.tokens, credit);
+            metrics.usage(self.agent, &u, credit);
         }
         Ok(ready)
     }
