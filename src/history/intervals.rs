@@ -49,8 +49,16 @@ fn overlaps(a: &Span, b: &Span) -> bool {
 // events, a quarantined neighbor cannot invalidate the surviving credit.
 #[derive(Clone, Copy)]
 pub(super) enum Check {
+    /// The primary index has no later reservation.
+    Append,
     Admission,
     Verification,
+}
+
+impl Check {
+    fn include_conflicts(self) -> i64 {
+        i64::from(!matches!(self, Self::Verification))
+    }
 }
 
 pub(super) async fn conflicts(
@@ -60,16 +68,7 @@ pub(super) async fn conflicts(
     span: &Span,
     check: Check,
 ) -> Result<bool> {
-    Ok(matches!(
-        compare(db, scope, id, span, check, None).await?,
-        Placement::Conflict
-    ))
-}
-
-pub(super) enum Placement {
-    SingleBasis,
-    MixedBasis,
-    Conflict,
+    Ok(compare(db, scope, id, span, check).await?.is_none())
 }
 
 pub(super) async fn compare(
@@ -78,12 +77,10 @@ pub(super) async fn compare(
     id: &str,
     span: &Span,
     check: Check,
-    appends: Option<&mut Appends>,
-) -> Result<Placement> {
-    if ordered_conflict(db, scope, id, span, check).await? {
-        return Ok(Placement::Conflict);
-    }
-    let mut placement = Placement::SingleBasis;
+) -> Result<Option<append::Evidence>> {
+    let Some(tail) = ordered(db, scope, id, span, check).await? else {
+        return Ok(None);
+    };
     // The normal single-basis case only probes two empty index ranges.
     // Stream the exceptional mixed case to bound memory on long sessions.
     let session = hex(span.session);
@@ -91,13 +88,7 @@ pub(super) async fn compare(
         .get(usize::try_from(span.basis)?)
         .copied()
         .ok_or("unknown basis")?;
-    if appends
-        .as_ref()
-        .is_some_and(|a| a.ordered_across_bases(span))
-    {
-        return Ok(Placement::MixedBasis);
-    }
-    let mut earlier = appends.as_ref().map(|_| append::Earlier::new());
+    let mut earlier = Some(append::Earlier::new());
     let mut rows = sqlx::query_as::<_, (i64, i64, i64, String)>(
         "SELECT s.basis,s.begin_at,s.finish,e.payload FROM aue_spans s
          JOIN aue_events e ON e.scope=s.scope AND e.event_id=s.event_id
@@ -108,10 +99,9 @@ pub(super) async fn compare(
     .bind(other.0)
     .bind(other.1)
     .bind(id)
-    .bind(i64::from(matches!(check, Check::Admission)))
+    .bind(check.include_conflicts())
     .fetch(db);
     while let Some(row) = rows.next().await {
-        placement = Placement::MixedBasis;
         let (basis, begin, end, payload) = row?;
         let fact: Fact = serde_json::from_str(&payload)?;
         let prior = reservation(&fact, span, (basis, begin, end));
@@ -119,7 +109,7 @@ pub(super) async fn compare(
         // Its primary coordinates remain authoritative for this interval.
         if let Some(prior) = prior {
             if overlaps(span, prior) {
-                return Ok(Placement::Conflict);
+                return Ok(None);
             }
             if let Some(summary) = &mut earlier {
                 summary.add(prior);
@@ -130,14 +120,14 @@ pub(super) async fn compare(
                 .find(|r| r.0 == basis)
                 .is_none_or(|(_, a, b)| a < end && begin < b)
             {
-                return Ok(Placement::Conflict);
+                return Ok(None);
             }
         }
     }
-    if let (Placement::MixedBasis, Some(cache), Some(summary)) = (&placement, appends, earlier) {
-        cache.remember(span, summary);
-    }
-    Ok(placement)
+    Ok(Some(append::Evidence {
+        tail,
+        others: earlier,
+    }))
 }
 
 pub(super) enum Coverage {
@@ -322,21 +312,23 @@ pub(super) fn merge_span(a: &Span, b: &Span) -> Option<Span> {
     Some(span)
 }
 
-// A gap on one field does not prove separation on another. Seek outwards
-// from the candidate until we have seen each of its known counters. Sparse
-// neighbors can lack the very counter that would disclose a double credit.
-async fn ordered_conflict(
+// Gather the most recent evidence for each field, then replay from the
+// insertion point until every affected field has been seen again. This uses
+// the same ordered check as verification, even for an out-of-order replica.
+async fn ordered(
     db: &mut AnyConnection,
     scope: &str,
     id: &str,
     span: &Span,
     check: Check,
-) -> Result<bool> {
-    if span.comparable.is_empty() {
-        return Ok(false);
+) -> Result<Option<Tail>> {
+    if matches!(check, Check::Append) && span.comparable.is_empty() {
+        // The new primary range lies beyond all earlier ones. It supplies
+        // no additional fields. A later richer candidate must look again.
+        return Ok(Some(Tail::new(span)));
     }
+    let mut tail = Tail::before(span);
     let session = hex(span.session);
-    let observed = span.bounds().map(|(a, b)| a.is_some() || b.is_some());
     let before = "SELECT s.begin_at,s.finish,e.payload FROM aue_spans s
          JOIN aue_events e ON e.scope=s.scope AND e.event_id=s.event_id
          WHERE s.scope=$1 AND s.session_id=$2 AND s.basis=$3 AND s.finish<=$4 AND s.event_id<>$5 AND e.conflicted<=$6
@@ -345,19 +337,33 @@ async fn ordered_conflict(
          JOIN aue_events e ON e.scope=s.scope AND e.event_id=s.event_id
          WHERE s.scope=$1 AND s.session_id=$2 AND s.basis=$3 AND s.finish>$4 AND s.event_id<>$5 AND e.conflicted<=$6
          ORDER BY s.finish LIMIT $7";
-    for (sql, mut edge) in [(before, span.start), (after, span.end)] {
-        let mut needed = observed;
-        // Limit the result on the server too. Almost all reads need one
-        // neighbor. Page past sparse guards without materializing a session.
+    let mut needed = span.bounds().map(|(a, b)| a.is_some() || b.is_some());
+    enum Side {
+        Before,
+        After,
+    }
+    for (sql, mut edge, side) in [
+        (before, span.start, Side::Before),
+        (after, span.end, Side::After),
+    ] {
+        if matches!(side, Side::After) {
+            if !tail.extend(span) {
+                return Ok(None);
+            }
+            if matches!(check, Check::Append) {
+                break;
+            }
+        }
+        // Page past sparse guards without materializing a session.
         let mut limit = 1_i64;
-        while needed.contains(&true) {
+        'pages: loop {
             let rows: Vec<(i64, i64, String)> = sqlx::query_as(sql)
                 .bind(scope)
                 .bind(&session)
                 .bind(span.basis)
                 .bind(edge)
                 .bind(id)
-                .bind(i64::from(matches!(check, Check::Admission)))
+                .bind(check.include_conflicts())
                 .bind(limit)
                 .fetch_all(&mut *db)
                 .await?;
@@ -369,19 +375,34 @@ async fn ordered_conflict(
                 if start >= end {
                     return Err("invalid interval guard".into());
                 }
-                edge = if end <= span.start { start } else { end };
+                edge = match side {
+                    Side::Before => start,
+                    Side::After => end,
+                };
                 let fact: Fact = serde_json::from_str(&payload)?;
                 let Some(other) = reservation(&fact, span, (span.basis, start, end)) else {
                     continue;
                 };
-                if inconsistent(span, other) {
-                    return Ok(true);
-                }
-                for (required, (lo, hi)) in needed.iter_mut().zip(other.bounds()) {
-                    *required &= lo.is_none() && hi.is_none();
-                }
-                if !needed.contains(&true) {
-                    break;
+                match side {
+                    Side::Before => {
+                        tail.include_earlier(other);
+                        if tail.complete()
+                            || matches!(check, Check::Append) && tail.covers_append(other, span)
+                        {
+                            break 'pages;
+                        }
+                    }
+                    Side::After => {
+                        if !tail.extend(other) {
+                            return Ok(None);
+                        }
+                        for (required, (lo, hi)) in needed.iter_mut().zip(other.bounds()) {
+                            *required &= lo.is_none() && hi.is_none();
+                        }
+                        if !needed.contains(&true) {
+                            break 'pages;
+                        }
+                    }
                 }
             }
             if complete {
@@ -390,7 +411,7 @@ async fn ordered_conflict(
             limit = 64;
         }
     }
-    Ok(false)
+    Ok(Some(tail))
 }
 
 // Follow consecutive reservations by their indexed right endpoints. A

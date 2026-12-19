@@ -4,7 +4,7 @@ Unless dated separately, the synthetic benchmarks below ran on a Linux x86-64 VM
 
 ## Sparse Codex accounting
 
-On 2026-12-19 the [counter tests](../src/tokens/tests.rs) exercised all 21,952 triples of valid field selections across five independently omitted counters. Cache writes stayed at zero. On the earlier build a contradictory partial snapshot displaced the baseline and the [synthetic import](../tests/history/reconciliation.rs) retained 20 of 120 tokens. The corrected import retained 80 inclusive output and 40 unclassified. Two separate 30-token claims with overlapping input previously added 60. Both import orders now retain the first 30 and flag the other claim. The PostgreSQL tests also exercise all six delivery orders of an original, a correction and a suppression with lost acknowledgments.
+On 2026-12-19 the [counter tests](../src/tokens/tests.rs) exercised all 21,952 triples of valid field selections across five independently omitted counters. Cache writes stayed at zero. On the earlier build a contradictory partial snapshot displaced the baseline and the [synthetic import](../tests/history/reconciliation.rs) retained 20 of 120 tokens. The corrected import retained 80 inclusive output and 40 unclassified. Two separate 30-token claims with overlapping input previously added 60. Both import orders now retain the first 30 and flag the other claim. Three separately imported segments proving 100 uncached, 20 cached, then 110 inclusive input were each compatible in pairs. Together they require at least 120 input. All six import orders now flag the last contradictory claim. All six accept exactly 120. The PostgreSQL tests also exercise all six delivery orders of an original, a correction and a suppression with lost acknowledgments.
 
 The [sparse stack check](../examples/README.md#sparse-codex-counters) matched 1,151 reported before the offline replay and 1,231 after the duplicated 80-token append. The ledger, raw scrape, Prometheus, Grafana query and decoded OTLP HTTP and gRPC outputs agreed. A separate restart from `a3ea577` recovered 1,105 Claude, 37 Codex and 531 agy tokens with zero live credit. These are synthetic results.
 
@@ -12,11 +12,12 @@ The [paired SQLite trial](../examples/README.md#sparse-codex-counters) compared 
 
 | Field coverage | Increments | Import before → after (ms) | Verify before → after (ms) | Idle import before → after (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Detailed | 4,096 | 1,442.7 → 671.1 | 103.3 → 102.3 | 9.7 → 7.1 |
-| Alternating input coverage | 4,096 | 1,440.9 → 668.8 | 99.5 → 101.6 | 7.7 → 6.9 |
-| Mixed primary counters | 1,200 | 1,450.6 → 437.2 | 31.0 → 29.0 | 10.4 → 6.4 |
+| Detailed | 4,096 | 1,450.0 → 678.3 | 104.0 → 105.6 | 15.9 → 10.4 |
+| Alternating input coverage | 4,096 | 1,445.3 → 685.0 | 104.3 → 103.0 | 14.2 → 6.4 |
+| Total only | 4,096 | 1,158.8 → 665.2 | 98.9 → 96.2 | 10.4 → 9.5 |
+| Mixed primary counters | 1,200 | 1,411.8 → 215.0 | 28.6 → 29.1 | 10.2 → 2.9 |
 
-The writer reuses ordered evidence only within the transaction holding the account lock. Mixed streams require a shared increasing counter and compatible bounds. Incomparable, out-of-order and disputed intervals still need database checks. These local measurements do not establish PostgreSQL or remote performance.
+The writer reuses ordered evidence only within the transaction holding the account lock. It can skip a backward scan for an ordered total-only append. Returning fields can require another lookup. Mixed streams require a shared increasing counter and compatible bounds. Incomparable, out-of-order and disputed intervals still need database checks. These local measurements do not establish PostgreSQL or remote performance.
 
 ## Native cumulative input after RC3 preparation
 

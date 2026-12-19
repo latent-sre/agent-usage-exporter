@@ -1,19 +1,16 @@
 //! Shortcuts for ordered appends under the account lock. No evidence here
 //! survives a transaction, a correction or a change to an earlier projection.
-use super::{Check, Span, exceeds, fixed, ranges};
+use super::{Span, exceeds, fixed, ranges};
 use crate::{provider::Key, tokens::COUNTERS};
 
-/// A single active session. Mixed-basis comparisons only allocate when needed.
+// At most one ordered run per primary counter. Each run can advance
+// only when it also proves separation from the other two bases.
 #[derive(Default)]
-pub(in crate::history) struct Appends {
-    pub(in crate::history) tail: Option<Tail>,
-    mixed: Option<Box<Mixed>>,
-}
+pub(in crate::history) struct Appends([Option<Box<Evidence>>; 3]);
 
-struct Mixed {
-    session: Key,
-    // For each candidate basis, summarize *all other* bases previously read.
-    others: [Option<Earlier>; 3],
+pub(in crate::history) struct Evidence {
+    pub(super) tail: Tail,
+    pub(super) others: Option<Earlier>,
 }
 
 // Enough to prove separation, never enough to prove a conflict. Require one
@@ -54,46 +51,42 @@ impl Earlier {
 }
 
 impl Appends {
-    pub(super) fn ordered_across_bases(&self, span: &Span) -> bool {
-        self.mixed.as_ref().is_some_and(|m| {
-            m.session == span.session
-                && m.others
-                    .get(span.basis as usize)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|prior| prior.precedes(span))
-        })
+    pub(in crate::history) fn extend(&mut self, span: &Span) -> bool {
+        let Some(slot) = self.0.get_mut(span.basis as usize) else {
+            return false;
+        };
+        if let Some(proof) = slot
+            && proof.tail.covers_fields(span)
+            && proof
+                .others
+                .as_ref()
+                .is_some_and(|other| other.precedes(span))
+            && proof.tail.extend(span)
+        {
+            return true;
+        }
+        // An insertion before the tail needs a fresh proof.
+        *slot = None;
+        false
     }
 
-    pub(super) fn remember(&mut self, span: &Span, earlier: Earlier) {
-        if self
-            .mixed
-            .as_ref()
-            .is_none_or(|m| m.session != span.session)
+    pub(in crate::history) fn remember(&mut self, proof: Evidence) {
+        if proof.others.is_some()
+            && let Some(slot) = self.0.get_mut(proof.tail.basis as usize)
         {
-            self.mixed = Some(Box::new(Mixed {
-                session: span.session,
-                others: [None, None, None],
-            }));
-        }
-        if let Some(mixed) = &mut self.mixed
-            && let Some(slot) = mixed.others.get_mut(span.basis as usize)
-        {
-            *slot = Some(earlier);
+            *slot = Some(Box::new(proof));
         }
     }
 
-    // The next candidate can be on a different basis. Include this new
-    // reservation in every previously learned comparison where it matters.
+    // The next candidate can use a different primary field. Include this
+    // new reservation in every other proof for the same session.
     pub(in crate::history) fn inserted(&mut self, span: &Span) {
-        if let Some(mixed) = &mut self.mixed
-            && mixed.session == span.session
-        {
-            for (basis, earlier) in mixed.others.iter_mut().enumerate() {
-                if basis != span.basis as usize
-                    && let Some(earlier) = earlier
-                {
-                    earlier.add(span);
-                }
+        for proof in self.0.iter_mut().flatten() {
+            if proof.tail.session == span.session
+                && proof.tail.basis != span.basis
+                && let Some(others) = &mut proof.others
+            {
+                others.add(span);
             }
         }
     }
@@ -125,9 +118,48 @@ impl Tail {
         self.session == span.session && self.basis == span.basis
     }
 
-    // A verifier has seen every preceding guard, whereas the import shortcut
-    // only covers counters seen since its last full database comparison.
-    pub(in crate::history) fn extend(&mut self, span: &Span, check: Check) -> bool {
+    pub(super) fn before(span: &Span) -> Self {
+        Self {
+            session: span.session,
+            basis: span.basis,
+            end: span.start,
+            last: [None; COUNTERS],
+        }
+    }
+
+    // Starting at the newest predecessor, fill only still missing
+    // coordinates. Separate earlier rows can jointly constrain a later one.
+    pub(super) fn include_earlier(&mut self, earlier: &Span) {
+        for (slot, value) in self.last.iter_mut().zip(Self::new(earlier).last) {
+            *slot = slot.or(value);
+        }
+    }
+
+    pub(super) fn complete(&self) -> bool {
+        self.last.iter().all(Option::is_some)
+    }
+
+    fn covers_fields(&self, span: &Span) -> bool {
+        self.last
+            .iter()
+            .zip(span.endpoints())
+            .all(|(known, (lo, hi))| known.is_some() || (lo < 0 && hi < 0))
+    }
+
+    // A prior endpoint reporting total, output and input bounds their
+    // unreported components. Stop only if every other field seen since
+    // then is also present there. A returning field forces a fresh lookup.
+    pub(super) fn covers_append(&self, prior: &Span, span: &Span) -> bool {
+        let fields = prior.endpoints();
+        fields[..3].iter().all(|&(_, n)| n >= 0)
+            && fields
+                .iter()
+                .zip(self.last)
+                .all(|(&(_, n), known)| n >= 0 || known.is_none())
+            && self.covers_fields(span)
+    }
+
+    pub(in crate::history) fn extend(&mut self, span: &Span) -> bool {
         if !self.same_series(span) || span.start < self.end {
             return false;
         }
@@ -139,16 +171,13 @@ impl Tail {
             let Some(first) = lo.or(hi) else {
                 continue;
             };
-            if let Some((position, value)) = self.last[field] {
-                if value > first
+            if let Some((position, value)) = self.last[field]
+                && (value > first
                     || position == span.start
                         && lo.is_some()
                         && fixed(span.basis, field)
-                        && value != first
-                {
-                    return false;
-                }
-            } else if matches!(check, Check::Admission) {
+                        && value != first)
+            {
                 return false;
             }
             last[field] = Some(hi.map_or((span.start, first), |n| (span.end, n)));

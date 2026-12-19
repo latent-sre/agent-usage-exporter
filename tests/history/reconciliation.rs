@@ -273,3 +273,58 @@ fn mixed_counter_imports_require_a_shared_increasing_field_in_every_batch() {
         }
     }
 }
+
+#[test]
+fn independently_imported_cache_and_uncached_floors_constrain_later_input() {
+    // Each pair of files is consistent. Together the first two require
+    // at least 100 uncached plus 20 cached tokens at the start of the third.
+    for order in permutations(["uncached", "cache", "input"]) {
+        for final_input in [110, 120] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path();
+            let sample = |second, total, input: Option<u64>, cache: Option<u64>| {
+                let mut row = point(second, total);
+                row["payload"]["info"]["total_token_usage"] = json!({
+                    "total_tokens": total, "input_tokens": input, "cached_input_tokens": cache,
+                });
+                row
+            };
+            segment(
+                root,
+                "uncached",
+                &[
+                    sample(1, 190, Some(90), Some(0)),
+                    sample(2, 200, Some(100), Some(0)),
+                ],
+            );
+            segment(
+                root,
+                "cache",
+                &[
+                    sample(3, 220, None, Some(20)),
+                    sample(4, 230, None, Some(20)),
+                ],
+            );
+            segment(
+                root,
+                "input",
+                &[
+                    sample(5, 240, Some(final_input), None),
+                    sample(6, 250, Some(final_input + 10), None),
+                ],
+            );
+            for (index, name) in order.iter().enumerate() {
+                let since = format!("2025-12-0{}", index + 1);
+                let import = run(root, &[], &["import", "--codex", name, "--since", &since]);
+                let conflict = final_input == 110 && index == 2;
+                assert_eq!(
+                    import["conflicts"],
+                    u64::from(conflict),
+                    "{order:?} {name} input={final_input}"
+                );
+                let expected = (index + 1 - usize::from(conflict)) * 10;
+                assert_eq!(run(root, &[], &["verify"])["tokens"], expected);
+            }
+        }
+    }
+}

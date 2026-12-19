@@ -157,7 +157,7 @@ async fn verify_spans(
             {
                 active += 1;
                 if let Some(prior) = tail.as_mut().filter(|p| p.same_series(span)) {
-                    if !prior.extend(span, intervals::Check::Verification) {
+                    if !prior.extend(span) {
                         return Err(CounterConflict.into());
                     }
                 } else {

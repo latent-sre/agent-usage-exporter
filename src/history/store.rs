@@ -1,7 +1,7 @@
 //! The same transaction and revision rules apply to local and shared stores.
 use super::*;
 use crate::tokens::Span;
-use intervals::{Appends, Check, Placement, Tail};
+use intervals::{Appends, Check};
 use sqlx::{
     Connection,
     any::AnyConnectOptions,
@@ -439,20 +439,18 @@ async fn reserve(
     span: &Span,
     appends: &mut Appends,
 ) -> Result<bool> {
-    // Only an ordered append after a single-basis tail can skip the index
-    // probes. The scope lock keeps the evidence stable within this transaction.
-    if !appends
-        .tail
-        .as_mut()
-        .is_some_and(|t| t.extend(span, Check::Admission))
-    {
-        appends.tail = None;
-        let placement =
-            intervals::compare(db, scope, id, span, Check::Admission, Some(appends)).await?;
-        if matches!(placement, Placement::Conflict) {
+    // The scope lock keeps same-basis and cross-basis evidence stable.
+    if !appends.extend(span) {
+        let next = next_guard(db, scope, span).await?;
+        let check = if next.is_none() {
+            Check::Append
+        } else {
+            Check::Admission
+        };
+        let Some(proof) = intervals::compare(db, scope, id, span, check).await? else {
             return Ok(false);
-        }
-        match next_guard(db, scope, span).await? {
+        };
+        match next {
             Some((start, end, owner)) if start < span.end => {
                 if owner != id {
                     return Ok(false);
@@ -466,9 +464,7 @@ async fn reserve(
                     return Ok(false);
                 }
             }
-            None if matches!(placement, Placement::SingleBasis) => {
-                appends.tail = Some(Tail::new(span))
-            }
+            None => appends.remember(proof),
             _ => {}
         }
     }

@@ -14,7 +14,9 @@ def session(pattern, steps):
         # Each group of four steps adds 60 input and 20 output. The mixed
         # stream has flat output every other step, shifting the guard key.
         counts = dict(input_tokens=15 * n, output_tokens=5 * n)
-        if pattern == "mixed":
+        if pattern == "total":
+            counts = dict(total_tokens=20 * n)
+        elif pattern == "mixed":
             if n % 4 >= 2:
                 counts["output_tokens"] -= 5
         else:
@@ -52,7 +54,7 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=6)
     args = parser.parse_args()
     binaries = [args.before.resolve(), args.after.resolve()]
-    for pattern, steps in [("detailed", 4096), ("sparse", 4096), ("mixed", 1200)]:
+    for pattern, steps in [("detailed", 4096), ("sparse", 4096), ("total", 4096), ("mixed", 1200)]:
         rows = (json.dumps(row, separators=(",", ":")) + "\n" for row in session(pattern, steps))
         fixture = "".join(rows).encode()
         times = [[], []]
