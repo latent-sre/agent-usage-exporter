@@ -338,10 +338,15 @@ impl Span {
         fields
     }
 
-    pub fn validate(&self) -> Result<(), Failure> {
+    fn snapshots(&self) -> (Totals, Totals) {
         let fields = self.endpoints();
         let start = Totals::from_coordinates(fields.map(|(n, _)| n));
         let end = Totals::from_coordinates(fields.map(|(_, n)| n));
+        (start, end)
+    }
+
+    pub fn validate(&self) -> Result<(), Failure> {
+        let (start, end) = self.snapshots();
         start.validate()?;
         end.validate()?;
         end.difference(start)?;

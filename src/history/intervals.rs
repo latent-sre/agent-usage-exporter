@@ -138,7 +138,7 @@ pub(super) async fn compare(
         let Some(active) = ordered_credits(db, scope, &session, Some((id, span))).await? else {
             return Ok(None);
         };
-        summary.include(active);
+        summary.include(&active);
     }
     Ok(Some(append::Evidence { tail, mixed }))
 }
@@ -325,9 +325,9 @@ pub(super) fn merge_span(a: &Span, b: &Span) -> Option<Span> {
     Some(span)
 }
 
-// Gather the most recent evidence for each field, then replay from the
-// insertion point until every affected field has been seen again. This uses
-// the same ordered check as verification, even for an out-of-order replica.
+// A stable append needs only its predecessor. If a field returns or an
+// earlier interval changes, replay in order so missing parents retain the
+// growth of their children. Stream the rows under the account lock.
 async fn ordered(
     db: &mut AnyConnection,
     scope: &str,
@@ -335,96 +335,79 @@ async fn ordered(
     span: &Span,
     check: Check,
 ) -> Result<Option<Tail>> {
-    if matches!(check, Check::Append) && span.comparable.is_empty() {
-        // The new primary range lies beyond all earlier ones. It supplies
-        // no additional fields. A later richer candidate must look again.
-        return Ok(Some(Tail::new(span)));
-    }
-    let mut tail = Tail::before(span);
     let session = hex(span.session);
-    let before = "SELECT s.begin_at,s.finish,e.payload FROM aue_spans s
-         JOIN aue_events e ON e.scope=s.scope AND e.event_id=s.event_id
-         WHERE s.scope=$1 AND s.session_id=$2 AND s.basis=$3 AND s.finish<=$4 AND s.event_id<>$5 AND e.conflicted<=$6
-         ORDER BY s.finish DESC LIMIT $7";
-    let after = "SELECT s.begin_at,s.finish,e.payload FROM aue_spans s
-         JOIN aue_events e ON e.scope=s.scope AND e.event_id=s.event_id
-         WHERE s.scope=$1 AND s.session_id=$2 AND s.basis=$3 AND s.finish>$4 AND s.event_id<>$5 AND e.conflicted<=$6
-         ORDER BY s.finish LIMIT $7";
-    let mut needed = span.bounds().map(|(a, b)| a.is_some() || b.is_some());
-    enum Side {
-        Before,
-        After,
-    }
-    for (sql, mut edge, side) in [
-        (before, span.start, Side::Before),
-        (after, span.end, Side::After),
-    ] {
-        if matches!(side, Side::After) {
-            if !tail.extend(span) {
-                return Ok(None);
-            }
-            if matches!(check, Check::Append) {
-                break;
-            }
+    // An input or output increment can exhaust the signed range of a
+    // total that stopped appearing many reservations ago.
+    if matches!(check, Check::Append) && span.basis == 0 {
+        if span.comparable.is_empty() {
+            return Ok(Tail::new(span));
         }
-        // Page past sparse guards without materializing a session.
-        let mut limit = 1_i64;
-        'pages: loop {
-            let rows: Vec<(i64, i64, String)> = sqlx::query_as(sql)
-                .bind(scope)
-                .bind(&session)
-                .bind(span.basis)
-                .bind(edge)
-                .bind(id)
-                .bind(check.include_conflicts())
-                .bind(limit)
-                .fetch_all(&mut *db)
-                .await?;
-            if rows.is_empty() {
-                break;
-            }
-            let complete = rows.len() < limit as usize;
-            for (start, end, payload) in rows {
-                if start >= end {
-                    return Err("invalid interval guard".into());
-                }
-                edge = match side {
-                    Side::Before => start,
-                    Side::After => end,
-                };
-                let fact: Fact = serde_json::from_str(&payload)?;
-                let Some(other) = reservation(&fact, span, (span.basis, start, end)) else {
-                    continue;
-                };
-                match side {
-                    Side::Before => {
-                        tail.include_earlier(other);
-                        if tail.complete()
-                            || matches!(check, Check::Append) && tail.covers_append(other, span)
-                        {
-                            break 'pages;
-                        }
-                    }
-                    Side::After => {
-                        if !tail.extend(other) {
-                            return Ok(None);
-                        }
-                        for (required, (lo, hi)) in needed.iter_mut().zip(other.bounds()) {
-                            *required &= lo.is_none() && hi.is_none();
-                        }
-                        if !needed.contains(&true) {
-                            break 'pages;
-                        }
-                    }
-                }
-            }
-            if complete {
-                break;
-            }
-            limit = 64;
+        let prior: Option<(i64, i64, String)> = sqlx::query_as(
+            "SELECT s.begin_at,s.finish,e.payload FROM aue_spans s
+             JOIN aue_events e ON e.scope=s.scope AND e.event_id=s.event_id
+             WHERE s.scope=$1 AND s.session_id=$2 AND s.basis=$3 AND s.event_id<>$4
+             ORDER BY s.finish DESC LIMIT 1",
+        )
+        .bind(scope)
+        .bind(&session)
+        .bind(span.basis)
+        .bind(id)
+        .fetch_optional(&mut *db)
+        .await?;
+        let Some((start, end, payload)) = prior else {
+            return Ok(Tail::new(span));
+        };
+        let fact: Fact = serde_json::from_str(&payload)?;
+        if let Some(other) = reservation(&fact, span, (span.basis, start, end))
+            && let Some(mut tail) = Tail::new(other)
+            && tail.covers_append(other, span)
+        {
+            return Ok(tail.extend(span).then_some(tail));
         }
     }
-    Ok(Some(tail))
+    let mut rows = sqlx::query_as::<_, (i64, i64, String)>(
+        "SELECT s.begin_at,s.finish,e.payload FROM aue_spans s
+         JOIN aue_events e ON e.scope=s.scope AND e.event_id=s.event_id
+         WHERE s.scope=$1 AND s.session_id=$2 AND s.basis=$3 AND s.event_id<>$4 AND e.conflicted<=$5
+         ORDER BY s.finish",
+    )
+    .bind(scope)
+    .bind(&session)
+    .bind(span.basis)
+    .bind(id)
+    .bind(check.include_conflicts())
+    .fetch(&mut *db);
+    let mut tail = None;
+    let mut candidate = Some(span);
+    while let Some(row) = rows.next().await {
+        let (start, end, payload) = row?;
+        if start >= end {
+            return Err("invalid interval guard".into());
+        }
+        if end > span.start && end <= span.end {
+            // A replacement can subsume its own previous reservation.
+            continue;
+        }
+        let fact: Fact = serde_json::from_str(&payload)?;
+        let Some(other) = reservation(&fact, span, (span.basis, start, end)) else {
+            continue;
+        };
+        if end > span.end
+            && let Some(next) = candidate.take()
+            && !Tail::push(&mut tail, next)
+        {
+            return Ok(None);
+        }
+        if !Tail::push(&mut tail, other) {
+            return Ok(None);
+        }
+    }
+    if let Some(next) = candidate
+        && !Tail::push(&mut tail, next)
+    {
+        return Ok(None);
+    }
+    Ok(tail)
 }
 
 // Follow consecutive reservations by their indexed right endpoints. A

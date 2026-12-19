@@ -171,7 +171,7 @@ async fn verify_spans(
                         }
                         checked_mixed = Some(span.session);
                     }
-                    tail = Some(intervals::Tail::new(span));
+                    tail = Some(intervals::Tail::new(span).ok_or(CounterConflict)?);
                 }
             }
             if !matches(&current) {

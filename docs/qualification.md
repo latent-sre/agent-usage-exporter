@@ -2,6 +2,21 @@
 
 Unless dated separately, the synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The [installed CLI checks](#installed-cli-checks) and [earlier Antigravity check](#antigravity-cli-provider-check) used real clients. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
 
+## Ordered append and settlement checks
+
+On 2026-12-19 a synthetic release-build trial against `ac23225` supplied 100 total tokens, followed by 20 input and 10 output growth while the total was missing. A return at 120 left partial coverage. A return at 130 kept all 50 measured tokens across the three segments. SQLite, direct PostgreSQL and hybrid delivery agreed for all six arrival orders using independent source windows or replicas. The [older-ledger checks](../tests/history/reconciliation.rs) also cover a cache-read increase while input is missing. The new verifier rejected all four contradictory two-file projections created by the old binary and accepted all four consistent controls without rewriting the totals. Alternating binaries on one SQLite history produced 60, 80, 100 and 120 tokens.
+
+The [incremental trial](../examples/README.md#sparse-codex-counters) compared the same synthetic SQLite data on a temporary memory filesystem. For each pattern, eight fresh processes appended one row each after 16,384 increments. A ninth append recorded positional reads. All runs verified 327,860 tokens. Host load and SQLite page layout affect these numbers. This measures local appends only.
+
+| Pattern | Median ms before → after | Process `pread64` calls before → after |
+| --- | ---: | ---: |
+| Total and output | 4.05 → 3.78 | 42 → 45 |
+| Steady input and output | 4.14 → 3.85 | 41 → 46 |
+| One early change | 138.72 → 4.78 | 13,017 → 44 |
+| Repeated changes | 165.18 → 4.50 | 24,711 → 44 |
+
+The [OpenCode trial](../examples/README.md#opencode-and-codex) with `--stale-step` checked the raw scrape, Prometheus through Alloy, Grafana and decoded OTLP HTTP and gRPC. A stale completion contributed zero while the equal-time control contributed 1,080. Repairing the same row in place added 1,080 once. Alongside Codex's 80, the dashboard and replayed histories agreed on 2,240 tokens. Restart recovered 1,080 with zero live usage before a fresh step added another 1,080.
+
 ## Sparse Codex accounting
 
 On 2026-12-19 the [counter tests](../src/tokens/tests.rs) exercised all 21,952 triples of valid field selections across five independently omitted counters. Cache writes stayed at zero. On the earlier build a contradictory partial snapshot displaced the baseline and the [synthetic import](../tests/history/reconciliation.rs) retained 20 of 120 tokens. The corrected import retained 80 inclusive output and 40 unclassified. Two separate 30-token claims with overlapping input previously added 60. Both import orders now retain the first 30 and flag the other claim. Three separately imported segments proving 100 uncached, 20 cached, then 110 inclusive input were each compatible in pairs. Together they require at least 120 input. All six import orders flag the last contradictory claim and all six accept exactly 120, both with a single primary counter and with a change from output to total. The PostgreSQL tests also exercise all six delivery orders of an original, a correction and a suppression with lost acknowledgments.
@@ -20,7 +35,7 @@ The [paired SQLite trial](../examples/README.md#sparse-codex-counters) compared 
 | Total and output only | 4,096 | 1,456.3 → 662.9 | 100.9 → 97.7 | 8.4 → 10.3 |
 | Mixed primary counters | 1,200 | 1,423.7 → 217.9 | 28.7 → 33.8 | 10.7 → 2.5 |
 
-The writer reuses ordered evidence only within the transaction holding the account lock. Each pair of mixed intervals requires a shared increasing counter and compatible bounds. Verification took an additional 5.1 ms on the mixed fixture to check active intervals across counters. Short idle timings varied in both directions. Returning fields, out-of-order observations and disputed intervals can still require more database pages. These local measurements do not establish PostgreSQL or remote performance.
+The build in that trial reused ordered evidence only within the transaction holding the account lock. Each pair of mixed intervals requires a shared increasing counter and compatible bounds. Verification took an additional 5.1 ms on the mixed fixture to check active intervals across counters. Short idle timings varied in both directions. Returning fields, out-of-order observations and disputed intervals can still require more database pages. These local measurements do not establish PostgreSQL or remote performance.
 
 A separate [incremental trial](../examples/README.md#sparse-codex-counters) with a temporary memory filesystem measured the partial-counter regression identified during review of `3ec1303`. The old lookup kept reading earlier pages for fields the session never supplied. With only total and output present, one preceding endpoint now suffices. A returning input counter still requires checking earlier evidence. The [regression test](../src/history/intervals/append.rs) checks both cases.
 

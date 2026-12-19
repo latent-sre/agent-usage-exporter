@@ -166,10 +166,8 @@ impl Totals {
     }
 }
 
-impl super::Span {
-    /// Test complementary counters from independently imported segments.
-    /// An input-only endpoint must still leave room for all earlier output.
-    pub(crate) fn fits_after(&self, prior: [Option<u64>; super::COUNTERS]) -> bool {
+impl Remainders {
+    fn from_bounds(prior: [Option<u64>; super::COUNTERS]) -> Self {
         let mut floor = Remainders {
             uncached: prior[6].unwrap_or(0),
             visible: prior[7].unwrap_or(0),
@@ -178,6 +176,33 @@ impl super::Span {
         for (min, value) in floor.outside.iter_mut().zip(&prior[8..]) {
             *min = value.unwrap_or(0);
         }
+        floor
+    }
+}
+
+impl super::Span {
+    /// Advance only by the measured growth inside this ordered reservation.
+    /// Inferred minima can rule out a later endpoint but never earn credit.
+    pub(crate) fn advance_floor(
+        &self,
+        high: Totals,
+        prior: [Option<u64>; super::COUNTERS],
+    ) -> Result<Totals, Failure> {
+        let (start, end) = self.snapshots();
+        let mut floor = Remainders::from_bounds(prior);
+        // Gaps between reservations establish bounds, not measured deltas.
+        let base = high.advance_floor(start, start, &super::Increment(Totals::default()))?;
+        floor.validate(start, base)?;
+        let next = base.advance_floor(start, end, &end.difference(start)?)?;
+        floor.include(start);
+        floor.validate(end, next)?;
+        Ok(next)
+    }
+
+    /// Test complementary counters from independently imported segments.
+    /// An input-only endpoint must still leave room for all earlier output.
+    pub(crate) fn fits_after(&self, prior: [Option<u64>; super::COUNTERS]) -> bool {
+        let floor = Remainders::from_bounds(prior);
         let fields = self.endpoints();
         [fields.map(|(a, _)| a), fields.map(|(_, b)| b)]
             .into_iter()

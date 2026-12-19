@@ -103,10 +103,9 @@ pub(in crate::history) async fn ordered_credits(
         let Some((index, span)) = next else {
             return Ok(Some(earlier));
         };
-        if !earlier.precedes(span) {
+        if !earlier.advance(span) {
             return Ok(None);
         }
-        earlier.add(span);
         heads[index] = if let Some(stream) = series.get_mut(index) {
             stream.next(db, scope, session, exclude).await?
         } else {

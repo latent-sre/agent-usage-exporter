@@ -144,7 +144,7 @@ pub struct Store {
     pub enqueue: bool,
     max_pending: i64,
     pub(super) available: Option<i64>,
-    _lock: Option<File>,
+    local_lock: Option<File>,
 }
 
 async fn local(path: &Path, write: bool) -> Result<(AnyConnection, File)> {
@@ -302,6 +302,11 @@ impl Storage {
             return Err("incompatible store".into());
         }
         if write {
+            if !direct {
+                sqlx::raw_sql(include_str!("intervals/cache.sql"))
+                    .execute(&mut *tx)
+                    .await?;
+            }
             sqlx::query("INSERT INTO aue_scopes(scope) VALUES($1) ON CONFLICT DO NOTHING")
                 .bind(&scope)
                 .execute(&mut *tx)
@@ -331,7 +336,7 @@ impl Storage {
             enqueue: self.hybrid && !direct,
             max_pending: self.max_pending,
             available: None,
-            _lock: lock,
+            local_lock: lock,
         })
     }
 }
@@ -350,6 +355,7 @@ pub struct Writer<'a> {
     remaining: Option<i64>,
     available: &'a mut Option<i64>,
     secret: &'a Key,
+    local: bool,
     appends: Appends,
 }
 impl Store {
@@ -376,6 +382,7 @@ impl Store {
             remaining: self.available,
             available: &mut self.available,
             secret: &self.secret,
+            local: self.local_lock.is_some(),
             appends: Appends::default(),
         })
     }
@@ -516,7 +523,12 @@ async fn matches_original(
 }
 
 impl Writer<'_> {
-    pub(super) async fn commit(self) -> Result<()> {
+    pub(super) async fn commit(mut self) -> Result<()> {
+        if self.local {
+            self.appends
+                .save(&mut self.tx, self.scope, self.secret)
+                .await?;
+        }
         self.tx.commit().await?;
         *self.available = self.remaining;
         Ok(())
@@ -534,7 +546,12 @@ impl Writer<'_> {
         }
         // A replay, enrichment or correction can change earlier evidence.
         // Carry the shortcut only between consecutive fresh observations.
-        let previous = std::mem::take(&mut self.appends);
+        let mut previous = std::mem::take(&mut self.appends);
+        if self.local && previous.is_empty() && revision == 1 && fact.span.is_some() {
+            // Load under the writer lock, before the insert invalidates the
+            // cache. Only a successful fresh reservation can publish it again.
+            previous = Appends::load(&mut self.tx, self.scope, self.secret).await?;
+        }
         let mut payload = serde_json::to_string(fact)?;
         let mut digest = fingerprint(self.secret, id, revision, &payload);
         enum Enrichment {

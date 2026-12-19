@@ -1,13 +1,18 @@
-//! Shortcuts for ordered appends under the account lock. No evidence here
-//! survives a transaction, a correction or a change to an earlier projection.
-use super::{Span, exceeds, fixed, ranges};
-use crate::{provider::Key, tokens::COUNTERS};
+//! Ordered appends under the account lock. SQLite can reuse a mixed proof
+//! across imports until a projection or reservation in its scope changes.
+use super::{AnyConnection, Result, Span, exceeds, fixed, hex, ranges};
+use crate::{
+    provider::{Key, key},
+    tokens::{COUNTERS, Totals},
+};
+use serde::{Deserialize, Serialize};
 
 // At most one ordered run per primary counter. Each run can advance
 // only when it also proves separation from the other two bases.
-#[derive(Default)]
+#[derive(Default, Deserialize, Serialize)]
 pub(in crate::history) struct Appends([Option<Box<Evidence>>; 3]);
 
+#[derive(Deserialize, Serialize)]
 pub(in crate::history) struct Evidence {
     pub(super) tail: Tail,
     // Absent for a single basis, where the ordered tail is sufficient.
@@ -17,10 +22,13 @@ pub(in crate::history) struct Evidence {
 // The three primary fields have seven non-empty combinations. Every
 // earlier combination must share an increasing field with the next span.
 // A pair can agree on input even if another pair agrees only on output.
-#[derive(Default)]
+#[derive(Default, Deserialize, Serialize)]
 pub(in crate::history) struct Earlier {
     combinations: [bool; 8],
     highest: [Option<u64>; COUNTERS],
+    // Only ordered, active credits advance this bound. Unordered guards
+    // constrain endpoints but can include suppressed or retained revisions.
+    floor: Totals,
 }
 
 fn increasing(span: &Span) -> usize {
@@ -35,7 +43,20 @@ impl Earlier {
         }
     }
 
-    pub(super) fn include(&mut self, other: Self) {
+    pub(super) fn advance(&mut self, span: &Span) -> bool {
+        if !self.precedes(span) {
+            return false;
+        }
+        let Ok(floor) = span.advance_floor(self.floor, self.highest) else {
+            return false;
+        };
+        self.floor = floor;
+        self.add(span);
+        true
+    }
+
+    pub(super) fn include(&mut self, other: &Self) {
+        self.floor = other.floor;
         for (seen, known) in self.combinations.iter_mut().zip(other.combinations) {
             *seen |= known;
         }
@@ -44,7 +65,7 @@ impl Earlier {
         }
     }
 
-    pub(super) fn precedes(&self, next: &Span) -> bool {
+    fn precedes(&self, next: &Span) -> bool {
         let fields = increasing(next);
         self.combinations
             .iter()
@@ -60,16 +81,69 @@ impl Earlier {
 }
 
 impl Appends {
+    pub(in crate::history) fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
+    }
+
+    // Bind cached evidence to this scope and to the validation rules that
+    // produced it. A stale format or damaged shortcut forces a fresh scan.
+    fn digest(secret: &Key, payload: &str) -> String {
+        hex(key(secret, &[b"ordered-append-v1", payload.as_bytes()]))
+    }
+
+    pub(in crate::history) async fn load(
+        db: &mut AnyConnection,
+        scope: &str,
+        secret: &Key,
+    ) -> Result<Self> {
+        let row: Option<(String, String)> =
+            sqlx::query_as("SELECT payload,digest FROM aue_append_cache WHERE scope=$1")
+                .bind(scope)
+                .fetch_optional(db)
+                .await?;
+        Ok(row
+            .filter(|(payload, digest)| Self::digest(secret, payload) == *digest)
+            .and_then(|(payload, _)| serde_json::from_str(&payload).ok())
+            .unwrap_or_default())
+    }
+
+    pub(in crate::history) async fn save(
+        &self,
+        db: &mut AnyConnection,
+        scope: &str,
+        secret: &Key,
+    ) -> Result<()> {
+        // Only a stable total-based series has a self-contained indexed
+        // predecessor. Keep at most three proofs per scope.
+        if self
+            .0
+            .iter()
+            .flatten()
+            .any(|proof| proof.mixed.is_some() || proof.tail.basis != 0)
+        {
+            let payload = serde_json::to_string(self)?;
+            sqlx::query(
+                "INSERT OR REPLACE INTO aue_append_cache(scope,payload,digest) VALUES($1,$2,$3)",
+            )
+            .bind(scope)
+            .bind(&payload)
+            .bind(Self::digest(secret, &payload))
+            .execute(db)
+            .await?;
+        }
+        Ok(())
+    }
+
     pub(in crate::history) fn extend(&mut self, span: &Span) -> bool {
-        let Some(slot) = self.0.get_mut(span.basis as usize) else {
+        let Some(slot) = usize::try_from(span.basis)
+            .ok()
+            .and_then(|i| self.0.get_mut(i))
+        else {
             return false;
         };
         if let Some(proof) = slot
             && proof.tail.covers_fields(span)
-            && proof
-                .mixed
-                .as_ref()
-                .is_none_or(|prior| prior.precedes(span))
+            && proof.mixed.as_mut().is_none_or(|prior| prior.advance(span))
             && proof.tail.extend(span)
         {
             return true;
@@ -80,7 +154,9 @@ impl Appends {
     }
 
     pub(in crate::history) fn remember(&mut self, proof: Evidence) {
-        if let Some(slot) = self.0.get_mut(proof.tail.basis as usize) {
+        if let Ok(index) = usize::try_from(proof.tail.basis)
+            && let Some(slot) = self.0.get_mut(index)
+        {
             *slot = Some(Box::new(proof));
         }
     }
@@ -91,12 +167,12 @@ impl Appends {
         for slot in &mut self.0 {
             if let Some(proof) = slot
                 && proof.tail.same_session(span)
+                // This basis already included the candidate during extend
+                // or the ordered comparison. Only advance the other runs.
+                && proof.tail.basis != span.basis
+                && !proof.mixed.as_mut().is_some_and(|mixed| mixed.advance(span))
             {
-                if let Some(mixed) = &mut proof.mixed {
-                    mixed.add(span);
-                } else if proof.tail.basis != span.basis {
-                    *slot = None;
-                }
+                *slot = None;
             }
         }
     }
@@ -104,24 +180,34 @@ impl Appends {
 
 // Last known value of each counter in an ordered run of reservations. Keep
 // the position as well as the value so touching endpoints must agree.
+#[derive(Deserialize, Serialize)]
 pub(in crate::history) struct Tail {
     session: Key,
     basis: i64,
     end: i64,
     last: [Option<(i64, u64)>; COUNTERS],
+    floor: Totals,
 }
 
 impl Tail {
-    pub(in crate::history) fn new(span: &Span) -> Self {
-        Self {
+    pub(super) fn push(tail: &mut Option<Self>, span: &Span) -> bool {
+        if let Some(existing) = tail {
+            existing.extend(span)
+        } else {
+            *tail = Self::new(span);
+            tail.is_some()
+        }
+    }
+
+    pub(in crate::history) fn new(span: &Span) -> Option<Self> {
+        let mut tail = Self {
             session: span.session,
             basis: span.basis,
-            end: span.end,
-            last: span.bounds().map(|(lo, hi)| {
-                hi.map(|n| (span.end, n))
-                    .or_else(|| lo.map(|n| (span.start, n)))
-            }),
-        }
+            end: span.start,
+            last: [None; COUNTERS],
+            floor: Totals::default(),
+        };
+        tail.extend(span).then_some(tail)
     }
 
     pub(in crate::history) fn same_session(&self, span: &Span) -> bool {
@@ -130,27 +216,6 @@ impl Tail {
 
     pub(in crate::history) fn same_series(&self, span: &Span) -> bool {
         self.same_session(span) && self.basis == span.basis
-    }
-
-    pub(super) fn before(span: &Span) -> Self {
-        Self {
-            session: span.session,
-            basis: span.basis,
-            end: span.start,
-            last: [None; COUNTERS],
-        }
-    }
-
-    // Starting at the newest predecessor, fill only still missing
-    // coordinates. Separate earlier rows can jointly constrain a later one.
-    pub(super) fn include_earlier(&mut self, earlier: &Span) {
-        for (slot, value) in self.last.iter_mut().zip(Self::new(earlier).last) {
-            *slot = slot.or(value);
-        }
-    }
-
-    pub(super) fn complete(&self) -> bool {
-        self.last.iter().all(Option::is_some)
     }
 
     fn covers_fields(&self, span: &Span) -> bool {
@@ -177,9 +242,10 @@ impl Tail {
         if !self.same_series(span) || span.start < self.end {
             return false;
         }
-        if !span.fits_after(self.last.map(|v| v.map(|(_, n)| n))) {
+        let prior = self.last.map(|v| v.map(|(_, n)| n));
+        let Ok(floor) = span.advance_floor(self.floor, prior) else {
             return false;
-        }
+        };
         let mut last = self.last;
         for (field, (lo, hi)) in span.bounds().into_iter().enumerate() {
             let Some(first) = lo.or(hi) else {
@@ -197,6 +263,7 @@ impl Tail {
             last[field] = Some(hi.map_or((span.start, first), |n| (span.end, n)));
         }
         self.end = span.end;
+        self.floor = floor;
         self.last = last;
         true
     }
@@ -226,8 +293,7 @@ mod tests {
         // Total and output alone are common. Their difference stays 40.
         let prior = segment(100, None);
         let next = segment(120, None);
-        let mut tail = Tail::before(&next);
-        tail.include_earlier(&prior);
+        let mut tail = Tail::new(&prior).unwrap();
         assert!(tail.covers_append(&prior, &next), "unbounded prefix scan");
         assert!(tail.extend(&next));
 
@@ -235,12 +301,10 @@ mod tests {
         // earlier 40. Neither the fast path nor one neighbor can prove it.
         let sparse = segment(140, Some(30));
         assert!(!tail.covers_fields(&sparse));
-        let mut scan = Tail::before(&sparse);
-        for row in [&next, &prior] {
-            scan.include_earlier(row);
-            assert!(!scan.covers_append(row, &sparse));
-        }
-        scan.include_earlier(&segment(80, Some(40)));
+        assert!(!tail.covers_append(&next, &sparse));
+        let mut scan = Tail::new(&segment(80, Some(40))).unwrap();
+        assert!(scan.extend(&prior));
+        assert!(scan.extend(&next));
         assert!(!scan.extend(&sparse));
     }
 }
