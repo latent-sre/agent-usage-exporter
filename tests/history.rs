@@ -13,8 +13,27 @@ mod codex;
 #[path = "history/opencode.rs"]
 mod opencode;
 
+fn daily_statement(root: &Path, account: &str, scope: &str) {
+    private(
+        root,
+        "bill",
+        &format!(
+            r#"version=1
+account="{account}"
+scope="{scope}"
+currency="USD"
+zone="UTC"
+since="2026-03-08"
+until="2026-03-09"
+entries=[{{id="a",kind="charge",nano_usd=0}},{{id="b",kind="subscription",nano_usd=0}},{{id="c",kind="credit",nano_usd=0}}]
+"#
+        ),
+    );
+}
+
 #[test]
 fn fully_priced_output_cannot_establish_missing_input_or_cache() {
+    use std::io::Write;
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     private(root, "rates", include_str!("../examples/prices.toml"));
@@ -34,21 +53,7 @@ fn fully_priced_output_cannot_establish_missing_input_or_cache() {
         fs::write(root.join("one"), format!("{row}\n")).unwrap();
         let scope = ["--account", missing];
         run(root, &scope, &["import", "--claude", "one"]);
-        private(
-            root,
-            "bill",
-            &format!(
-                r#"version=1
-account="{missing}"
-scope="local"
-currency="USD"
-zone="UTC"
-since="2026-03-08"
-until="2026-03-09"
-entries=[{{id="a",kind="charge",nano_usd=0}},{{id="b",kind="subscription",nano_usd=0}},{{id="c",kind="credit",nano_usd=0}}]
-"#
-            ),
-        );
+        daily_statement(root, missing, "local");
         let report = || {
             run(
                 root,
@@ -68,7 +73,7 @@ entries=[{{id="a",kind="charge",nano_usd=0}},{{id="b",kind="subscription",nano_u
         };
         let r = report();
         assert_eq!(r["total"]["unpriced_tokens"], 0);
-        assert_eq!(r["total"]["estimated_nano_usd"], 1000000);
+        assert_eq!(r["total"]["estimated_nano_usd"], 1_000_000);
         assert_eq!(
             r["total"]["incomplete_events"],
             u64::from(missing != "none")
@@ -76,7 +81,7 @@ entries=[{{id="a",kind="charge",nano_usd=0}},{{id="b",kind="subscription",nano_u
         assert_eq!(
             r["financial"]["estimate_minus_net_nano_usd"],
             if missing == "none" {
-                json!(1000000)
+                json!(1_000_000)
             } else {
                 Value::Null
             },
@@ -94,7 +99,6 @@ entries=[{{id="a",kind="charge",nano_usd=0}},{{id="b",kind="subscription",nano_u
                     .append(true)
                     .open(root.join(file))
                     .unwrap();
-                use std::io::Write;
                 write!(source, "{extra}").unwrap();
                 for _ in 0..2 {
                     assert_eq!(run(root, &scope, &["import", "--claude", file])["rows"], 0);
@@ -104,7 +108,7 @@ entries=[{{id="a",kind="charge",nano_usd=0}},{{id="b",kind="subscription",nano_u
                 assert_eq!(run(root, &scope, &["import", "--claude", file])["rows"], 1);
                 assert_eq!(
                     report()["financial"]["estimate_minus_net_nano_usd"],
-                    1250000
+                    1_250_000
                 );
             }
             // Neither order of competing dates can establish that the
@@ -140,14 +144,14 @@ fn statement_comparison_requires_a_reconciled_codex_prefix_in_its_period() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL cluster"]
 fn direct_statement_comparison_resumes_after_prefix_recovery() {
-    check_prefix(Some(std::env::var("AUE_TEST_POSTGRES_FILE").unwrap()));
+    check_prefix(Some(&std::env::var("AUE_TEST_POSTGRES_FILE").unwrap()));
 }
 
-fn check_prefix(uri: Option<String>) {
+fn check_prefix(uri: Option<&str>) {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     let mut scope = vec!["--account", "lab"];
-    if let Some(file) = uri.as_deref() {
+    if let Some(file) = uri {
         fixture(root);
         scope.extend([
             "--postgres-file",
@@ -171,23 +175,7 @@ until=4102444800
 nano_usd={input_inclusive=1,output_inclusive=2}
 "#,
     );
-    private(
-        root,
-        "bill",
-        r#"version=1
-account="lab"
-scope="local"
-currency="USD"
-zone="UTC"
-since="2026-03-08"
-until="2026-03-09"
-entries=[{id="a",kind="charge",nano_usd=0},{id="b",kind="subscription",nano_usd=0},{id="c",kind="credit",nano_usd=0}]
-"#,
-    );
-    if uri.is_some() {
-        let bill = fs::read_to_string(root.join("bill")).unwrap();
-        private(root, "bill", &bill.replace("local", "shared"));
-    }
+    daily_statement(root, "lab", if uri.is_some() { "shared" } else { "local" });
     let report = || {
         run(
             root,
@@ -272,7 +260,7 @@ fn command(root: &Path, store: &[&str], args: &[&str]) -> Output {
         .output()
         .unwrap();
     for bytes in [&output.stdout, &output.stderr] {
-        assert!(!bytes.windows(7).any(|s| s == b"PRIVATE"))
+        assert!(!bytes.windows(7).any(|s| s == b"PRIVATE"));
     }
     output
 }
@@ -301,7 +289,7 @@ fn private(root: &Path, name: &str, contents: &str) {
 fn fixture(root: &Path) {
     fs::create_dir_all(root.join("PRIVATE/subagents")).unwrap();
     for name in ["PRIVATE/request.jsonl", "PRIVATE/subagents/copy.jsonl"] {
-        fs::write(root.join(name), row("R", START, 80)).unwrap()
+        fs::write(root.join(name), row("R", START, 80)).unwrap();
     }
     fs::write(root.join("outside"), row("other", START, 990)).unwrap();
     symlink(root.join("outside"), root.join("PRIVATE/link.jsonl")).unwrap();
@@ -490,7 +478,7 @@ fn postgres_and_hybrid_replay_recovery() {
             "a",
         ];
         if hybrid {
-            store.push("--hybrid")
+            store.push("--hybrid");
         }
         replay(root, &store);
         let mut remote = store.clone();
@@ -511,7 +499,7 @@ fn postgres_and_hybrid_replay_recovery() {
             assert_eq!(run(root, &store, &["sync"])["duplicate_receipts"], 2);
             assert_eq!(run(root, &store, &["sync"])["acknowledged"], 0);
         } else {
-            assert!(!root.join("history").exists())
+            assert!(!root.join("history").exists());
         }
         let mut second = remote.clone();
         second[7] = "b";
@@ -902,13 +890,13 @@ fn offline_rates_are_effective_dated_and_separate_from_usage() {
     let report = || run(root, &[], &["report", "--prices", "prices"]);
     let original = report();
     assert_eq!(original["total"]["tokens"], 2090);
-    assert_eq!(original["total"]["estimated_nano_usd"], 2150000);
+    assert_eq!(original["total"]["estimated_nano_usd"], 2_150_000);
     assert_eq!(original["total"]["unpriced_tokens"], 1010);
     let revised = rates
         .replace("version = 1", "version = 2")
         .replace("output = 12500", "output = 0");
     private(root, "prices", &revised);
-    assert_eq!(report()["total"]["estimated_nano_usd"], 1150000);
+    assert_eq!(report()["total"]["estimated_nano_usd"], 1_150_000);
     private(root, "prices", &rates.replace("4102444800", "1772949600"));
     assert_eq!(report()["total"]["estimated_nano_usd"], Value::Null);
     assert_eq!(report()["total"]["unpriced_tokens"], 2090);
@@ -946,7 +934,7 @@ fn demo_uses_disposable_sources_and_remains_replayable() {
         &opts,
         &["report", "--daily", "--prices", "prices.toml"],
     );
-    assert_eq!(report["total"]["estimated_nano_usd"], 64500000);
+    assert_eq!(report["total"]["estimated_nano_usd"], 64_500_000);
     assert_eq!(report["total"]["unpriced_tokens"], 1111);
     assert_eq!(report["total"]["events"], 32);
     assert_eq!(report["groups"].as_array().unwrap().len(), 32);
@@ -974,7 +962,7 @@ fn paginated_forks_require_consistent_parent_cutoffs_and_child_ordinals() {
         let report = run(root, &store, &["explain"]);
         assert_eq!(report["total"]["tokens"], expected);
         if expected > 0 {
-            assert_eq!(report["sample"][0]["workload"], "fork")
+            assert_eq!(report["sample"][0]["workload"], "fork");
         }
     }
 }
@@ -1078,7 +1066,7 @@ fn explain_accounts_for_every_row_without_retaining_input() {
     let root = tmp.path();
     let rows = [
         "PRIVATE\n".to_owned(),
-        format!("{}\n", "X".repeat(1048577)),
+        format!("{}\n", "X".repeat(1_048_577)),
         row("R", START, 80),
         row("R", START, 80),
         row("R", START, 81),
@@ -1116,6 +1104,7 @@ fn explain_accounts_for_every_row_without_retaining_input() {
 
 #[test]
 fn repeated_codex_snapshot_establishes_an_attribution_boundary() {
+    use std::fmt::Write as _;
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     let boundary = "2026-03-09T00:00:00Z";
@@ -1131,11 +1120,13 @@ fn repeated_codex_snapshot_establishes_an_attribution_boundary() {
     let import = ["import", "--codex", "rollout", "--since", boundary];
     assert_eq!(run(root, &[], &import)["accepted"], 0);
     // Resume the checkpoint and encounter an older copy of the same total.
-    rows.push_str(&format!(
-        "{}\n{}\n",
+    writeln!(
+        rows,
+        "{}\n{}",
         token("2026-03-08T23:59:30Z", 100),
         token("2026-03-09T00:01:00Z", 180)
-    ));
+    )
+    .unwrap();
     fs::write(&file, rows).unwrap();
     assert_eq!(run(root, &[], &import)["outside_window"], 0);
     assert_eq!(run(root, &[], &import)["rows"], 0);

@@ -1,5 +1,9 @@
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+#[path = "common/process.rs"]
+mod guard;
+use guard::Process;
+
 fn forecast(root: &Path, rows: &[Value], at: u64) -> Value {
     use std::fmt::Write;
     let mut text = String::new();
@@ -135,7 +139,7 @@ fn backtest_uses_one_prediction_per_completed_window_and_no_future_consumption()
     let dir = tempfile::tempdir().unwrap();
     let mut rows = vec![];
     for i in 0..5 {
-        let t = 10000 + i * 604800;
+        let t = 10000 + i * 604_800;
         // 10 points per hour. At the third reading 10 points remain, with
         // 2h to reset. In the fourth window consumption stops instead.
         for (delta, left) in [(0, 0.2), (1800, 0.15), (3600, 0.10)] {
@@ -150,7 +154,7 @@ fn backtest_uses_one_prediction_per_completed_window_and_no_future_consumption()
             rows.push(end);
         }
     }
-    let v = forecast(dir.path(), &rows, 10000 + 4 * 604800 + 3600);
+    let v = forecast(dir.path(), &rows, 10000 + 4 * 604_800 + 3600);
     let score = &v["meters"][0]["backtest"];
     assert_eq!(score["recent"]["windows"], 4);
     assert_eq!(score["recent"]["timed"], 3);
@@ -183,20 +187,13 @@ async fn opted_in_live_capture_is_private_and_scoped() {
         format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"PRIVATE\"}}}}\n{row}\n"),
     )
     .unwrap();
-    struct Server(std::process::Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let trend = root.join("trend");
     fs::create_dir(&trend).unwrap();
     fs::set_permissions(&trend, fs::Permissions::from_mode(0o700)).unwrap();
     let log = trend.join("observations.jsonl");
     fs::write(&log, "{\"agent\":\"cod").unwrap();
     fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
-    let mut server = Server(
+    let mut server = Process(
         Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
             .current_dir(root)
             .args([
@@ -449,9 +446,7 @@ fn an_explicit_profile_cannot_be_switched_or_removed_in_place() {
     let profile = format!("PRIVATE-{}", getrandom::u64().unwrap());
     let doctor = |alias: Option<&str>, state: &str, expected: bool| {
         let config = dir.path().join("config.toml");
-        let option = alias
-            .map(|a| format!("forecast_profile='{a}'"))
-            .unwrap_or_default();
+        let option = alias.map_or_default(|a| format!("forecast_profile='{a}'"));
         fs::write(&config, format!("state_dir='{state}'\nforecast_dir='forecast'\ncodex_quota=true\n{option}\n[sources]\ncodex='source'")).unwrap();
         fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
@@ -677,14 +672,14 @@ fn exhausted_then_refilled_before_reset_cannot_validate_a_warning() {
         sample(10799, 10800, 0.8),
     ];
     for i in 1..=2 {
-        let t = i * 604800;
+        let t = i * 604_800;
         rows.extend([
             sample(t, t + 10800, 0.2),
             sample(t + 1800, t + 10800, 0.15),
             sample(t + 3600, t + 10800, 0.1),
         ]);
     }
-    let report = forecast(dir.path(), &rows, 2 * 604800 + 3600);
+    let report = forecast(dir.path(), &rows, 2 * 604_800 + 3600);
     let meter = &report["meters"][0];
     assert_eq!(meter["backtest"]["recent"]["windows"], 0);
     assert_eq!(meter["backtest"]["excluded"]["balance_increased"], 1);

@@ -170,7 +170,7 @@ async fn recovering_future_stream_uses_current_turn_model_before_rebaselining() 
         .await
         .unwrap();
     let mut data: serde_json::Value = serde_json::from_str(&saved).unwrap();
-    data["observed"] = serde_json::json!(4070908800_i64);
+    data["observed"] = serde_json::json!(4_070_908_800_i64);
     sqlx::query("UPDATE streams SET totals=?")
         .bind(data.to_string())
         .execute(&mut db)

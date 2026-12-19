@@ -65,10 +65,7 @@ impl Server {
                 Ok(server) => return (server, hp, gp),
                 Err(reason)
                     if attempt < 2
-                        && reason == "Check OTLP receiver ports and private token file." =>
-                {
-                    continue;
-                }
+                        && reason == "Check OTLP receiver ports and private token file." => {}
                 Err(reason) => panic!("receiver startup failed: {reason}"),
             }
         }
@@ -326,7 +323,18 @@ async fn tokens(rx: &mut mpsc::Receiver<Batch>, expected: &[Sample<'_>]) {
     .expect("expected OTLP points");
 }
 
-fn snapshot(counts: serde_json::Value) -> String {
+fn now_nanos() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )
+    .unwrap()
+}
+
+fn snapshot(counts: &serde_json::Value) -> String {
     let row = serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{
         "total_token_usage":counts, "last_token_usage":{"output_tokens":999}
     }}});
@@ -385,7 +393,7 @@ async fn grpc_collector() -> Capture {
             .add_service(MetricsServiceServer::new(Grpc(gt)))
             .serve_with_incoming(TcpListenerStream::new(rpc))
             .await
-            .unwrap()
+            .unwrap();
     });
     Capture {
         port: gp,
@@ -459,7 +467,10 @@ async fn full_forecast_history_stops_recording_but_quota_remains_live() {
                         assert_eq!(metric.unit, "1");
                         assert_eq!(gauge.data_points.len(), 1);
                         let point = &gauge.data_points[0];
-                        assert!(point.attributes.is_empty());
+                        assert_eq!(
+                            point.attributes,
+                            [] as [opentelemetry_proto::tonic::common::v1::KeyValue; 0]
+                        );
                         if point.value == Some(Value::AsInt(expected)) {
                             return;
                         }
@@ -476,24 +487,10 @@ async fn full_forecast_history_stops_recording_but_quota_remains_live() {
     grpc.task.abort();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn three_agents_over_both_protocols() {
-    let (
-        Capture {
-            port: hp,
-            batches: mut hr,
-            task: http_task,
-        },
-        Capture {
-            port: gp,
-            batches: mut gr,
-            task: grpc_task,
-        },
-    ) = collectors(true).await;
-    let dir = tempdir().unwrap();
-    let c = dir.path().join("claude");
-    let x = dir.path().join("codex");
-    let a = dir.path().join("agy");
+fn start_three_agents(root: &Path, hp: &str, gp: &str) -> Server {
+    let c = root.join("claude");
+    let x = root.join("codex");
+    let a = root.join("agy");
     fs::write(&c, row("old", 300)).unwrap();
     fs::write(
         &x,
@@ -502,13 +499,13 @@ async fn three_agents_over_both_protocols() {
             r#"{"type":"session_meta","payload":{"id":"PRIVATE"}}
 {"type":"turn_context","payload":{"model":"gpt-5"}}
 "#,
-            snapshot(serde_json::json!({"input_tokens":500,"cached_input_tokens":100,"output_tokens":120,"reasoning_output_tokens":10,"total_tokens":620}))
+            snapshot(&serde_json::json!({"input_tokens":500,"cached_input_tokens":100,"output_tokens":120,"reasoning_output_tokens":10,"total_tokens":620}))
         ),
     )
     .unwrap();
     fs::write(&a, "").unwrap();
-    let server = Server::start(
-        dir.path(),
+    Server::start(
+        root,
         &[
             "--claude",
             "claude",
@@ -519,13 +516,20 @@ async fn three_agents_over_both_protocols() {
             "--conversation",
             "PRIVATE",
             "--otlp-http",
-            &hp,
+            hp,
             "--otlp-grpc",
-            &gp,
+            gp,
             "--export-ms",
             "200",
         ],
-    );
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_agents_over_both_protocols() {
+    let (mut http, mut grpc) = collectors(true).await;
+    let dir = tempdir().unwrap();
+    let server = start_three_agents(dir.path(), &http.port, &grpc.port);
     server
         .expect(&[
             UP,
@@ -534,21 +538,24 @@ async fn three_agents_over_both_protocols() {
             r#"ai_collector_up{agent="codex"} 1"#,
         ])
         .await;
-    for rx in [&mut hr, &mut gr] {
+    for rx in [&mut http.batches, &mut grpc.batches] {
         tokens(rx, &[("ai_tokens", "claude", "demo", "output", 0)]).await;
     }
     let claude = row("live",80).replace(r#""output_tokens":80"#, r#""input_tokens":400,"cache_read_input_tokens":600,"cache_creation_input_tokens":25,"cache_creation":{"ephemeral_5m_input_tokens":25},"output_tokens":80"#);
-    append(&c, &claude.repeat(2));
+    append(&dir.path().join("claude"), &claude.repeat(2));
     // +1000 input (including +600 cached), +80 output (including +30
     // reasoning). Then +37 with no classification. Replay both snapshots.
     let detail = snapshot(
-        serde_json::json!({"input_tokens":1500,"cached_input_tokens":700,"output_tokens":200,"reasoning_output_tokens":40,"total_tokens":1700}),
+        &serde_json::json!({"input_tokens":1500,"cached_input_tokens":700,"output_tokens":200,"reasoning_output_tokens":40,"total_tokens":1700}),
     );
-    let total_only = snapshot(serde_json::json!({"total_tokens":1737}));
-    append(&x, &format!("{detail}{detail}{total_only}{total_only}"));
+    let total_only = snapshot(&serde_json::json!({"total_tokens":1737}));
+    append(
+        &dir.path().join("codex"),
+        &format!("{detail}{detail}{total_only}{total_only}"),
+    );
     let step = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"cache_read_tokens":400,"output_tokens":31}
 "#;
-    append(&a, &step.repeat(2));
+    append(&dir.path().join("agy"), &step.repeat(2));
     let expected = [
         ("ai_tokens", "claude", "demo", "output", 80),
         ("ai_tokens", "claude", "demo", "input", 400),
@@ -594,8 +601,8 @@ async fn three_agents_over_both_protocols() {
             .count(),
         11
     );
-    for rx in [&mut hr, &mut gr] {
-        tokens(rx, &expected).await
+    for rx in [&mut http.batches, &mut grpc.batches] {
+        tokens(rx, &expected).await;
     }
     server
         .expect(&[
@@ -603,15 +610,15 @@ async fn three_agents_over_both_protocols() {
             r#"ai_exporter_metrics_dropped_total{destination="http",reason="rejected"} >0"#,
         ])
         .await;
-    http_task.abort();
-    append(&c, &row("another", 80));
+    http.task.abort();
+    append(&dir.path().join("claude"), &row("another", 80));
     let mut next = expected;
     next[0].4 = 160;
-    tokens(&mut gr, &next).await;
+    tokens(&mut grpc.batches, &next).await;
     server
         .expect(&[r#"ai_exporter_export_errors_total{destination="http",reason="transport"} >0"#])
         .await;
-    grpc_task.abort();
+    grpc.task.abort();
 }
 
 #[tokio::test]
@@ -810,18 +817,7 @@ fn private_token(dir: &Path, name: &str) -> String {
     token
 }
 
-#[tokio::test]
-async fn native_writer_authenticated_replay_and_overlap() {
-    use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("claude");
-    fs::write(&path, "").unwrap();
-    let token = receiver_token(dir.path());
-    let (server, hp, gp) = Server::native(dir.path(), &["--claude", "claude"], true);
-    let gp = gp.unwrap();
-    server.expect(&[UP]).await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+async fn check_native_http_requests(client: &reqwest::Client, hp: &str, token: &str) {
     let post = || {
         client
             .post(format!("http://127.0.0.1:{hp}/v1/metrics"))
@@ -830,7 +826,7 @@ async fn native_writer_authenticated_replay_and_overlap() {
     assert_eq!(post().send().await.unwrap().status(), 401);
     assert_eq!(
         post()
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .header("content-encoding", "gzip")
             .body("PRIVATE")
             .send()
@@ -841,8 +837,8 @@ async fn native_writer_authenticated_replay_and_overlap() {
     );
     assert_eq!(
         post()
-            .bearer_auth(&token)
-            .body(vec![255; 300000])
+            .bearer_auth(token)
+            .body(vec![255; 300_000])
             .send()
             .await
             .unwrap()
@@ -851,7 +847,7 @@ async fn native_writer_authenticated_replay_and_overlap() {
     );
     assert_eq!(
         post()
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .body(vec![255])
             .send()
             .await
@@ -866,81 +862,16 @@ async fn native_writer_authenticated_replay_and_overlap() {
         let response = client
             .post(format!("http://127.0.0.1:{hp}/v1/metrics"))
             .header("content-type", kind)
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .body(Batch::default().encode_to_vec())
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), expected, "{kind}");
     }
-    let send = async |batch: Batch| post_native(&client, &hp, &token, &batch).await;
-    let mut rpc = MetricsServiceClient::connect(format!("http://127.0.0.1:{gp}"))
-        .await
-        .unwrap();
-    assert_eq!(
-        rpc.export(Batch::default()).await.unwrap_err().code(),
-        tonic::Code::Unauthenticated
-    );
-    let start = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64;
-    let cumulative = |end, value| {
-        native(
-            start,
-            start + end,
-            value,
-            AggregationTemporality::Cumulative,
-        )
-    };
-    assert!(send(cumulative(1, 120)).await.partial_success.is_none());
-    append(&path, &row("matched", 80));
-    let body = server
-        .expect(&[
-            r#"ai_collector_records_processed_total{agent="claude"} 1"#,
-            r#"ai_tokens_total{agent="claude",model="demo",type="output"} 0"#,
-        ])
-        .await;
-    assert!(!body.contains("PRIVATE"));
-    let mut mixed = cumulative(2, 200);
-    let metrics = &mut mixed.resource_metrics[0].scope_metrics[0].metrics;
-    let mut other = metrics[0].clone();
-    other.name = "PRIVATE.other".into();
-    let Some(Data::Sum(sum)) = &mut other.data else {
-        panic!()
-    };
-    sum.data_points.resize(3, sum.data_points[0].clone());
-    metrics.push(other);
-    let mut req = Request::new(mixed);
-    req.metadata_mut()
-        .insert("authorization", format!("Bearer {token}").parse().unwrap());
-    assert_eq!(
-        rpc.export(req)
-            .await
-            .unwrap()
-            .into_inner()
-            .partial_success
-            .unwrap()
-            .rejected_data_points,
-        3
-    );
-    server
-        .expect(&[
-            EIGHTY,
-            r#"ai_collector_feature_up{agent="claude",feature="tokens"} 1"#,
-            r#"ai_exporter_metrics_rejected_total{reason="unmapped",source="otlp"} 3"#,
-            r#"ai_exporter_metrics_rejected_total{reason="invalid",source="otlp"} 0"#,
-        ])
-        .await;
-    assert!(send(cumulative(2, 200)).await.partial_success.is_none());
-    assert_eq!(
-        send(cumulative(1, 120))
-            .await
-            .partial_success
-            .unwrap()
-            .rejected_data_points,
-        1
-    );
+}
+
+async fn check_native_delta_replay(server: &Server, start: u64, send: impl AsyncFn(Batch) -> Ack) {
     let delta = |a, b| native(start + a, start + b, 80, AggregationTemporality::Delta);
     assert!(send(delta(1, 3)).await.partial_success.is_some());
     server
@@ -1032,16 +963,94 @@ async fn native_writer_authenticated_replay_and_overlap() {
 }
 
 #[tokio::test]
+async fn native_writer_authenticated_replay_and_overlap() {
+    use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("claude");
+    fs::write(&path, "").unwrap();
+    let token = receiver_token(dir.path());
+    let (server, hp, gp) = Server::native(dir.path(), &["--claude", "claude"], true);
+    let gp = gp.unwrap();
+    server.expect(&[UP]).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    check_native_http_requests(&client, &hp, &token).await;
+    let send = async |batch: Batch| post_native(&client, &hp, &token, &batch).await;
+    let mut rpc = MetricsServiceClient::connect(format!("http://127.0.0.1:{gp}"))
+        .await
+        .unwrap();
+    assert_eq!(
+        rpc.export(Batch::default()).await.unwrap_err().code(),
+        tonic::Code::Unauthenticated
+    );
+    let start = now_nanos();
+    let cumulative = |end, value| {
+        native(
+            start,
+            start + end,
+            value,
+            AggregationTemporality::Cumulative,
+        )
+    };
+    assert!(send(cumulative(1, 120)).await.partial_success.is_none());
+    append(&path, &row("matched", 80));
+    let body = server
+        .expect(&[
+            r#"ai_collector_records_processed_total{agent="claude"} 1"#,
+            r#"ai_tokens_total{agent="claude",model="demo",type="output"} 0"#,
+        ])
+        .await;
+    assert!(!body.contains("PRIVATE"));
+    let mut mixed = cumulative(2, 200);
+    let metrics = &mut mixed.resource_metrics[0].scope_metrics[0].metrics;
+    let mut other = metrics[0].clone();
+    other.name = "PRIVATE.other".into();
+    let Some(Data::Sum(sum)) = &mut other.data else {
+        panic!()
+    };
+    sum.data_points.resize(3, sum.data_points[0].clone());
+    metrics.push(other);
+    let mut req = Request::new(mixed);
+    req.metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    assert_eq!(
+        rpc.export(req)
+            .await
+            .unwrap()
+            .into_inner()
+            .partial_success
+            .unwrap()
+            .rejected_data_points,
+        3
+    );
+    server
+        .expect(&[
+            EIGHTY,
+            r#"ai_collector_feature_up{agent="claude",feature="tokens"} 1"#,
+            r#"ai_exporter_metrics_rejected_total{reason="unmapped",source="otlp"} 3"#,
+            r#"ai_exporter_metrics_rejected_total{reason="invalid",source="otlp"} 0"#,
+        ])
+        .await;
+    assert!(send(cumulative(2, 200)).await.partial_success.is_none());
+    assert_eq!(
+        send(cumulative(1, 120))
+            .await
+            .partial_success
+            .unwrap()
+            .rejected_data_points,
+        1
+    );
+    check_native_delta_replay(&server, start, send).await;
+}
+
+#[tokio::test]
 async fn native_cumulative_baselines_preserve_small_increments() {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use AggregationTemporality::{Cumulative, Delta};
+    use Value::{AsDouble, AsInt};
     let dir = tempdir().unwrap();
     let token = receiver_token(dir.path());
     let (server, port, _) = Server::native(dir.path(), &[], false);
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let start = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64;
+    let start = now_nanos();
     let send = async |a, b, value, temp| {
         let mut batch = native(start + a, start + b, 0, temp);
         let Some(Data::Sum(s)) = &mut batch.resource_metrics[0].scope_metrics[0].metrics[0].data
@@ -1054,8 +1063,6 @@ async fn native_cumulative_baselines_preserve_small_increments() {
             .partial_success
             .is_none()
     };
-    use AggregationTemporality::{Cumulative, Delta};
-    use Value::{AsDouble, AsInt};
     assert!(!send(0, 0, AsInt(100), Delta).await);
     assert!(send(0, 0, AsInt(100), Cumulative).await);
     assert!(send(0, 0, AsInt(100), Cumulative).await);
@@ -1064,14 +1071,15 @@ async fn native_cumulative_baselines_preserve_small_increments() {
     assert!(send(0, 1, AsInt(180), Cumulative).await);
     server.expect(&[EIGHTY]).await;
     let big = 1_i64 << 32;
+    let big_float = 2_f64.powi(32);
     assert!(send(1, 2, AsInt(big), Cumulative).await);
     assert!(!send(1, 3, AsInt(2 * big), Cumulative).await);
     assert!(send(1, 4, AsInt(big + 80), Cumulative).await);
-    assert!(send(4, 4, AsDouble(big as f64), Cumulative).await);
+    assert!(send(4, 4, AsDouble(big_float), Cumulative).await);
     assert!(!send(4, 4, AsDouble(100.), Cumulative).await);
-    assert!(send(4, 6, AsDouble((big + 80) as f64), Cumulative).await);
+    assert!(send(4, 6, AsDouble(big_float + 80.), Cumulative).await);
     assert!(!send(6, 7, AsInt(big), Delta).await);
-    assert!(!send(6, 7, AsDouble((1_u64 << 53) as f64), Cumulative).await);
+    assert!(!send(6, 7, AsDouble(2_f64.powi(53)), Cumulative).await);
     assert!(!send(6, 7, AsInt(-1), Cumulative).await);
     server
         .expect(&[r#"ai_tokens_total{agent="claude",model="demo",type="output"} 240"#])
@@ -1116,7 +1124,7 @@ async fn codex_total_only_gap_survives_restart_and_regression() {
     let up = r#"ai_collector_up{agent="codex"} 1"#;
     let counts = |input, output, total| {
         snapshot(
-            serde_json::json!({"input_tokens":input,"output_tokens":output,"total_tokens":total}),
+            &serde_json::json!({"input_tokens":input,"output_tokens":output,"total_tokens":total}),
         )
     };
     fs::write(
@@ -1131,7 +1139,7 @@ async fn codex_total_only_gap_survives_restart_and_regression() {
     .unwrap();
     let server = Server::start(dir.path(), &args);
     server.expect(&[up]).await;
-    let gap = snapshot(serde_json::json!({"total_tokens":1117}));
+    let gap = snapshot(&serde_json::json!({"total_tokens":1117}));
     append(&path, &gap);
     let body = server
         .expect(&[r#"ai_unclassified_tokens_total{agent="codex",model="unknown"} 37"#])
@@ -1170,7 +1178,7 @@ async fn codex_rejects_impossible_deltas_and_preserves_zero() {
     let path = dir.path().join("session");
     let counts = |input, cached, total| {
         snapshot(
-            serde_json::json!({"input_tokens":input,"cached_input_tokens":cached,"output_tokens":80,"total_tokens":total}),
+            &serde_json::json!({"input_tokens":input,"cached_input_tokens":cached,"output_tokens":80,"total_tokens":total}),
         )
     };
     fs::write(
@@ -1201,6 +1209,37 @@ async fn codex_rejects_impossible_deltas_and_preserves_zero() {
             r#"ai_unclassified_tokens_total{agent="codex",model="unknown"} 5"#,
         ])
         .await;
+}
+
+fn check_snapshot_points(first: &Batch, next: &Batch) {
+    // The exporter observes a snapshot after collection, so the next
+    // snapshot must report the point count we actually received.
+    let first_count: usize = first
+        .resource_metrics
+        .iter()
+        .flat_map(|r| &r.scope_metrics)
+        .flat_map(|s| &s.metrics)
+        .map(|m| match &m.data {
+            Some(Data::Gauge(g)) => g.data_points.len(),
+            Some(Data::Sum(s)) => s.data_points.len(),
+            _ => panic!("unexpected idle instrument"),
+        })
+        .sum();
+    let size = next
+        .resource_metrics
+        .iter()
+        .flat_map(|r| &r.scope_metrics)
+        .flat_map(|s| &s.metrics)
+        .find(|m| m.name == "ai_exporter_snapshot_points")
+        .unwrap();
+    let Some(Data::Gauge(g)) = &size.data else {
+        panic!()
+    };
+    assert_eq!(size.unit, "{point}");
+    assert_eq!(
+        g.data_points[0].value,
+        Some(Value::AsInt(i64::try_from(first_count).unwrap()))
+    );
 }
 
 #[tokio::test]
@@ -1271,38 +1310,9 @@ async fn grpc_throttling_requires_recovery_signal_and_respects_delay() {
         );
     }
     assert_ne!(calls[0].1, calls[1].1);
-    // The exporter observes a snapshot after collection, so the next
-    // snapshot must report the point count we actually received.
-    let first_count: usize = calls[0]
-        .1
-        .resource_metrics
-        .iter()
-        .flat_map(|r| &r.scope_metrics)
-        .flat_map(|s| &s.metrics)
-        .map(|m| match &m.data {
-            Some(Data::Gauge(g)) => g.data_points.len(),
-            Some(Data::Sum(s)) => s.data_points.len(),
-            _ => panic!("unexpected idle instrument"),
-        })
-        .sum();
-    let size = calls[1]
-        .1
-        .resource_metrics
-        .iter()
-        .flat_map(|r| &r.scope_metrics)
-        .flat_map(|s| &s.metrics)
-        .find(|m| m.name == "ai_exporter_snapshot_points")
-        .unwrap();
-    let Some(Data::Gauge(g)) = &size.data else {
-        panic!()
-    };
-    assert_eq!(size.unit, "{point}");
-    assert_eq!(
-        g.data_points[0].value,
-        Some(Value::AsInt(first_count as i64))
-    );
+    check_snapshot_points(&calls[0].1, &calls[1].1);
     for i in [1, 2] {
-        assert!(calls[i].1 == calls[i + 1].1);
+        assert_eq!(calls[i].1, calls[i + 1].1);
         assert!(calls[i + 1].0.duration_since(calls[i].0) >= Duration::from_millis(i as u64 * 300));
     }
     assert_ne!(calls[4].1, calls[5].1);
@@ -1318,6 +1328,7 @@ async fn grpc_throttling_requires_recovery_signal_and_respects_delay() {
 
 #[tokio::test]
 async fn oversized_snapshot_is_distinct_from_queue_pressure() {
+    use std::fmt::Write as _;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
     let dir = tempdir().unwrap();
@@ -1337,7 +1348,7 @@ async fn oversized_snapshot_is_distinct_from_queue_pressure() {
         let mut event: serde_json::Value = serde_json::from_str(&row(model, 80)).unwrap();
         event["message"]["model"] = model.into();
         event["message"]["usage"] = serde_json::json!({"input_tokens":5,"output_tokens":80,"cache_read_input_tokens":5,"cache_creation_input_tokens":10});
-        rows.push_str(&format!("{event}\n"));
+        writeln!(rows, "{event}").unwrap();
     }
     fs::write(dir.path().join("source"), rows).unwrap();
     let server = Server::start(
@@ -1581,23 +1592,124 @@ async fn malformed_quota_does_not_hide_valid_tokens() {
     assert!(!body.contains("ai_agent_build_info") && !body.contains("ai_quota_"));
 }
 
+fn unmapped_batch(start: u64) -> Batch {
+    use opentelemetry_proto::tonic::{
+        common::v1::{ArrayValue, any_value::Value::ArrayValue as Array},
+        resource::v1::Resource,
+    };
+    let mut batch = native(start, start + 1, 80, AggregationTemporality::Delta);
+    batch.resource_metrics[0].resource = Some(Resource {
+        attributes: vec![KeyValue {
+            key: "service.name".into(),
+            value: Some(AnyValue {
+                value: Some(Array(ArrayValue {
+                    values: vec![AnyValue {
+                        value: Some(StringValue("PRIVATE".into())),
+                    }],
+                })),
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    batch
+}
+
+fn apply_mapping(batch: &mut Batch, mapping: &str, start: u64) -> &'static str {
+    use opentelemetry_proto::tonic::metrics::v1::{Histogram, HistogramDataPoint};
+    let metric = &mut batch.resource_metrics[0].scope_metrics[0].metrics[0];
+    let Some(Data::Sum(sum)) = &mut metric.data else {
+        panic!()
+    };
+    let point = &mut sum.data_points[0];
+    if mapping == "codex" {
+        metric.name = "codex.turn.token_usage".into();
+        point.attributes[2].key = "token_type".into();
+        metric.data = Some(Data::Histogram(Histogram {
+            data_points: vec![HistogramDataPoint {
+                attributes: point.attributes.clone(),
+                start_time_unix_nano: start,
+                time_unix_nano: start + 1,
+                count: 2,
+                sum: Some(80.),
+                bucket_counts: vec![1, 1],
+                explicit_bounds: vec![35.],
+                ..Default::default()
+            }],
+            aggregation_temporality: AggregationTemporality::Delta as i32,
+        }));
+        r#"ai_tokens_total{agent="codex",model="demo",type="output_inclusive"} 80"#
+    } else {
+        metric.name = "gen_ai.client.inference.usage.output_tokens".into();
+        point.attributes[1].key = "gen_ai.response.model".into();
+        point.attributes[2].key = "agent".into();
+        r#"ai_tokens_total{agent="agy",model="demo",type="output_inclusive"} 80"#
+    }
+}
+
+async fn check_codex_mapping_health(
+    server: &Server,
+    batch: &Batch,
+    start: u64,
+    send: impl AsyncFn(&Batch) -> bool,
+) {
+    use opentelemetry_proto::tonic::metrics::v1::HistogramDataPoint;
+    let healthy = [
+        r#"ai_collector_feature_up{agent="codex",feature="tokens"} 1"#,
+        r#"ai_collector_feature_up{agent="codex",feature="native_otlp"} 1"#,
+    ];
+    let degraded = [
+        r#"ai_collector_feature_up{agent="codex",feature="tokens"} 0"#,
+        r#"ai_collector_feature_up{agent="codex",feature="native_otlp"} 0"#,
+        r#"ai_collector_capability{agent="codex",feature="tokens"} 1"#,
+        r#"ai_collector_capability{agent="codex",feature="native_otlp"} 1"#,
+    ];
+    let mut unrelated = batch.clone();
+    unrelated.resource_metrics[0].scope_metrics[0].metrics[0].name = "codex.turn.duration".into();
+    assert!(!send(&unrelated).await);
+    server.expect(&healthy).await;
+
+    let turns = |points: &[(u64, Option<f64>)]| {
+        let mut next = batch.clone();
+        let Some(Data::Histogram(h)) =
+            &mut next.resource_metrics[0].scope_metrics[0].metrics[0].data
+        else {
+            panic!()
+        };
+        h.data_points = points
+            .iter()
+            .map(|&(offset, sum)| HistogramDataPoint {
+                start_time_unix_nano: start + offset,
+                time_unix_nano: start + offset + 1,
+                sum,
+                ..h.data_points[0].clone()
+            })
+            .collect();
+        next
+    };
+    assert!(!send(&turns(&[(1, None)])).await);
+    server.expect(&degraded).await;
+    assert!(send(batch).await);
+    server.expect(&degraded).await;
+    assert!(!send(&turns(&[(1, None), (1, Some(80.))])).await);
+    server.expect(&degraded).await;
+    assert!(send(&turns(&[(2, Some(80.))])).await);
+    server.expect(&healthy).await;
+    server
+        .expect(&[r#"ai_tokens_total{agent="codex",model="demo",type="output_inclusive"} 240"#])
+        .await;
+}
+
 #[tokio::test]
 async fn explicit_native_mappings_require_matching_shape_and_unit() {
-    use opentelemetry_proto::tonic::metrics::v1::{Histogram, HistogramDataPoint};
-    use std::time::{SystemTime, UNIX_EPOCH};
     for mapping in ["codex", "genai-agy"] {
         let dir = tempdir().unwrap();
         let token = receiver_token(dir.path());
-        let out = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let output = out.local_addr().unwrap().port().to_string();
-        let (tx, mut rx) = mpsc::channel(32);
-        let relay = tokio::spawn(async move {
-            tonic::transport::Server::builder()
-                .add_service(MetricsServiceServer::new(Grpc(tx)))
-                .serve_with_incoming(TcpListenerStream::new(out))
-                .await
-                .unwrap()
-        });
+        let Capture {
+            port: output,
+            batches: mut rx,
+            task: relay,
+        } = grpc_collector().await;
         let (server, port, _) = Server::native(
             dir.path(),
             &[
@@ -1628,58 +1740,10 @@ async fn explicit_native_mappings_require_matching_shape_and_unit() {
                 .partial_success
                 .is_none()
         };
-        let start = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as u64;
-        let mut batch = native(start, start + 1, 80, AggregationTemporality::Delta);
-        use opentelemetry_proto::tonic::{
-            common::v1::{ArrayValue, any_value::Value::ArrayValue as Array},
-            resource::v1::Resource,
-        };
-        batch.resource_metrics[0].resource = Some(Resource {
-            attributes: vec![KeyValue {
-                key: "service.name".into(),
-                value: Some(AnyValue {
-                    value: Some(Array(ArrayValue {
-                        values: vec![AnyValue {
-                            value: Some(StringValue("PRIVATE".into())),
-                        }],
-                    })),
-                }),
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
+        let start = now_nanos();
+        let mut batch = unmapped_batch(start);
         assert!(!send(&batch).await);
-        let metric = &mut batch.resource_metrics[0].scope_metrics[0].metrics[0];
-        let Some(Data::Sum(sum)) = &mut metric.data else {
-            panic!()
-        };
-        let point = &mut sum.data_points[0];
-        let expected = if mapping == "codex" {
-            metric.name = "codex.turn.token_usage".into();
-            point.attributes[2].key = "token_type".into();
-            metric.data = Some(Data::Histogram(Histogram {
-                data_points: vec![HistogramDataPoint {
-                    attributes: point.attributes.clone(),
-                    start_time_unix_nano: start,
-                    time_unix_nano: start + 1,
-                    count: 2,
-                    sum: Some(80.),
-                    bucket_counts: vec![1, 1],
-                    explicit_bounds: vec![35.],
-                    ..Default::default()
-                }],
-                aggregation_temporality: AggregationTemporality::Delta as i32,
-            }));
-            r#"ai_tokens_total{agent="codex",model="demo",type="output_inclusive"} 80"#
-        } else {
-            metric.name = "gen_ai.client.inference.usage.output_tokens".into();
-            point.attributes[1].key = "gen_ai.response.model".into();
-            point.attributes[2].key = "agent".into();
-            r#"ai_tokens_total{agent="agy",model="demo",type="output_inclusive"} 80"#
-        };
+        let expected = apply_mapping(&mut batch, mapping, start);
         assert!(!send(&batch).await);
         let agent = if mapping == "codex" { "codex" } else { "agy" };
         let body = server
@@ -1725,53 +1789,7 @@ async fn explicit_native_mappings_require_matching_shape_and_unit() {
         )
         .await;
         if mapping == "codex" {
-            let healthy = [
-                r#"ai_collector_feature_up{agent="codex",feature="tokens"} 1"#,
-                r#"ai_collector_feature_up{agent="codex",feature="native_otlp"} 1"#,
-            ];
-            let degraded = [
-                r#"ai_collector_feature_up{agent="codex",feature="tokens"} 0"#,
-                r#"ai_collector_feature_up{agent="codex",feature="native_otlp"} 0"#,
-                r#"ai_collector_capability{agent="codex",feature="tokens"} 1"#,
-                r#"ai_collector_capability{agent="codex",feature="native_otlp"} 1"#,
-            ];
-            let mut unrelated = batch.clone();
-            unrelated.resource_metrics[0].scope_metrics[0].metrics[0].name =
-                "codex.turn.duration".into();
-            assert!(!send(&unrelated).await);
-            server.expect(&healthy).await;
-
-            let turns = |points: &[(u64, Option<f64>)]| {
-                let mut next = batch.clone();
-                let Some(Data::Histogram(h)) =
-                    &mut next.resource_metrics[0].scope_metrics[0].metrics[0].data
-                else {
-                    panic!()
-                };
-                h.data_points = points
-                    .iter()
-                    .map(|&(offset, sum)| HistogramDataPoint {
-                        start_time_unix_nano: start + offset,
-                        time_unix_nano: start + offset + 1,
-                        sum,
-                        ..h.data_points[0].clone()
-                    })
-                    .collect();
-                next
-            };
-            assert!(!send(&turns(&[(1, None)])).await);
-            server.expect(&degraded).await;
-            assert!(send(&batch).await);
-            server.expect(&degraded).await;
-            assert!(!send(&turns(&[(1, None), (1, Some(80.))])).await);
-            server.expect(&degraded).await;
-            assert!(send(&turns(&[(2, Some(80.))])).await);
-            server.expect(&healthy).await;
-            server
-                .expect(&[
-                    r#"ai_tokens_total{agent="codex",model="demo",type="output_inclusive"} 240"#,
-                ])
-                .await;
+            check_codex_mapping_health(&server, &batch, start, send).await;
         }
         relay.abort();
         drop(server);

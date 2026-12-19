@@ -19,7 +19,8 @@ fn send(dir: &Path, data: &[u8], success: bool) {
     assert_eq!(output.status.success(), success);
 }
 fn limits(dir: &Path, windows: serde_json::Value, success: bool) {
-    let input = json!({"cwd":"PRIVATE","session_id":"PRIVATE","rate_limits":windows});
+    let mut input = json!({"cwd":"PRIVATE","session_id":"PRIVATE"});
+    input["rate_limits"] = windows;
     send(dir, input.to_string().as_bytes(), success);
 }
 fn reset() -> u64 {
@@ -191,10 +192,7 @@ async fn native_writer_failure_is_visible_with_a_healthy_quota_feed() {
     let snapshot =
         async || serde_json::from_str::<serde_json::Value>(&get("api/v1/activity").await).unwrap();
     assert_eq!(snapshot().await["quality"], "unknown");
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64;
+    let now = now_nanos();
     for (value, up, quality) in [(-1, false, "partial"), (80, true, "readers_up")] {
         let batch = native(now, now + 1, value, AggregationTemporality::Delta);
         let reply = client

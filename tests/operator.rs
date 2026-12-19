@@ -3,9 +3,13 @@ use std::{
     io::{BufRead, BufReader},
     os::unix::fs::{PermissionsExt, symlink},
     path::Path,
-    process::{Child, Command, Output, Stdio},
+    process::{Command, Output, Stdio},
     time::Duration,
 };
+
+#[path = "common/process.rs"]
+mod guard;
+use guard::Process;
 
 fn run(dir: &Path, args: &[&str]) -> Output {
     let result = Command::new(env!("CARGO_BIN_EXE_agent-usage-exporter"))
@@ -17,13 +21,6 @@ fn run(dir: &Path, args: &[&str]) -> Output {
         assert!(!String::from_utf8_lossy(bytes).contains("PRIVATE"));
     }
     result
-}
-struct Process(Child);
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 fn listener(root: &Path, args: &[&str]) -> (Process, String) {
@@ -41,6 +38,98 @@ fn listener(root: &Path, args: &[&str]) -> (Process, String) {
         .unwrap();
     assert!(url.starts_with("http://127.0.0.1:"));
     (server, url)
+}
+
+async fn check_live_dashboard(url: &str, token: &str, source: &Path) {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let status = |route: &str| client.get(url.replace("metrics", route));
+    let page = status("").send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    assert!(
+        page.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'")
+    );
+    let html = page.text().await.unwrap();
+    assert!(html.contains("autocomplete=\"one-time-code\"") && !html.contains(token));
+    assert!(html.contains("data-mode=\"live\""));
+    let routes = ["api/v1/usage/live", "api/v1/activity"];
+    for route in routes {
+        assert_eq!(status(route).send().await.unwrap().status(), 401);
+        assert_eq!(
+            status(&format!("{route}?scope=other"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
+    assert_eq!(status("healthz").send().await.unwrap().status(), 200);
+    assert_eq!(status("metrics").send().await.unwrap().status(), 401);
+    assert_eq!(
+        status("metrics")
+            .bearer_auth("PRIVATE")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    for expected in [200, 503] {
+        if expected == 503 {
+            fs::remove_file(source).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while status("readyz").send().await.unwrap().status() != expected {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for route in routes {
+            let live = status(route)
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert_eq!(live.headers()["cache-control"], "no-store");
+            let body = live.text().await.unwrap();
+            assert!(!body.contains("PRIVATE") && !body.contains(token));
+            let snapshot: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(snapshot["scope"], "process");
+            assert_eq!(
+                snapshot["quality"],
+                if expected == 200 {
+                    "readers_up"
+                } else {
+                    "partial"
+                }
+            );
+            assert!(snapshot["observed_at"].as_u64().unwrap() > 0);
+            assert_eq!(snapshot["classified_tokens"], serde_json::Value::Null);
+            assert_eq!(snapshot["unclassified_tokens"], serde_json::Value::Null);
+        }
+        let data = status("metrics")
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!data.contains("PRIVATE") && !data.contains(token));
+        assert!(data.contains(&format!(
+            "ai_collector_up{{agent=\"claude\"}} {}",
+            u8::from(expected == 200)
+        )));
+    }
 }
 
 #[tokio::test]
@@ -96,96 +185,7 @@ async fn private_configuration_diagnostics_and_scrape() {
     fs::set_permissions(&credentials, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(result.status.success());
     let (_server, url) = listener(dir.path(), &["serve", config[0], config[1]]);
-    let url = url.trim();
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let status = |route: &str| client.get(url.replace("metrics", route));
-    let page = status("").send().await.unwrap();
-    assert_eq!(page.status(), 200);
-    assert!(
-        page.headers()["content-security-policy"]
-            .to_str()
-            .unwrap()
-            .contains("frame-ancestors 'none'")
-    );
-    let html = page.text().await.unwrap();
-    assert!(html.contains("autocomplete=\"one-time-code\"") && !html.contains(&token));
-    assert!(html.contains("data-mode=\"live\""));
-    let routes = ["api/v1/usage/live", "api/v1/activity"];
-    for route in routes {
-        assert_eq!(status(route).send().await.unwrap().status(), 401);
-        assert_eq!(
-            status(&format!("{route}?scope=other"))
-                .bearer_auth(&token)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            400
-        );
-    }
-    assert_eq!(status("healthz").send().await.unwrap().status(), 200);
-    assert_eq!(status("metrics").send().await.unwrap().status(), 401);
-    assert_eq!(
-        status("metrics")
-            .bearer_auth("PRIVATE")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        401
-    );
-    for expected in [200, 503] {
-        if expected == 503 {
-            fs::remove_file(&source).unwrap()
-        }
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while status("readyz").send().await.unwrap().status() != expected {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .unwrap();
-        for route in routes {
-            let live = status(route)
-                .bearer_auth(&token)
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap();
-            assert_eq!(live.headers()["cache-control"], "no-store");
-            let body = live.text().await.unwrap();
-            assert!(!body.contains("PRIVATE") && !body.contains(&token));
-            let snapshot: serde_json::Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(snapshot["scope"], "process");
-            assert_eq!(
-                snapshot["quality"],
-                if expected == 200 {
-                    "readers_up"
-                } else {
-                    "partial"
-                }
-            );
-            assert!(snapshot["observed_at"].as_u64().unwrap() > 0);
-            assert_eq!(snapshot["classified_tokens"], serde_json::Value::Null);
-            assert_eq!(snapshot["unclassified_tokens"], serde_json::Value::Null);
-        }
-        let data = status("metrics")
-            .bearer_auth(&token)
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        assert!(!data.contains("PRIVATE") && !data.contains(&token));
-        assert!(data.contains(&format!(
-            "ai_collector_up{{agent=\"claude\"}} {}",
-            u8::from(expected == 200)
-        )));
-    }
+    check_live_dashboard(url.trim(), &token, &source).await;
     assert!(root.join("state/live.sqlite").is_file());
 }
 
@@ -267,6 +267,75 @@ fn refuses_symlink_ancestors_for_state_and_sources() {
     assert!(!out.status.success() && !real.join("state").exists());
 }
 
+async fn check_history_dashboard(url: &str, token: &str) {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let home = url.strip_suffix("/api/v1/usage/daily").unwrap();
+    for asset in ["/", "/app.js", "/app.css"] {
+        let page = client.get(format!("{home}{asset}")).send().await.unwrap();
+        assert_eq!(page.status(), 200);
+        assert!(
+            page.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .contains("frame-ancestors 'none'")
+        );
+        let text = page.text().await.unwrap();
+        assert!(!text.contains(token) && !text.contains("PRIVATE"));
+        if asset == "/" {
+            assert!(text.contains(r#"data-mode="history""#));
+        }
+    }
+    assert_eq!(client.get(url).send().await.unwrap().status(), 401);
+    assert_eq!(
+        client
+            .get(url)
+            .bearer_auth("PRIVATE")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .get(format!("{url}?account=b"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        client
+            .post(url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        405
+    );
+    let response = client
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let raw = response.text().await.unwrap();
+    assert!(!raw.contains("PRIVATE") && !raw.contains(token));
+    let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(report["total"]["tokens"], 80);
+    assert_eq!(report["detail"][0]["usage"]["tokens"], 80);
+    assert_eq!(report["detail_truncated"], false);
+    assert_eq!(report["corrected_events"], 0);
+    assert!(report["oldest_pending_seconds"].is_null());
+    assert!(report.get("sample").is_none());
+}
+
 #[tokio::test]
 async fn fixed_scope_report_api_rejects_overrides_and_writes() {
     let dir = tempfile::tempdir().unwrap();
@@ -330,73 +399,7 @@ async fn fixed_scope_report_api_rejects_overrides_and_writes() {
         ]
         .concat(),
     );
-    let url = url.trim();
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let home = url.strip_suffix("/api/v1/usage/daily").unwrap();
-    for asset in ["/", "/app.js", "/app.css"] {
-        let page = client.get(format!("{home}{asset}")).send().await.unwrap();
-        assert_eq!(page.status(), 200);
-        assert!(
-            page.headers()["content-security-policy"]
-                .to_str()
-                .unwrap()
-                .contains("frame-ancestors 'none'")
-        );
-        let text = page.text().await.unwrap();
-        assert!(!text.contains(&token) && !text.contains("PRIVATE"));
-        if asset == "/" {
-            assert!(text.contains(r#"data-mode="history""#));
-        }
-    }
-    assert_eq!(client.get(url).send().await.unwrap().status(), 401);
-    assert_eq!(
-        client
-            .get(url)
-            .bearer_auth("PRIVATE")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        401
-    );
-    assert_eq!(
-        client
-            .get(format!("{url}?account=b"))
-            .bearer_auth(&token)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        400
-    );
-    assert_eq!(
-        client
-            .post(url)
-            .bearer_auth(&token)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        405
-    );
-    let response = client
-        .get(url)
-        .bearer_auth(&token)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    assert_eq!(response.headers()["cache-control"], "no-store");
-    let raw = response.text().await.unwrap();
-    assert!(!raw.contains("PRIVATE") && !raw.contains(&token));
-    let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(report["total"]["tokens"], 80);
-    assert_eq!(report["detail"][0]["usage"]["tokens"], 80);
-    assert_eq!(report["detail_truncated"], false);
-    assert_eq!(report["corrected_events"], 0);
-    assert!(report["oldest_pending_seconds"].is_null());
-    assert!(report.get("sample").is_none());
+    check_history_dashboard(url.trim(), &token).await;
     assert_eq!(fs::read(db).unwrap(), before);
 }
 
@@ -578,7 +581,7 @@ fn multi_agent_setup_respects_overrides_and_the_live_selection_rules() {
             .output()
             .unwrap();
         assert!(result.status.success());
-        assert!(result.stderr.is_empty());
+        assert_eq!(result.stderr, [] as [u8; 0]);
         let text = String::from_utf8(result.stdout).unwrap();
         assert!(!text.contains("PRIVATE") && !text.contains(root.to_str().unwrap()));
         text
@@ -596,6 +599,37 @@ fn multi_agent_setup_respects_overrides_and_the_live_selection_rules() {
 
 #[path = "common/codex.rs"]
 mod codex;
+
+fn check_workload_ordinals(full: &serde_json::Value) {
+    use serde_json::json;
+    assert_eq!(full["detail_truncated"], false);
+    assert_eq!(full["total"]["tokens"], 256 * 80 + 10);
+    let rows = full["detail"].as_array().unwrap();
+    assert_eq!(rows.len(), 256);
+    let mut sessions = rows
+        .iter()
+        .map(|r| r["session"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    sessions.sort_unstable();
+    assert_eq!(sessions, (1..=256).collect::<Vec<_>>());
+    let fixed = rows.iter().find(|r| r["corrected"] == 1).unwrap();
+    assert_eq!(fixed["usage"]["tokens"], 90);
+    let other = if fixed["project"] == 1 {
+        json!(2)
+    } else {
+        assert_eq!(fixed["project"], 2);
+        json!(1)
+    };
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r["project"] == other && r["corrected"] == 0)
+            .count(),
+        255
+    );
+    assert_eq!(full["corrected_events"], 1);
+    assert_eq!(full["pending"], 257);
+    assert!(full["oldest_pending_seconds"].is_u64());
+}
 
 #[test]
 fn private_workload_ordinals_corrections_and_truncation() {
@@ -640,7 +674,7 @@ fn private_workload_ordinals_corrections_and_truncation() {
             root.join(format!("sessions/{i}.jsonl")),
             format!("{header}\n{usage}\n"),
         )
-        .unwrap()
+        .unwrap();
     };
     let import =
         |project: &str| read(&["import", "--codex-root", "sessions", "--project", project]);
@@ -665,33 +699,7 @@ fn private_workload_ordinals_corrections_and_truncation() {
     }
     import("PRIVATE-other");
     let full = report();
-    assert_eq!(full["detail_truncated"], false);
-    assert_eq!(full["total"]["tokens"], 256 * 80 + 10);
-    let rows = full["detail"].as_array().unwrap();
-    assert_eq!(rows.len(), 256);
-    let mut sessions = rows
-        .iter()
-        .map(|r| r["session"].as_u64().unwrap())
-        .collect::<Vec<_>>();
-    sessions.sort_unstable();
-    assert_eq!(sessions, (1..=256).collect::<Vec<_>>());
-    let fixed = rows.iter().find(|r| r["corrected"] == 1).unwrap();
-    assert_eq!(fixed["usage"]["tokens"], 90);
-    let other = if fixed["project"] == 1 {
-        json!(2)
-    } else {
-        assert_eq!(fixed["project"], 2);
-        json!(1)
-    };
-    assert_eq!(
-        rows.iter()
-            .filter(|r| r["project"] == other && r["corrected"] == 0)
-            .count(),
-        255
-    );
-    assert_eq!(full["corrected_events"], 1);
-    assert_eq!(full["pending"], 257);
-    assert!(full["oldest_pending_seconds"].is_u64());
+    check_workload_ordinals(&full);
     add(256);
     read(&[
         "import",
@@ -792,11 +800,13 @@ async fn activity_distinguishes_failed_quota_reader_from_expired_balance() {
 
 #[test]
 fn copied_codex_context_cannot_assign_the_parent_route_or_identity() {
+    use std::fmt::Write as _;
     let dir = tempfile::tempdir().unwrap();
-    let body = codex::spawn("2026-01-01T00:00:01Z")
-        .iter()
-        .map(|row| format!("{row}\n"))
-        .collect::<String>()
+    let mut body = String::new();
+    for row in codex::spawn("2026-01-01T00:00:01Z") {
+        writeln!(body, "{row}").unwrap();
+    }
+    let body = body
         .replace("parent\"", "PRIVATE-parent\"")
         .replace("child\"", "PRIVATE-child\"");
     fs::write(dir.path().join("thread"), body).unwrap();
