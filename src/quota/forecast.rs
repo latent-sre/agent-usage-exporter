@@ -637,6 +637,13 @@ pub fn report(directory: &Path, as_of: u64, ttl: u64) -> Result<Value> {
     let (prefix, tail) = committed(&text);
     let mut invalid = 0u64;
     for line in prefix.lines() {
+        // Serde can decode structs from positional arrays. Only a JSON
+        // object can establish a named timestamp or meter for recovery.
+        if !line.trim_start().starts_with('{') {
+            invalid += 1;
+            groups.clear();
+            continue;
+        }
         let row = match serde_json::from_str::<Sample>(line) {
             Ok(row) if row.at > as_of => continue,
             Ok(row) if row.valid() && i64::try_from(row.at).is_ok() => row,

@@ -848,3 +848,45 @@ fn damaged_meter_identity_never_depends_on_duplicate_field_order() {
         );
     }
 }
+
+#[test]
+fn positional_arrays_cannot_supply_a_timestamp_meter_or_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let observations = |at| {
+        ["primary", "secondary"].map(|bucket| {
+            let mut point = sample(at, 10_000, 0.8);
+            point["bucket"] = json!(bucket);
+            point
+        })
+    };
+    for (damage, invalid, eligible) in [
+        (json!({"at":1800}), 0, 2),
+        (json!([1800]), 1, 0),
+        (json!(["codex", "primary", "weekly"]), 1, 0),
+        (
+            json!(["codex", "primary", "weekly", 1450, 0, 10000, 0.8]),
+            1,
+            0,
+        ),
+    ] {
+        let rows = [
+            observations(1000).as_slice(),
+            &observations(1300),
+            std::slice::from_ref(&damage),
+            &observations(1600),
+        ]
+        .concat();
+        let report = forecast(dir.path(), &rows, 1600);
+        assert_eq!(report["invalid_rows"], invalid, "{damage}");
+        let meters = report["meters"].as_array().unwrap();
+        assert_eq!(meters.len(), 2);
+        assert_eq!(
+            meters
+                .iter()
+                .filter(|m| m["projection"].is_object())
+                .count(),
+            eligible,
+            "{damage}"
+        );
+    }
+}
