@@ -1,4 +1,4 @@
-use super::*;
+use super::{Agent, Applied, Fact, Result, Storage, recovery, store};
 use sqlx::Connection;
 
 #[derive(clap::Args)]
@@ -68,9 +68,9 @@ impl Correct {
         .fetch_one(&mut *w.tx)
         .await?;
         if self.apply {
-            w.commit().await?
+            w.commit().await?;
         } else {
-            w.tx.rollback().await?
+            w.tx.rollback().await?;
         }
         crate::cli::receipt(
             self.apply,
@@ -146,7 +146,7 @@ pub(super) async fn deliver(
             .bind(&local.delivery)
             .bind(seq)
             .bind(digest)
-            .bind(crate::now() as i64)
+            .bind(i64::try_from(crate::now())?)
             .execute(&mut *w.tx)
             .await?;
             if receipt.rows_affected() == 0 {

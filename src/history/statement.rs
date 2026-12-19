@@ -107,7 +107,7 @@ impl StatementTotals {
         &self,
         secret: &super::Key,
         estimate: &mut Option<u64>,
-        evidence: Evidence,
+        evidence: &Evidence,
     ) -> Result<Value> {
         let net = self.net()?;
         let mut gaps = evidence.gaps();
@@ -135,7 +135,12 @@ impl StatementTotals {
                 let estimate = estimate.ok_or("unknown price")?;
                 difference = Some(subtract(estimate)?);
                 if n > 0 {
-                    ratio = Some(estimate as f64 / n as f64);
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "Only the displayed ratio is approximate. Monetary totals and differences use integer nanodollars"
+                    )]
+                    let estimate_to_net = estimate as f64 / n as f64;
+                    ratio = Some(estimate_to_net);
                 }
             } else {
                 // A crossing that finishes after the upper bound might be
@@ -168,7 +173,7 @@ impl StatementTotals {
             "all_scans_complete":evidence.all_scans_complete,
             "unsettled_usage":evidence.unsettled,
             "unresolved_baselines":evidence.unresolved_prefixes,
-            "scanner_evidence_available":evidence.scanner_evidence,
+            "scanner_evidence_available":evidence.has_scanner_data,
             "charges_nano_usd":self.charges,"subscriptions_nano_usd":self.subscriptions,
             "credits_nano_usd":self.credits,"payments_nano_usd":self.payments,
             "net_nano_usd":net,"estimate_minus_net_nano_usd":difference,
@@ -203,13 +208,17 @@ enum Gap {
     UnpricedInterval,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent gaps can all affect one statement simultaneously"
+)]
 pub(super) struct Evidence {
     pub period_ended: bool,
     pub scans_after_period: bool,
     pub retired_sources: u64,
     pub all_scans_complete: bool,
     pub unsettled: bool,
-    pub scanner_evidence: bool,
+    pub has_scanner_data: bool,
     pub unresolved_prefixes: u64,
     pub missing_quantities: bool,
     pub unpriced_tokens: bool,
@@ -227,7 +236,7 @@ impl Evidence {
             (!self.scans_after_period, Gap::ScanBeforePeriodEnd),
             (!self.all_scans_complete, Gap::IncompleteScan),
             (self.unsettled, Gap::UnsettledUsage),
-            (!self.scanner_evidence, Gap::MissingScannerEvidence),
+            (!self.has_scanner_data, Gap::MissingScannerEvidence),
             (self.unresolved_prefixes != 0, Gap::UnresolvedBaseline),
             (self.missing_quantities, Gap::MissingQuantities),
             (self.unpriced_tokens, Gap::UnpricedTokens),
