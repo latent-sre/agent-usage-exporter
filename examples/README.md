@@ -40,6 +40,8 @@ To compare the [historical checks](../docs/qualification.md#sparse-codex-account
 
 Add `--incremental` on Linux with `strace` installed to test a single append after 1,024, 4,096 and 16,384 increments. The default trial times six fresh import processes and counts process-wide `pread64` calls on a seventh append. It compares total and output, steady input and output, one flat output at step two and repeated switches between primary counters. The single plateau catches up at step three. All cases must verify the expected cumulative usage without a conflict. Use `--rounds 8` to reproduce the [mixed append trial](../docs/qualification.md#ordered-append-and-settlement-checks).
 
+Use `--multi-source 4096 --rounds 8` on Linux with `strace` to alternate between two independent sessions sharing one SQLite history. Pass `--multi-source 16384` for the larger fixture. The two builds start with copies of the same ledger created by the first binary. The script prints the median alternating append time and separate `pread64` observations for the same session, a session switch and a Codex append after an unrelated 80-token Claude import. Each run verifies totals, conflicts and idle replay. Compare the [measurements](../docs/qualification.md#alternating-sqlite-sessions) on the same machine. The automated Rust tests check evidence reuse without depending on host timing.
+
 ### Health and freshness
 
 Compare source availability, token collection health, the last successful scan and the age of dated usage. A working reader can be quiet or lack any timestamped events. A source can also be readable while the token format fails validation. Check scrape health separately if the entire exporter disappears.

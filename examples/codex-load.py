@@ -1,6 +1,7 @@
 """Compare two release binaries against identical disposable Codex sessions."""
 import argparse
 import json
+import shutil
 import statistics
 import subprocess
 import tempfile
@@ -8,8 +9,8 @@ import time
 from pathlib import Path
 
 
-def session(pattern, steps):
-    yield {"type": "session_meta", "payload": {"id": "synthetic"}}
+def session(pattern, steps, name="synthetic"):
+    yield {"type": "session_meta", "payload": {"id": name}}
     for n in range(steps + 1):
         # Every group of four adds 80. The mixed stream has flat output
         # every other step, changing which counter orders the interval.
@@ -54,6 +55,19 @@ def measure(binary, fixture, steps):
         return initial, verification, idle
 
 
+def measure_append(command, store, trace):
+    prefix = ["strace", "-fc", "-e", "trace=pread64", "-o", "calls"] if trace else []
+    start = time.monotonic_ns()
+    result = subprocess.check_output([*prefix, *command], cwd=store)
+    elapsed = (time.monotonic_ns() - start) / 1e6
+    summary = json.loads(result)
+    assert summary["rows"] == summary["accepted"] == 1
+    if not trace:
+        return elapsed
+    lines = Path(store, "calls").read_text().splitlines()
+    return int(next(line.split()[3] for line in lines if line.endswith("pread64")))
+
+
 def incremental(binary, steps, rounds, pattern):
     """Time fresh processes and trace one separate append without recording payloads."""
     rows = (json.dumps(row, separators=(",", ":")) + "\n"
@@ -68,15 +82,10 @@ def incremental(binary, steps, rounds, pattern):
         for i in range(rounds + 1):
             with source.open("a") as out:
                 out.write(next(rows))
-            trace = ["strace", "-fc", "-e", "trace=pread64", "-o", "calls"] if i == rounds else []
-            start = time.monotonic_ns()
-            result = subprocess.check_output([*trace, *command], cwd=tmp)
-            elapsed = (time.monotonic_ns() - start) / 1e6
-            assert json.loads(result)["accepted"] == 1
-            if not trace:
-                times.append(elapsed)
-        trace = Path(tmp, "calls").read_text().splitlines()
-        calls = next(line.split()[3] for line in trace if line.endswith("pread64"))
+            if i == rounds:
+                calls = measure_append(command, tmp, True)
+            else:
+                times.append(measure_append(command, tmp, False))
         verified = json.loads(subprocess.check_output([binary, "verify"], cwd=tmp))
         end = steps + rounds + 1
         expected = 20 * end - (5 if pattern == "mixed" and end % 4 >= 2 else 0)
@@ -85,17 +94,84 @@ def incremental(binary, steps, rounds, pattern):
               "pread64 calls", calls, "verified", expected, flush=True)
 
 
+def multi_source(binaries, steps, rounds, pattern):
+    """Alternate two independent sessions and make an unrelated write in the same scope."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        stores = [root / "before", root / "after"]
+        stores[0].mkdir()
+        sources = [root / "a.jsonl", root / "b.jsonl"]
+        streams = []
+        for source in sources:
+            rows = (json.dumps(row, separators=(",", ":")) + "\n"
+                    for row in session(pattern, steps + rounds + 3, source.stem))
+            source.write_text("".join(next(rows) for _ in range(steps + 2)))
+            streams.append(rows)
+            result = subprocess.check_output(
+                [binaries[0], "import", "--codex", source], cwd=stores[0])
+            assert json.loads(result)["accepted"] == steps
+        # Same initial history, sources, page layout and checkpoints for each build.
+        shutil.copytree(stores[0], stores[1])
+        order = [0, 1]
+
+        def advance(index, trace=False):
+            source = sources[index]
+            with source.open("a") as out:
+                out.write(next(streams[index]))
+            costs = [None, None]
+            for i in order:
+                costs[i] = measure_append([binaries[i], "import", "--codex", source], stores[i], trace)
+            return costs
+
+        # Prime both sessions, then time only alternating appends. Trace
+        # separate processes so tracing overhead never enters the medians.
+        advance(0)
+        advance(1)
+        samples = []
+        for _ in range(rounds):
+            samples.extend(advance(i) for i in (0, 1))
+            order.reverse()
+        same = advance(1, trace=True)
+        switched = advance(0, trace=True)
+        claude = root / "claude"
+        claude.write_text(json.dumps(dict(type="assistant", requestId="example",
+                                          message=dict(id="one", usage=dict(output_tokens=80)))) + "\n")
+        for binary, store in zip(binaries, stores, strict=True):
+            result = subprocess.check_output([binary, "import", "--claude", claude], cwd=store)
+            assert json.loads(result)["accepted"] == 1
+        after_claude = advance(0, trace=True)
+        expected = (2 * (steps + rounds) + 5) * 20 + 80
+        for i, (binary, store) in enumerate(zip(binaries, stores, strict=True)):
+            verified = json.loads(subprocess.check_output([binary, "verify"], cwd=store))
+            assert verified["tokens"] == expected and verified["conflicts"] == 0
+            idle = subprocess.check_output([binary, "import", "--codex-root", root], cwd=store)
+            assert json.loads(idle)["rows"] == 0
+            elapsed = statistics.median(pair[i] for pair in samples)
+            print(pattern, steps, ("before", "after")[i], "alternating median ms", round(elapsed, 2),
+                  "pread64 same / switch / after Claude", same[i], switched[i], after_claude[i],
+                  "verified", expected, flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("--rounds", type=int, default=6)
-    parser.add_argument("--incremental", action="store_true",
-                        help="time single-row imports and count positional reads with Linux strace")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--multi-source", type=int, metavar="STEPS",
+                      help="alternate two sessions with STEPS initial increments per session (Linux strace)")
+    mode.add_argument("--incremental", action="store_true",
+                      help="time single-row imports and count positional reads with Linux strace")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("at least one round is required")
     binaries = [args.before.resolve(), args.after.resolve()]
+    if args.multi_source is not None:
+        if args.multi_source < 3:
+            parser.error("multi-source needs at least three initial increments")
+        for pattern in ("output", "steady", "once"):
+            multi_source(binaries, args.multi_source, args.rounds, pattern)
+        raise SystemExit(0)
     if args.incremental:
         for steps in [1024, 4096, 16384]:
             for pattern in ("output", "steady", "once", "mixed"):

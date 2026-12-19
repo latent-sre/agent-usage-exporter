@@ -47,6 +47,21 @@ A separate [incremental trial](../examples/README.md#sparse-codex-counters) with
 
 The counts include all positional reads by the process. SQLite page layout and caching can change the exact numbers. The [hybrid test](../tests/history/reconciliation.rs) also verified 774 intervals across all three primary counters. Local SQLite and PostgreSQL agreed on 11,610 tokens after 127-entry deliveries. A second sync acknowledged zero.
 
+## Alternating SQLite sessions
+
+On 2026-12-19, the [multi-source trial](../examples/README.md#sparse-codex-counters) compared a release build of `597835e` with the bounded session cache. Each pair used a copy of the same synthetic ledger on a temporary memory filesystem. Both sessions were primed before timing. Eight rounds gave 16 single-row imports per build, alternating build order by round. Separate fresh processes measured `pread64` counts while switching sessions and immediately after a Claude import in the same account. Read calls include process startup. They do not measure physical disk reads.
+
+| Initial increments per session | Fields | Alternating median ms before → after | Reads on switch | Reads after Claude |
+| ---: | --- | ---: | ---: | ---: |
+| 4,096 | Total and output | 3.08 → 3.01 | 45 → 45 | 46 → 46 |
+| 4,096 | Input and output | 22.77 → 2.98 | 1,807 → 45 | 1,797 → 41 |
+| 4,096 | One early change | 42.16 → 3.09 | 3,323 → 43 | 3,310 → 41 |
+| 16,384 | Total and output | 3.10 → 3.04 | 46 → 46 | 48 → 48 |
+| 16,384 | Input and output | 52.40 → 3.33 | 17,384 → 44 | 17,353 → 44 |
+| 16,384 | One early change | 139.19 → 3.39 | 34,202 → 52 | 34,081 → 44 |
+
+Each run verified either 164,340 or 655,860 tokens including 80 from Claude, zero conflicts and zero rows on idle directory replay. The [transaction tests](../tests/history/append.rs) also check eviction, rollback, damaged cache contents and an unrelated insert. Across 96 paired synthetic histories, all 1,056 admissions matched a control that discarded cached evidence before the candidate import. These measurements cover local history only. They do not predict live reader latency, the hit rate above the session limit or PostgreSQL performance.
+
 ## Native cumulative input after RC3 preparation
 
 On 2026-12-19, synthetic Linux amd64 tests with Rust 1.100.1 reproduced three failures on `cf2605a`. The [histogram tests](../tests/live/histogram.rs) observed zero output tokens after an empty baseline and an 80-token observation, and 180 unexpected tokens when the sum rose from 120 to 300 while one bucket lost an observation. The [counter test](../tests/live.rs) also showed that a zero-duration baseline of 100 could be replaced by 90 with the same start.

@@ -10,6 +10,7 @@
 - The System view separates token parsing from file and quota checks. Workload comparisons show incomplete quantities. The Subscriptions view withholds a projection when the recorded window or balance disagrees with the live reading.
 - [Forecast scoring](docs/forecast.md#comparison) requires independent outcome evidence. Replay ignores malformed future observations with an unambiguous timestamp. The read-only preflight checks the recorder profile binding. [Private report checks](docs/financial.md) exercise exact arithmetic locally.
 - The [provider matrix](docs/metrics.md#input-coverage) records tested versions, synthetic coverage and billing limits for OpenCode 2.5.1 and 2.6.3. A Go balance alone cannot identify fallback charges.
+- The [SQLite history cache](docs/history.md#local-replay) reuses ordered counter evidence across active sessions and unrelated imports. Damaged optional cache entries fall back to the original reservations.
 
 ### Install and recover
 
