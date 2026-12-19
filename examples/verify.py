@@ -503,16 +503,25 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
         counts = dict(input=400, output=50, reasoning=30, cache_read=600, cache_write=0)
         now = time.time_ns() // 1_000_000
         for mid, sid, created, route in [("copy", "child", 1999, "openai"),
-                                          ("direct", "child", 2100, "openai"),
-                                          ("routed", "other", 2100, "openrouter")]:
-            data = oc_fixture.message(created, now, route)
+                                          ("direct", "child", now, "openai"),
+                                          ("routed", "other", now, "openrouter")]:
+            data = oc_fixture.message(created, now - int(args.stale_step and mid == "direct"), route)
             oc_fixture.insert(db, mid, sid, data)
         db.commit()
-        routes = {("opencode", "gpt-5", provider, kind): count
-                  for provider in ["openai", "openrouter"] for kind, count in counts.items()}
-        expected = {("opencode", "gpt-5", kind): 2 * count for kind, count in counts.items()}
+        # The direct step still has its previous completion. Only the
+        # equal-time step is settled. Correct the stale row in place.
+        expected = {("opencode", "gpt-5", kind): count for kind, count in counts.items()}
         expected.update({("codex", "gpt-5", kind): 80 if kind == "output" else 0
                          for kind in ["input", "cache_read", "output", "reasoning"]})
+        if args.stale_step:
+            check(1, "ai_tokens", expected)
+            db.execute("UPDATE session_message SET data=json_set(data,'$.time.completed',?) WHERE id='direct'",
+                       (now + 1,))
+            db.commit()
+        routes = {("opencode", "gpt-5", provider, kind): count
+                  for provider in ["openai", "openrouter"] for kind, count in counts.items()}
+        for kind, count in counts.items():
+            expected[("opencode", "gpt-5", kind)] += count
         routes.update({("codex", "gpt-5", "openai", kind): n
                        for (agent, _, kind), n in expected.items() if agent == "codex"})
         check(1, "ai_tokens", expected)
@@ -993,6 +1002,8 @@ if __name__ == "__main__":
                         help="also replay the OpenCode fixture into disposable PostgreSQL and hybrid stores")
     parser.add_argument("--opencode", action="store_true",
                         help="exercise two OpenCode providers with the same model alongside Codex")
+    parser.add_argument("--stale-step", action="store_true",
+                        help="with OpenCode, repair a stale completion in place after checking every sink")
     parser.add_argument("--codex-spawn", action="store_true",
                         help="test the materialized Codex subagent instead of a standalone session")
     parser.add_argument("--check-activity", action="store_true",
@@ -1006,6 +1017,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.codex_gaps and (args.opencode or args.native or args.recovery or args.hold):
         parser.error("--codex-gaps requires the automated three-agent file test without restart")
+    if args.stale_step and (not args.opencode or args.upgrade_from):
+        parser.error("--stale-step requires --opencode and a single build with stale step checks")
     if args.codex_spawn and (not args.opencode or args.upgrade_from):
         parser.error("--codex-spawn requires --opencode and a single build with subagent support")
     if args.check_activity and (not args.opencode or args.upgrade_from):

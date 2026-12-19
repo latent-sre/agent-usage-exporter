@@ -503,3 +503,62 @@ async fn go_quota_has_three_independent_meters_and_no_assumed_month_length() {
         0
     );
 }
+
+#[tokio::test]
+async fn stale_completion_waits_for_the_restarted_step_without_reserving_it() {
+    let dir = tempdir().unwrap();
+    let mut db = database(&dir.path().join(SOURCE)).await;
+    let server = Server::start(dir.path(), &["--opencode-db", SOURCE]);
+    server.expect(&[UP_OC]).await;
+    // Both sides of the invalid interval fall within one wall-clock second.
+    let created = millis() + 5;
+    let created = created + i64::from(created % 1_000 == 0);
+    let mut tx = db.begin().await.unwrap();
+    row_in(
+        &mut tx,
+        "restart",
+        "other",
+        created,
+        "openai",
+        Some(created - 1),
+    )
+    .await;
+    row_in(
+        &mut tx,
+        "equal",
+        "other",
+        created,
+        "openrouter",
+        Some(created),
+    )
+    .await;
+    tx.commit().await.unwrap();
+    let body = server.expect(&[&sample("openrouter", "output", 50)]).await;
+    assert!(!body.contains(&sample("openai", "output", 50)));
+    assert!(
+        body.contains(r#"ai_collector_parse_errors_total{agent="opencode",reason="schema"} 1"#)
+    );
+    sqlx::query("UPDATE session_message SET data=json_set(data,'$.time.completed',?,'$.tokens.output',80) WHERE id='restart'")
+        .bind(created+1).execute(&mut db).await.unwrap();
+    server
+        .expect(&[
+            &sample("openai", "output", 80),
+            &sample("openrouter", "output", 50),
+        ])
+        .await;
+    row_in(
+        &mut db,
+        "next",
+        "other",
+        created + 2,
+        "openrouter",
+        Some(created + 2),
+    )
+    .await;
+    server
+        .expect(&[
+            &sample("openai", "output", 80),
+            &sample("openrouter", "output", 100),
+        ])
+        .await;
+}

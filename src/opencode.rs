@@ -40,6 +40,11 @@ SELECT m.rowid AS rid, m.time_created AS created,
          WHEN length(CAST(m.data AS blob)) > 1048576 THEN 'large'
          WHEN NOT json_valid(m.data) THEN NULL
          WHEN COALESCE(json_type(m.data,'$.time.completed'),'null')='null' THEN 'pending'
+         -- A restarted step can retain its previous completion. Compare
+         -- milliseconds before either reader reserves the message ID.
+         WHEN json_type(m.data,'$.time.completed')='integer'
+           AND (m.data ->> '$.time.completed') > 0
+           AND (m.data ->> '$.time.completed') < m.time_created THEN 'stale'
          WHEN length(m.data -> '$.model.id') > 256 OR length(m.data -> '$.model.providerID') > 128 THEN NULL
          WHEN json_type(m.data,'$.time.completed') IS NOT 'integer'
            OR json_type(m.data,'$.tokens.input') IS NOT 'integer'
@@ -343,7 +348,11 @@ impl Source {
                 new += 1;
             }
             let payload: Option<&str> = row.try_get("usage")?;
-            if payload == Some("pending") {
+            if matches!(payload, Some("pending" | "stale")) {
+                if payload == Some("stale") {
+                    batch.rows += 1;
+                    batch.invalid += 1;
+                }
                 if pos.pending.len() < LIMIT {
                     pos.pending.insert(rid);
                 } else {
@@ -538,6 +547,7 @@ impl History {
             batch.rows += 1;
             match row.try_get::<Option<&str>, _>("usage")? {
                 Some("inherited") => batch.inherited += 1,
+                Some("stale") => batch.invalid += 1,
                 Some("pending") => {
                     if let Some(id) = row
                         .try_get::<Option<&str>, _>("id")?
@@ -555,12 +565,6 @@ impl History {
                 _ => {
                     if let Some(event) = decode(&row, secret, &mut batch)? {
                         let created: i64 = row.try_get("created")?;
-                        // A stale completion left on a restarted step cannot
-                        // settle it, even within the same whole second.
-                        if event.done < created {
-                            batch.invalid += 1;
-                            continue;
-                        }
                         batch.completed_steps.insert(event.usage.id, created);
                         batch.usage.push((event.usage, Credit::Baseline));
                     }
