@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 pub enum Mapping {
     #[default]
     Claude,
+    /// Claude tokens plus provider-reported active seconds.
+    ClaudeActivity,
     Codex,
     GenaiClaude,
     GenaiCodex,
@@ -105,6 +107,7 @@ pub struct Observation {
     pub kind: Kind,
 }
 pub enum Kind {
+    Active(&'static str),
     Claude(&'static str),
     Input,
     Output,
@@ -123,7 +126,7 @@ impl Kind {
             Self::Input => t.input_inclusive = Some(n),
             Self::Output => t.output_inclusive = Some(n),
             Self::Reported => t.reported = Some(n),
-            Self::Subtotal(_) => {}
+            Self::Active(_) | Self::Subtotal(_) => {}
         }
         t
     }
@@ -165,10 +168,48 @@ fn genai_kind(name: &str) -> Option<Kind> {
     }
 }
 
+pub const ACTIVE_TIME: &str = "claude_code.active_time.total";
+
+fn active(
+    secret: &Key,
+    point: &NumberDataPoint,
+    unit: &str,
+    temporality: AggregationTemporality,
+) -> Option<Observation> {
+    if unit != "s" {
+        return None;
+    }
+    let tags = fields(&point.attributes, ["session.id", "type"])?;
+    tags[0]?;
+    let kind = match tags[1]? {
+        "user" => "user",
+        "cli" => "cli",
+        _ => return None,
+    };
+    // Preserve fractional seconds through the existing integer interval checks.
+    let duration = match point.value? {
+        Value::AsInt(s) => std::time::Duration::from_secs(s.try_into().ok()?),
+        Value::AsDouble(s) => std::time::Duration::try_from_secs_f64(s).ok()?,
+    };
+    Some(Observation {
+        id: stream(secret, ACTIVE_TIME, tags),
+        model: Model::Unknown,
+        kind: Kind::Active(kind),
+        interval: Interval {
+            start: point.start_time_unix_nano,
+            end: point.time_unix_nano,
+            temporality,
+            value: duration.as_nanos().try_into().ok()?,
+            distribution: None,
+        },
+    })
+}
+
 impl Mapping {
     pub fn recognizes(self, name: &str) -> bool {
         match self {
             Self::Claude => name == "claude_code.token.usage",
+            Self::ClaudeActivity => name == ACTIVE_TIME || Self::Claude.recognizes(name),
             Self::Codex => name == "codex.turn.token_usage",
             Self::GenaiClaude | Self::GenaiCodex | Self::GenaiAgy => genai_kind(name).is_some(),
         }
@@ -176,7 +217,7 @@ impl Mapping {
 
     pub fn agent(self) -> Agent {
         match self {
-            Self::Claude | Self::GenaiClaude => Agent::Claude,
+            Self::Claude | Self::GenaiClaude | Self::ClaudeActivity => Agent::Claude,
             Self::Codex | Self::GenaiCodex => Agent::Codex,
             Self::GenaiAgy => Agent::Agy,
         }
@@ -192,6 +233,13 @@ impl Mapping {
     ) -> Option<Observation> {
         if p.flags != 0 {
             return None;
+        }
+        if self == Self::ClaudeActivity {
+            return if name == ACTIVE_TIME {
+                active(secret, p, unit, temporality)
+            } else {
+                Self::Claude.sum(secret, name, unit, p, temporality)
+            };
         }
         let value = match p.value? {
             Value::AsInt(v) => u64::try_from(v).ok()?,

@@ -76,3 +76,53 @@ fn shell(mut app: Router, mode: &'static str) -> Router {
     }
     app
 }
+
+/// Bounded file-backed read on the explicitly authenticated live listener.
+pub(crate) fn private_json(
+    app: axum::Router,
+    endpoint: &'static str,
+    auth: crate::access::Bearer,
+    render: impl Fn() -> crate::Result<serde_json::Value> + Clone + Send + Sync + 'static,
+) -> axum::Router {
+    use axum::{
+        http::{HeaderMap, StatusCode, Uri},
+        routing::get,
+    };
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    app.route(
+        endpoint,
+        get(move |headers: HeaderMap, uri: Uri| {
+            let slots = slots.clone();
+            let render = render.clone();
+            async move {
+                if !auth.accepts(
+                    headers
+                        .get("authorization")
+                        .map(axum::http::HeaderValue::as_bytes),
+                ) {
+                    return Err(StatusCode::UNAUTHORIZED);
+                }
+                if uri.query().is_some() {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                let permit = slots
+                    .try_acquire_owned()
+                    .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+                let data = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    render()
+                })
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                Ok((
+                    [
+                        ("content-type", "application/json"),
+                        ("cache-control", "no-store"),
+                    ],
+                    data.to_string(),
+                ))
+            }
+        }),
+    )
+}

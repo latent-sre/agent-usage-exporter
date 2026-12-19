@@ -167,7 +167,8 @@ otelcol.exporter.otlp "to_grpc" {{
         auth = work / "auth"
         auth.touch(mode=0o600)
         auth.write_text(token)
-        receiver = f'native_mapping = "{args.native}"\nreceive_http = {rh}\nreceive_grpc = {rg}\nreceiver_token_file = "auth"\n'
+        mapping = "claude-activity" if args.session_check else args.native
+        receiver = f'native_mapping = "{mapping}"\nreceive_http = {rh}\nreceive_grpc = {rg}\nreceiver_token_file = "auth"\n'
         (work / "sender.yml").write_text(f"""receivers:
   otlp:
     protocols:
@@ -313,6 +314,14 @@ otelcol.exporter.otlp "input_grpc" {{
     prices.touch(mode=0o600)
     prices.write_text((HERE / "prices.toml").read_text())
     agy_source = 'agy_headless = "agy"' if args.headless else 'agy = "agy"\nconversation = "demo"'
+    if args.session_check:
+        receiver += 'claude_session_dir = "context"\n'
+        for name, used, limit in [("one", 65000, 100000), ("two", 80000, 200000)]:
+            observation = dict(session_id=name, version="2.1.346", model=dict(id="demo"),
+                               cost=dict(total_duration_ms=42000, total_api_duration_ms=800),
+                               context_window=dict(context_window_size=limit, total_input_tokens=used))
+            subprocess.run([args.binary.resolve(), "claude-session", "--workload", "review",
+                            "--directory", work / "context"], input=json.dumps(observation).encode(), check=True)
     forecast_settings = 'forecast_dir = "trend"' if args.forecast else ""
     config.write_text(f"""version = 1
 {forecast_settings}
@@ -712,6 +721,25 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
     else:
         usage([400, 600, 25, 80, 400, 600, 51, 30], live=True)
         totals(1118, 37, live=True)
+    if args.session_check:
+        for i in range(2):
+            values = []
+            end = str(time.time_ns())
+            for kind, seconds in [("cli", 1.25), ("user", 3.5)]:
+                attrs = [dict(key=k, value=dict(stringValue=v)) for k, v in
+                         [("session.id", "one"), ("type", kind)]]
+                values.append(dict(attributes=attrs, asDouble=10 + i * seconds,
+                                   startTimeUnixNano=str(origin), timeUnixNano=end))
+            metric = dict(name="claude_code.active_time.total", unit="s",
+                          sum=dict(isMonotonic=True, aggregationTemporality=2, dataPoints=values))
+            batch = dict(resourceMetrics=[dict(scopeMetrics=[dict(metrics=[metric])])])
+            read(f"http://{LOCAL}:{ingest}/v1/metrics", batch)
+            check(35, "ai_active_time_seconds", {("claude", "cli"): 1.25 if i else 0, ("claude", "user"): 3.5 if i else 0},
+                  ("agent", "type"))
+        for panel, suffix, value in [(36, "utilization_ratio", .65), (37, "window_tokens", 100000),
+                                     (38, "used_tokens", 65000), (39, "remaining_tokens", 35000)]:
+            check(panel, "ai_context_" + suffix, {("claude", "demo"): value}, ("agent", "model"), gauge=True)
+        print("Verified Claude active time and busiest session context on both transports.")
     remaining = {
         ("codex", "primary", "local", "weekly"): 0.35,
         ("codex", "secondary", "local", "five_hour"): 0.75,
@@ -1041,6 +1069,8 @@ if __name__ == "__main__":
                         help="test the materialized Codex subagent instead of a standalone session")
     parser.add_argument("--check-activity", action="store_true",
                         help="also require the post-RC1 OpenCode provider and reader dashboard fields")
+    parser.add_argument("--session-check", action="store_true",
+                        help="with --native claude, verify active seconds and two contexts")
     parser.add_argument("--rotation-retry", action="store_true",
                         help="exercise a failed cursor write during Claude file replacement after recovery")
     parser.add_argument("--recovery", action="store_true",
@@ -1060,6 +1090,8 @@ if __name__ == "__main__":
         parser.error("--opencode requires the automated OpenCode and Codex file test")
     if args.forecast and (args.opencode or args.recovery or args.hold or args.native or args.headless):
         parser.error("--forecast requires the automated three-agent file test")
+    if args.session_check and args.native != "claude":
+        parser.error("--session-check requires --native claude")
     if args.rotation_retry and (not args.recovery or args.opencode):
         parser.error("--rotation-retry requires the three-agent --recovery exercise")
     if args.upgrade_from and not args.recovery:

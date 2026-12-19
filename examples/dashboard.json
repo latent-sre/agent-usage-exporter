@@ -245,6 +245,51 @@
       "targets": [{"refId": "A", "expr": "ai_provider_tokens_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{provider}} · {{model}} · {{type}}"}],
       "options": {"graphMode": "none", "textMode": "value_and_name"},
       "fieldConfig": {"defaults": {"unit": "short", "noValue": "No provider data", "decimals": 0}}
+    },
+    {
+      "id": 35, "type": "stat", "title": "Active seconds since start · Claude",
+      "description": "User and CLI time can overlap. The two counters are independent.",
+      "gridPos": {"x": 0, "y": 55, "w": 12, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_active_time_seconds_total", "instant": true, "range": false, "legendFormat": "{{agent}} · {{type}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "s", "noValue": "No observation"}}
+    },
+    {
+      "id": 36, "type": "stat", "title": "Busiest context · occupancy",
+      "description": "The most occupied fresh window per model. Expired samples disappear. No session label is exported.",
+      "gridPos": {"x": 12, "y": 55, "w": 12, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_context_utilization_ratio", "instant": true, "range": false, "legendFormat": "{{agent}} · {{model}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "percentunit", "noValue": "No observation"}}
+    },
+    {
+      "id": 37, "type": "stat", "title": "Busiest context · full window",
+      "description": "The most occupied fresh window per model. Expired samples disappear. No session label is exported.",
+      "gridPos": {"x": 0, "y": 61, "w": 8, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_context_window_tokens", "instant": true, "range": false, "legendFormat": "{{agent}} · {{model}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "short", "noValue": "No observation"}}
+    },
+    {
+      "id": 38, "type": "stat", "title": "Busiest context · used",
+      "description": "The most occupied fresh window per model. Expired samples disappear. No session label is exported.",
+      "gridPos": {"x": 8, "y": 61, "w": 8, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_context_used_tokens", "instant": true, "range": false, "legendFormat": "{{agent}} · {{model}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "short", "noValue": "No observation"}}
+    },
+    {
+      "id": 39, "type": "stat", "title": "Busiest context · remaining",
+      "description": "The most occupied fresh window per model. Expired samples disappear. No session label is exported.",
+      "gridPos": {"x": 16, "y": 61, "w": 8, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "agent-prom"},
+      "targets": [{"refId": "A", "expr": "ai_context_remaining_tokens", "instant": true, "range": false, "legendFormat": "{{agent}} · {{model}}"}],
+      "options": {"graphMode": "none", "textMode": "value_and_name"},
+      "fieldConfig": {"defaults": {"unit": "short", "noValue": "No observation"}}
     }
   ]
 }

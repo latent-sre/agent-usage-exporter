@@ -4,7 +4,7 @@ const root = document.documentElement
 const live = root.dataset.mode === 'live'
 const mode = live ? {
   endpoint: '/api/v1/usage/live', title: 'Live activity', credential: 'Scrape token', download: 'Download fresh scrape',
-  views: {activity: 'Activity', subscriptions: 'Subscriptions', system: 'System'}
+  views: {activity: 'Activity', sessions: 'Sessions', subscriptions: 'Subscriptions', system: 'System'}
 } : {
   endpoint: '/api/v1/usage/daily', title: 'Usage history', credential: 'Report token', download: 'Full report · JSON',
   views: {overview: 'Overview', usage: 'Usage', workloads: 'Workloads', models: 'Models', costs: 'Costs', system: 'System'}
@@ -333,10 +333,44 @@ async function projections() {
     message.textContent = 'Forecast request failed. Retrying at the next refresh.'
   }
 }
+async function sessionView() {
+  const reader = data.readers.claude
+  stats([['Active user seconds', number(reader?.active_user_seconds)],
+    ['Active CLI seconds', number(reader?.active_cli_seconds)]])
+  const card = section('Claude Code sessions', 'Active counters cover this exporter process. They can overlap. Elapsed session time includes idle time.')
+  const control = new AbortController()
+  projectionRequest = control
+  try {
+    const response = await read('/api/v1/sessions', control)
+    if (control.signal.aborted) return
+    if (response.status === 401) { denied(); return }
+    if (response.status === 404) {
+      card.append(el('p', 'Session recording is off for this profile.'))
+      return
+    }
+    if (!response.ok) throw Error()
+    const view = await response.json()
+    if (control.signal.aborted || !card.isConnected) return
+    const context = c => c ? number(c.used) + ' / ' + number(c.limit) : 'Unknown'
+    table('Latest session measurements', ['Session','CLI','Model','Workload','Elapsed ms','API wait ms','Context tokens'],
+      view.sessions.map(s => [s.session, s.version, s.model, s.workload, number(s.elapsed_ms),
+        number(s.api_ms), s.fresh ? context(s.context) : 'Stale']),
+      'Session numbers are local to this report. Context uses the full window.')
+    table('Workloads by CLI version', ['Workload','Model','CLI','Intervals','Elapsed ms','API intervals','API wait ms','Context samples','Peak context'],
+      view.comparisons.map(g => [g.workload, g.model, g.version, number(g.totals.intervals),
+        number(g.totals.elapsed_ms), number(g.totals.api_intervals), number(g.totals.api_ms),
+        number(g.totals.context_intervals), context(g.totals.peak_context)]),
+      'Excluded intervals · ' + number(view.excluded_intervals) + '. Compare matching workloads and models with similar coverage.')
+  } catch {
+    if (!control.signal.aborted) card.append(el('p', 'Session measurements unavailable. Check the recording.'))
+  }
+}
+
 function renderLive() {
+  if (active === 'sessions') return sessionView()
   const health = Object.entries(data.readers)
   const checks = []
-  for (const [key, label] of [['up', 'File readers up'], ['native_up', 'Native OTLP up'], ['quota_up', 'Quota feeds up']]) {
+  for (const [key, label] of [['up', 'File readers up'], ['native_up', 'Native OTLP up'], ['quota_up', 'Quota feeds up'], ['context_up', 'Context feeds up']]) {
     const reported = health.map(([, reader]) => reader[key]).filter(value => value != null)
     if (reported.length) checks.push([label, reported.filter(Boolean).length + ' / ' + reported.length])
   }

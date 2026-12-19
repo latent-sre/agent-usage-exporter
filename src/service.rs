@@ -138,6 +138,16 @@ fn routes(
         (Some(dir), Some(auth)) => quota::forecast::route(app, dir, auth, args.quota_ttl),
         _ => app,
     };
+    let app = if args.dashboard
+        && let (Some(dir), Some(auth)) = (args.claude_session_dir.take(), scrape)
+    {
+        let ttl = args.session_ttl;
+        dashboard::private_json(app, "/api/v1/sessions", auth, move || {
+            crate::sessions::report(&dir, ttl)
+        })
+    } else {
+        app
+    };
     match (args.dashboard, scrape) {
         (true, Some(auth)) => dashboard::live(app, dashboard_registry, auth),
         _ => app,
@@ -151,6 +161,13 @@ impl Readers {
         native: Option<Agent>,
         metrics: &Metrics,
     ) -> Self {
+        if args.claude_session_dir.is_some()
+            && native != Some(Agent::Claude)
+            && !sources.iter().any(|s| s.agent() == Agent::Claude)
+            && args.watch.claude_root.is_none()
+        {
+            metrics.enable_source(Agent::Claude, false, false);
+        }
         let quota_sources = quota::status::sources(args).collect();
         let enable = |agent| {
             metrics.enable_source(agent, native == Some(agent), true);
@@ -377,6 +394,10 @@ pub(crate) async fn serve(mut args: Serve) -> ServiceResult<()> {
     }
     let mut readers = Readers::new(&mut args, sources, native, &metrics);
     let ready = Arc::new(AtomicBool::default());
+    let mut contexts = args
+        .claude_session_dir
+        .clone()
+        .map(|dir| (dir, crate::sessions::Gauges::register(&meter)));
     let mut recording = Recording::open(&args, &state, &meter)?;
     let app = routes(registry, ready.clone(), access.scrape, &mut args);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -385,15 +406,20 @@ pub(crate) async fn serve(mut args: Serve) -> ServiceResult<()> {
         let _ = axum::serve(listener, app).await;
     });
     cli::line(format_args!("http://{addr}/metrics"))?;
+    let mut context_ready = contexts.is_none();
     let mut next_discovery = Instant::now();
     loop {
         if Instant::now() >= next_discovery {
             readers.discover(&mut state, &metrics).await;
+            if let Some((dir, gauges)) = &mut contexts {
+                context_ready = tokio::task::block_in_place(|| gauges.poll(dir, args.session_ttl));
+                metrics.feature(Agent::Claude, "context", context_ready);
+            }
             recording.sample(&metrics);
             next_discovery = Instant::now() + Duration::from_millis(args.poll_ms.max(1000));
         }
         let Pass { usable, busy } = readers.poll(&mut state, &metrics).await;
-        ready.store(usable, Ordering::Relaxed);
+        ready.store(usable && context_ready, Ordering::Relaxed);
         // Each busy reader made progress on a bounded page or yielded to
         // a recovering peer. Give other tasks a turn without a timer per page.
         let next_pass = async {
