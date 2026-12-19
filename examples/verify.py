@@ -240,9 +240,14 @@ otelcol.exporter.otlp "input_grpc" {{
                                 ("cached_input", 600), ("reasoning_output", 30), ("cache_write_input", 0)]:
                 attrs = [dict(key=k, value=dict(stringValue=v)) for k, v in
                          [("model", "gpt-5"), ("token_type", kind)]]
-                points.append(dict(attributes=attrs, count="3" if live else "1",
-                                   sum=120 + (delta if live else 0),
-                                   startTimeUnixNano=str(origin), timeUnixNano=end))
+                point = dict(attributes=attrs, startTimeUnixNano=str(origin), timeUnixNano=end)
+                if kind == "output":
+                    # First observation after an explicitly empty histogram.
+                    point.update(count="1" if live else "0", sum=delta if live else 0,
+                                 explicitBounds=[60], bucketCounts=["0", "1" if live else "0"])
+                else:
+                    point.update(count="3" if live else "1", sum=120 + (delta if live else 0))
+                points.append(point)
             metric = dict(name="codex.turn.token_usage",
                           histogram=dict(aggregationTemporality=2, dataPoints=points))
         batch = dict(resourceMetrics=[dict(scopeMetrics=[dict(metrics=[metric])])])

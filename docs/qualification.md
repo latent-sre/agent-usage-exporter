@@ -2,6 +2,12 @@
 
 Unless dated separately, the synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The [installed CLI checks](#installed-cli-checks) and [earlier Antigravity check](#antigravity-cli-provider-check) used real clients. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
 
+## Native cumulative input after RC3 preparation
+
+On 2026-12-19, synthetic Linux amd64 tests with Rust 1.100.1 reproduced three failures on `cf2605a`. The [histogram tests](../tests/live/histogram.rs) observed zero output tokens after an empty baseline and an 80-token observation, and 180 unexpected tokens when the sum rose from 120 to 300 while one bucket lost an observation. The [counter test](../tests/live.rs) also showed that a zero-duration baseline of 100 could be replaced by 90 with the same start.
+
+The corrected receiver counted the first 80 once, rejected the conflicting histogram and credited 80 from the corrected sum of 200. The counter retained 100 and credited 80 at 180. The [Codex stack exercise](../examples/README.md) with the local release build matched 1,000 inclusive input, 80 inclusive output and a separate 1,080 reported total at the raw scrape, Prometheus, Grafana and decoded HTTP and gRPC outputs with both Collector and Alloy senders. These checks establish [receiver behavior](preview.md#native-claude-opt-in). They do not establish which client versions send empty histograms.
+
 ## v0.2 RC3 preparation
 
 On 2026-12-18 UTC the [merged source](https://github.com/latent-sre/agent-usage-exporter/commit/a88be37b4c17a1d39ddf8cb2b097e185b7b9defe) matched the combined [accounting](https://github.com/latent-sre/agent-usage-exporter/pull/38) and [dashboard](https://github.com/latent-sre/agent-usage-exporter/pull/39) branches. The checked version step on that commit produced tree `1a24b2ccadedbbbbd040ff51e8f285c6364a0aac` before documentation edits.

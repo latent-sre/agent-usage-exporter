@@ -40,7 +40,7 @@ fn nanos() -> u64 {
 }
 
 enum Outcome {
-    Credit(u64, bool),
+    Credit { value: u64, gap: bool },
     Duplicate,
     Older,
     Invalid,
@@ -73,20 +73,14 @@ fn advance(streams: &mut HashMap<Key, Interval>, id: Key, next: Interval, starte
             next.value
         }
         (Temp::Cumulative, Some(old))
-            if old.temporality == Temp::Cumulative
-                && old.start == next.start
-                && old.value <= next.value
-                && match (old.distribution, next.distribution) {
-                    (Some((bounds, count)), Some((next_bounds, next_count))) => {
-                        bounds == next_bounds
-                            && (next_count > count
-                                || next_count == count && next.value == old.value)
-                    }
-                    (None, None) => true,
-                    _ => false,
-                } =>
+            if old.temporality == Temp::Cumulative && old.start == next.start =>
         {
-            next.value - old.value
+            // A zero-duration baseline also satisfies the reset boundary
+            // below. Never let a failed continuation fall through to it.
+            let Some(delta) = next.cumulative_delta(old) else {
+                return Outcome::Invalid;
+            };
+            delta
         }
         (Temp::Cumulative, old) if old.is_none_or(|p| next.start >= p.end) => 0,
         _ => return Outcome::Invalid,
@@ -98,7 +92,7 @@ fn advance(streams: &mut HashMap<Key, Interval>, id: Key, next: Interval, starte
     }
     let gap = previous.is_some_and(|p| next.start > p.end);
     streams.insert(id, next);
-    Outcome::Credit(delta, gap)
+    Outcome::Credit { value: delta, gap }
 }
 
 struct Inner {
@@ -172,8 +166,9 @@ impl Receiver {
         let Ok(mut streams) = self.0.streams.lock() else {
             return Outcome::Invalid;
         };
+        let end = interval.end;
         let result = advance(&mut streams, id, interval, self.0.started);
-        if let Outcome::Credit(value, _) = result {
+        if let Outcome::Credit { value, .. } = result {
             if let Kind::Subtotal(name) = kind {
                 self.0.subtotals.add(
                     value,
@@ -194,7 +189,7 @@ impl Receiver {
                         id,
                         model,
                         tokens: kind.tokens(value),
-                        time: Some((interval.end / 1_000_000_000) as i64),
+                        time: Some((end / 1_000_000_000) as i64),
                     },
                     true,
                 )
@@ -212,9 +207,9 @@ impl Receiver {
         let mut credited = false;
         for m in batch
             .resource_metrics
-            .iter()
-            .flat_map(|r| &r.scope_metrics)
-            .flat_map(|s| &s.metrics)
+            .into_iter()
+            .flat_map(|r| r.scope_metrics)
+            .flat_map(|s| s.metrics)
         {
             let n = match &m.data {
                 Some(Data::Sum(s)) => s.data_points.len(),
@@ -234,7 +229,7 @@ impl Receiver {
                 continue;
             }
             let mut process = |p| match self.point(p) {
-                Outcome::Credit(_, gap) => {
+                Outcome::Credit { gap, .. } => {
                     credited = true;
                     if gap {
                         self.0.gaps.add(1, &labels);
@@ -248,7 +243,7 @@ impl Receiver {
                 Outcome::Invalid => invalid += 1,
             };
             let secret = &self.0.secret;
-            match &m.data {
+            match m.data {
                 Some(Data::Sum(s)) if s.is_monotonic => {
                     for p in &s.data_points {
                         process(mapper.sum(
@@ -261,14 +256,9 @@ impl Receiver {
                     }
                 }
                 Some(Data::Histogram(h)) => {
-                    for p in &h.data_points {
-                        process(mapper.histogram(
-                            secret,
-                            &m.name,
-                            &m.unit,
-                            p,
-                            h.aggregation_temporality(),
-                        ));
+                    let temporality = h.aggregation_temporality();
+                    for p in h.data_points {
+                        process(mapper.histogram(secret, &m.name, &m.unit, p, temporality));
                     }
                 }
                 _ => invalid += n,

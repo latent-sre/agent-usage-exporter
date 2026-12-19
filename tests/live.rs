@@ -9,6 +9,8 @@ use tempfile::tempdir;
 
 #[path = "live/diagnostics.rs"]
 mod diagnostics;
+#[path = "live/histogram.rs"]
+mod histogram;
 #[path = "live/watch.rs"]
 mod watch;
 
@@ -235,8 +237,8 @@ use opentelemetry_proto::tonic::{
         ExportMetricsServiceResponse as Ack,
         metrics_service_server::{MetricsService, MetricsServiceServer},
     },
-    common::v1::any_value::Value::StringValue,
-    metrics::v1::{AggregationTemporality, metric::Data, number_data_point::Value},
+    common::v1::{AnyValue, KeyValue, any_value::Value::StringValue},
+    metrics::v1::{AggregationTemporality, Metric, metric::Data, number_data_point::Value},
 };
 use prost::Message;
 use tokio::{net::TcpListener, sync::mpsc, time::timeout};
@@ -708,26 +710,26 @@ async fn codex_inheritance_and_restart() {
         .await;
 }
 
+fn native_attributes(tags: &[(&str, &str)]) -> Vec<KeyValue> {
+    tags.iter()
+        .map(|&(key, value)| KeyValue {
+            key: key.into(),
+            value: Some(AnyValue {
+                value: Some(StringValue(value.into())),
+            }),
+            ..Default::default()
+        })
+        .collect()
+}
+
 fn native(start: u64, end: u64, tokens: i64, temp: AggregationTemporality) -> Batch {
-    use opentelemetry_proto::tonic::{
-        common::v1::{AnyValue, KeyValue},
-        metrics::v1::{Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum},
-    };
-    let attributes = [
+    use opentelemetry_proto::tonic::metrics::v1::{NumberDataPoint, Sum};
+    let attributes = native_attributes(&[
         ("session.id", "PRIVATE"),
         ("model", "demo"),
         ("type", "output"),
         ("untrusted", "PRIVATE"),
-    ]
-    .into_iter()
-    .map(|(k, v)| KeyValue {
-        key: k.into(),
-        value: Some(AnyValue {
-            value: Some(StringValue(v.into())),
-        }),
-        ..Default::default()
-    })
-    .collect();
+    ]);
     let point = NumberDataPoint {
         attributes,
         start_time_unix_nano: start,
@@ -745,6 +747,11 @@ fn native(start: u64, end: u64, tokens: i64, temp: AggregationTemporality) -> Ba
         })),
         ..Default::default()
     };
+    native_batch(metric)
+}
+
+fn native_batch(metric: Metric) -> Batch {
+    use opentelemetry_proto::tonic::metrics::v1::{ResourceMetrics, ScopeMetrics};
     let scope = ScopeMetrics {
         metrics: vec![metric],
         ..Default::default()
@@ -755,6 +762,24 @@ fn native(start: u64, end: u64, tokens: i64, temp: AggregationTemporality) -> Ba
             ..Default::default()
         }],
     }
+}
+
+async fn post_native(client: &reqwest::Client, port: &str, token: &str, batch: &Batch) -> Ack {
+    let body = client
+        .post(format!("http://127.0.0.1:{port}/v1/metrics"))
+        .header("content-type", "application/x-protobuf")
+        .bearer_auth(token)
+        .body(batch.encode_to_vec())
+        .send()
+        .await
+        .expect("submit synthetic OTLP metrics")
+        .error_for_status()
+        .expect("successful OTLP HTTP response")
+        .bytes()
+        .await
+        .expect("read OTLP response");
+    assert!(!body.windows(7).any(|s| s == b"PRIVATE"));
+    Ack::decode(body).expect("decode OTLP acknowledgement")
 }
 
 fn receiver_token(dir: &Path) -> String {
@@ -826,22 +851,7 @@ async fn native_writer_authenticated_replay_and_overlap() {
             .status(),
         400
     );
-    let send = |batch: Batch| {
-        let req = post().bearer_auth(&token).body(batch.encode_to_vec());
-        async move {
-            Ack::decode(
-                req.send()
-                    .await
-                    .unwrap()
-                    .error_for_status()
-                    .unwrap()
-                    .bytes()
-                    .await
-                    .unwrap(),
-            )
-            .unwrap()
-        }
-    };
+    let send = async |batch: Batch| post_native(&client, &hp, &token, &batch).await;
     let mut rpc = MetricsServiceClient::connect(format!("http://127.0.0.1:{gp}"))
         .await
         .unwrap();
@@ -1010,36 +1020,25 @@ async fn native_cumulative_baselines_preserve_small_increments() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos() as u64;
-    let send = |a, b, value, temp| {
+    let send = async |a, b, value, temp| {
         let mut batch = native(start + a, start + b, 0, temp);
         let Some(Data::Sum(s)) = &mut batch.resource_metrics[0].scope_metrics[0].metrics[0].data
         else {
-            panic!()
+            panic!("expected the synthetic Claude sum")
         };
         s.data_points[0].value = Some(value);
-        let request = client
-            .post(format!("http://127.0.0.1:{port}/v1/metrics"))
-            .header("content-type", "application/x-protobuf")
-            .bearer_auth(&token)
-            .body(batch.encode_to_vec());
-        async move {
-            let body = request
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .bytes()
-                .await
-                .unwrap();
-            Ack::decode(body).unwrap().partial_success.is_none()
-        }
+        post_native(&client, &port, &token, &batch)
+            .await
+            .partial_success
+            .is_none()
     };
     use AggregationTemporality::{Cumulative, Delta};
     use Value::{AsDouble, AsInt};
     assert!(!send(0, 0, AsInt(100), Delta).await);
     assert!(send(0, 0, AsInt(100), Cumulative).await);
     assert!(send(0, 0, AsInt(100), Cumulative).await);
+    // A lower value sharing the marker's start is a regression, not a new baseline.
+    assert!(!send(0, 1, AsInt(90), Cumulative).await);
     assert!(send(0, 1, AsInt(180), Cumulative).await);
     server.expect(&[EIGHTY]).await;
     let big = 1_i64 << 32;
@@ -1645,25 +1644,11 @@ async fn explicit_native_mappings_require_matching_shape_and_unit() {
             assert_eq!(response.status(), 404);
             assert!(!response.text().await.unwrap().contains("PRIVATE"));
         }
-        let send = |batch: &Batch| {
-            let r = client
-                .post(format!("http://127.0.0.1:{port}/v1/metrics"))
-                .header("content-type", "application/x-protobuf")
-                .bearer_auth(&token)
-                .body(batch.encode_to_vec());
-            async move {
-                let b = r
-                    .send()
-                    .await
-                    .unwrap()
-                    .error_for_status()
-                    .unwrap()
-                    .bytes()
-                    .await
-                    .unwrap();
-                assert!(!b.windows(7).any(|s| s == b"PRIVATE"));
-                Ack::decode(b).unwrap().partial_success.is_none()
-            }
+        let send = async |batch: &Batch| {
+            post_native(&client, &port, &token, batch)
+                .await
+                .partial_success
+                .is_none()
         };
         let start = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1671,7 +1656,7 @@ async fn explicit_native_mappings_require_matching_shape_and_unit() {
             .as_nanos() as u64;
         let mut batch = native(start, start + 1, 80, AggregationTemporality::Delta);
         use opentelemetry_proto::tonic::{
-            common::v1::{AnyValue, ArrayValue, KeyValue, any_value::Value::ArrayValue as Array},
+            common::v1::{ArrayValue, any_value::Value::ArrayValue as Array},
             resource::v1::Resource,
         };
         batch.resource_metrics[0].resource = Some(Resource {

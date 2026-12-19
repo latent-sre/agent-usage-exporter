@@ -23,14 +23,81 @@ pub enum Mapping {
     GenaiCodex,
     GenaiAgy,
 }
-#[derive(Clone, Copy, PartialEq)]
+
+/// Bound retained state to at most 129 bucket counts per native stream.
+const MAX_HISTOGRAM_BOUNDS: usize = 128;
+
+#[derive(PartialEq, Eq)]
+struct Distribution {
+    bounds_digest: Key,
+    count: u64,
+    buckets: Box<[u64]>,
+}
+
+impl Distribution {
+    fn new(bounds: &[f64], buckets: Vec<u64>, count: u64) -> Option<Self> {
+        if bounds.len() > MAX_HISTOGRAM_BOUNDS
+            || bounds.iter().any(|b| !b.is_finite())
+            || bounds.windows(2).any(|b| b[0] >= b[1])
+        {
+            return None;
+        }
+        // OTLP also permits a histogram with just the population and sum.
+        if buckets.is_empty() {
+            if !bounds.is_empty() {
+                return None;
+            }
+        } else if buckets.len() != bounds.len() + 1
+            || buckets.iter().copied().try_fold(0_u64, u64::checked_add)? != count
+        {
+            return None;
+        }
+        let mut digest = blake3::Hasher::new();
+        for bound in bounds {
+            digest.update(&bound.to_le_bytes());
+        }
+        Some(Self {
+            bounds_digest: *digest.finalize().as_bytes(),
+            count,
+            buckets: buckets.into_boxed_slice(),
+        })
+    }
+
+    fn extends(&self, previous: &Self, token_delta: u64) -> bool {
+        // Observations cannot move between buckets. Zero-token observations
+        // can raise the count, but the sum cannot rise without a new observation.
+        self.bounds_digest == previous.bounds_digest
+            && self.buckets.len() == previous.buckets.len()
+            && (self.count > previous.count || self.count == previous.count && token_delta == 0)
+            && self
+                .buckets
+                .iter()
+                .zip(&previous.buckets)
+                .all(|(new, old)| new >= old)
+    }
+}
+
+#[derive(PartialEq, Eq)]
 pub struct Interval {
     pub start: u64,
     pub end: u64,
     pub value: u64,
     pub temporality: AggregationTemporality,
-    pub distribution: Option<(Key, u64)>,
+    distribution: Option<Distribution>,
 }
+
+impl Interval {
+    /// Compare two points with the same cumulative start.
+    pub fn cumulative_delta(&self, previous: &Self) -> Option<u64> {
+        let delta = self.value.checked_sub(previous.value)?;
+        match (&previous.distribution, &self.distribution) {
+            (None, None) => Some(delta),
+            (Some(old), Some(new)) => new.extends(old, delta).then_some(delta),
+            _ => None,
+        }
+    }
+}
+
 pub struct Observation {
     pub id: Key,
     pub interval: Interval,
@@ -181,25 +248,15 @@ impl Mapping {
         secret: &Key,
         name: &str,
         unit: &str,
-        p: &HistogramDataPoint,
+        p: HistogramDataPoint,
         temporality: AggregationTemporality,
     ) -> Option<Observation> {
-        if self != Self::Codex
-            || !self.recognizes(name)
-            || !unit.is_empty()
-            || p.flags != 0
-            || p.count == 0
-            || p.explicit_bounds.len() > 128
-            || p.explicit_bounds.iter().any(|b| !b.is_finite())
-            || p.explicit_bounds.windows(2).any(|b| b[0] >= b[1])
-            || !(p.bucket_counts.is_empty() && p.explicit_bounds.is_empty()
-                || p.bucket_counts.len() == p.explicit_bounds.len() + 1
-                    && p.bucket_counts
-                        .iter()
-                        .copied()
-                        .try_fold(0_u64, u64::checked_add)
-                        == Some(p.count))
-        {
+        if self != Self::Codex || !self.recognizes(name) || !unit.is_empty() || p.flags != 0 {
+            return None;
+        }
+        let value = integer(p.sum?)?;
+        // An explicit empty cumulative baseline lets us count the first turn.
+        if p.count == 0 && (value != 0 || temporality != AggregationTemporality::Cumulative) {
             return None;
         }
         let tags = fields(
@@ -224,16 +281,16 @@ impl Mapping {
             "reasoning_output" => Kind::Subtotal("reasoning"),
             _ => return None,
         };
-        let mut bounds = blake3::Hasher::new();
-        for b in &p.explicit_bounds {
-            bounds.update(&b.to_le_bytes());
-        }
         let interval = Interval {
             start: p.start_time_unix_nano,
             end: p.time_unix_nano,
-            value: integer(p.sum?)?,
+            value,
             temporality,
-            distribution: Some((*bounds.finalize().as_bytes(), p.count)),
+            distribution: Some(Distribution::new(
+                &p.explicit_bounds,
+                p.bucket_counts,
+                p.count,
+            )?),
         };
         Some(Observation {
             id: stream(secret, name, tags),
