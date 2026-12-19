@@ -104,9 +104,17 @@
           "withheld": {"enum": [null,"missing_reset","missing_ratio","sparse","discontinuous","stale","refresh_required","conflicting_observations"]},
           "backtest": {
             "type": "object",
-            "required": ["prediction_at","recent","same_weekday_utc","excluded"],
+            "required": ["prediction_at","recent","same_weekday_utc","excluded","calibration"],
             "properties": {
               "prediction_at": {"const": "third_observation"},
+              "calibration": {
+                "type": "object", "required": ["recent","same_weekday_utc"],
+                "description": "Completed reset windows only. These probabilities apply to third-observation decisions.",
+                "properties": {
+                  "recent": {"$ref": "#/components/schemas/ForecastCalibration"},
+                  "same_weekday_utc": {"$ref": "#/components/schemas/ForecastCalibration"}
+                }
+              },
               "excluded": {
                 "type": "object", "description": "Windows excluded before scoring either method, one reason per window",
                 "required": ["conflicting_observations","inconsistent_reset","missing_ratio","balance_increased","outcome_unknown"],
@@ -157,6 +165,29 @@
               "above_historical_range": {"type": ["boolean","null"]}
             }
           }
+        }
+      },
+      "ForecastOutcomes": {
+        "type": "object", "required": ["windows","exhausted","rate","wilson_95","next_probability"],
+        "properties": {
+          "windows": {"type": "integer", "minimum": 0},
+          "exhausted": {"type": "integer", "minimum": 0},
+          "rate": {"type": ["number","null"], "minimum": 0, "maximum": 1},
+          "wilson_95": {"type": ["array","null"], "minItems": 2, "maxItems": 2,
+            "items": {"type": "number", "minimum": 0, "maximum": 1},
+            "description": "Lower and upper bounds for the observed exhaustion rate"},
+          "next_probability": {"type": ["number","null"], "minimum": 0, "maximum": 1,
+            "description": "Add-one estimate for the next decision of this class. Null without prior outcomes."}
+        }
+      },
+      "ForecastCalibration": {
+        "type": "object", "required": ["warning","no_warning","tested","brier","binary_brier"],
+        "properties": {
+          "warning": {"$ref": "#/components/schemas/ForecastOutcomes"},
+          "no_warning": {"$ref": "#/components/schemas/ForecastOutcomes"},
+          "tested": {"type": "integer", "minimum": 0, "description": "Decisions with earlier outcomes of the same class"},
+          "brier": {"type": ["number","null"], "minimum": 0, "maximum": 1, "description": "Mean squared error of the earlier estimates"},
+          "binary_brier": {"type": ["number","null"], "minimum": 0, "maximum": 1, "description": "Binary decision error over the same windows"}
         }
       },
       "ForecastScore": {

@@ -22,7 +22,7 @@ The [shared example](v0.2.md#shared-subscription-example) at 35% remaining with 
 | Recent | 5 | After 7 hours | 0% |
 | 1.5 times recent | 7.5 | After 4 hours 40 minutes | 0% |
 
-`confidence: single_window` describes limited evidence. No calibrated probability is available. Each projection reports one `support_windows` together with its actual `observations` and `span_seconds`. The meter’s `independent_windows` includes incomplete or unscored windows and only describes observed history. Display values and rate comparisons use six decimal places so equal displayed rates do not trigger a warning. Deadlines and unused capacity use the unrounded rate.
+`confidence: single_window` describes limited evidence. The rolling projection has no calibrated probability. Historical calibration applies only to the early decision at the third observation. Each projection reports one `support_windows` together with its actual `observations` and `span_seconds`. The meter’s `independent_windows` includes incomplete or unscored windows and only describes observed history. Display values and rate comparisons use six decimal places so equal displayed rates do not trigger a warning. Deadlines and unused capacity use the unrounded rate.
 
 A null projection carries one `withheld` reason.
 
