@@ -183,10 +183,10 @@ struct View<'a> {
     usage: Usage,
 }
 
-struct Lifetime {
+pub(super) struct Lifetime {
     scanned: u64,
-    invalid: i64,
-    ambiguous: i64,
+    pub(super) invalid: i64,
+    pub(super) ambiguous: i64,
     repeats: i64,
     baselines: i64,
     last_import: i64,
@@ -437,7 +437,15 @@ impl Usage {
 }
 
 impl Lifetime {
-    async fn load(tx: &mut sqlx::AnyConnection, scope: &str) -> Result<Self> {
+    pub(super) fn coverage(&self, conflicts: u64, excluded_undated: bool) -> &'static str {
+        if conflicts > 0 || self.invalid > 0 || self.ambiguous > 0 || excluded_undated {
+            "partial"
+        } else {
+            "selected_inputs"
+        }
+    }
+
+    pub(super) async fn load(tx: &mut sqlx::AnyConnection, scope: &str) -> Result<Self> {
         let (scanned,invalid,ambiguous,repeats,baselines,last_import):(i64,i64,i64,i64,i64,i64)=sqlx::query_as(
             "SELECT CAST(COALESCE(SUM(scanned),0) AS BIGINT),CAST(COALESCE(SUM(invalid),0) AS BIGINT),
             CAST(COALESCE(SUM(ambiguous),0) AS BIGINT),CAST(COALESCE(SUM(repeats),0) AS BIGINT),
@@ -680,6 +688,7 @@ impl View<'_> {
             sample,
             ..
         } = self.usage;
+        let coverage = lifetime.coverage(conflicts, bounded && unknown_time > 0);
         let Lifetime {
             scanned,
             invalid,
@@ -727,7 +736,7 @@ impl View<'_> {
                     },
                     "lifetime_reconciliation":reasons,
                     "provenance":"derived_from_observations",
-                    "coverage":if conflicts>0||invalid>0||ambiguous>0||bounded&&unknown_time>0{"partial"}else{"selected_inputs"},
+                    "coverage":coverage,
                 });
                 if let Some(comparison) = comparison {
                     report["financial"] = comparison;

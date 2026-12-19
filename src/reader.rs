@@ -82,6 +82,15 @@ pub(crate) struct Cursor {
     recover_after: Option<(i64, u32)>,
     pub(crate) context: Context,
 }
+
+impl Cursor {
+    /// Database snapshots have no durable file position. For JSONL, include
+    /// lifetime row counts so that a matching tail cannot hide a rotation.
+    pub(crate) fn history_boundary(&self, scanned: i64) -> Option<(u64, &Key, i64)> {
+        (self.device != 0 || self.inode != 0).then_some((self.offset, &self.guard, scanned))
+    }
+}
+
 /// Native OTLP can own live token credit while file diagnostics stay active.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FileRole {

@@ -12,6 +12,8 @@ use tempfile::tempdir;
 mod codex;
 #[path = "history/opencode.rs"]
 mod opencode;
+#[path = "history/recheck.rs"]
+mod recheck;
 
 fn daily_statement(root: &Path, account: &str, scope: &str) {
     private(
@@ -1631,8 +1633,13 @@ async fn verification_requires_the_winning_revision_and_unresolved_conflicts() {
             1
         );
         db.close().await.unwrap();
-        for args in [&["verify"][..], &["backup", "--to", "saved"]] {
+        for args in [
+            &["verify"][..],
+            &["backup", "--to", "saved"],
+            &["recheck-history", "--claude-root", "PRIVATE"],
+        ] {
             assert!(!command(root, &[], args).status.success());
+            assert!(!root.join("saved").exists());
         }
     }
 }

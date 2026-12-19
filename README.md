@@ -17,6 +17,8 @@ Check the version and compare the [expected demo totals](examples/README.md#try-
 
 **Upgrading an existing installation?** [Rehearse a checkpoint upgrade and rollback](examples/systemd/README.md#rehearse-an-upgrade-and-rollback) first. Historical stores require a separate [schema and protocol upgrade](docs/history.md#upgrading-history). Back up each ledger before changing it. See the [changes since RC1](CHANGELOG.md) and [published build checks](docs/qualification.md#private-v020-rc2-release).
 
+The RC3 source build can [compare a verified ledger with a fresh import](docs/history.md#compare-a-fresh-import) before you switch. An older ledger can pass verification even when its reader skipped usage.
+
 ## Choose what to collect
 
 | Goal | First step |

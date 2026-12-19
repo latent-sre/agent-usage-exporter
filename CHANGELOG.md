@@ -4,6 +4,7 @@
 
 ### Changes since v0.2 RC2
 
+- [`recheck-history`](docs/history.md#compare-a-fresh-import) compares the stored scope with a fresh replay and reports which events and sources differ. Eligible local replays can be saved for review in a separate directory. Backup and restore also reject destinations inside the source ledger.
 - [Codex counters](docs/history.md#rechecking-older-codex-ranges) retain evidence across gaps in both totals and component readings. Check older ledgers before trusting their totals. The [forecast reader](docs/forecast.md) requires named fields. Large [daily reports](docs/history.md#local-replay) enforce the group limit as each new group is introduced.
 - [Codex thread spawns](docs/metrics.md#first-codex-response) can include a copy of the parent session header. The reader checks the parent and the child’s starting position before assigning usage. It discards inherited context and keeps the child’s own model, quota and token increments. Unsupported relationships remain excluded.
 - [Claude history](docs/history.md) counts matching fragments of one request and message once. The latest fragment sets the day. Earlier times still matter when a statement boundary or rate change falls between fragments. Quantity disagreements remain excluded until corrected.

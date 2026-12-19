@@ -847,6 +847,16 @@ fn closed_output_reports_whether_the_change_committed() {
         || serde_json::from_slice::<serde_json::Value>(&run(root, &["explain"]).stdout).unwrap();
     let before = view();
     assert_eq!(before["total"]["tokens"], 80);
+    let comparison = closed_output(root, &["recheck-history", "--claude", "source"]);
+    let saved = closed_output(
+        root,
+        &["recheck-history", "--claude", "source", "--to", "replayed"],
+    );
+    assert!(
+        run(root, &["verify", "--history-dir", "replayed"])
+            .status
+            .success()
+    );
     let id = before["sample"][0]["event"].as_str().unwrap();
     let proposal = [
         "correct",
@@ -868,6 +878,8 @@ fn closed_output_reports_whether_the_change_committed() {
     assert!(!run(root, &applied).status.success());
     for (out, committed) in [
         (result, true),
+        (comparison, false),
+        (saved, true),
         (correction, true),
         (preview, false),
         (closed_output(root, &["verify"]), false),

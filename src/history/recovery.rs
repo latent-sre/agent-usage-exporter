@@ -6,8 +6,11 @@ use super::{
 };
 use crate::tokens::Span;
 use sqlx::{Any, Connection, Transaction};
-use std::{fs::File, os::unix::fs::OpenOptionsExt};
+use std::{fs::File, os::unix::fs::OpenOptionsExt, path::Path};
 use store::Store;
+
+mod recheck;
+pub use recheck::Recheck;
 
 #[derive(Default, Serialize, PartialEq)]
 pub(super) struct Manifest {
@@ -95,6 +98,7 @@ pub(super) async fn verify(store: &mut Store, shared: bool) -> Result<Manifest> 
 
 #[derive(Debug)]
 struct CounterConflict;
+const OVERLAP: &str = "History verification found overlapping Codex counters. Preserve this ledger and compare a separate import before using the totals.";
 
 impl std::fmt::Display for CounterConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -295,6 +299,17 @@ type Projection = (
 );
 
 async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<Manifest> {
+    inspect_manifest(tx, scope, secret, |_| {}).await
+}
+
+// Rechecks also need each authenticated attribution, including on disputed
+// events. Inspect it here instead of decoding every projection a second time.
+async fn inspect_manifest(
+    tx: &mut AnyConnection,
+    scope: &str,
+    secret: &Key,
+    mut inspect: impl FnMut(&Fact),
+) -> Result<Manifest> {
     let mut result = Manifest::default();
     let mut checksum = blake3::Hasher::new_keyed(secret);
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM aue_scopes WHERE scope=$1")
@@ -336,6 +351,7 @@ async fn manifest(tx: &mut AnyConnection, scope: &str, secret: &Key) -> Result<M
                 result.deletions += 1;
                 continue;
             }
+            inspect(&fact);
             if conflict != 0 {
                 result.conflicts += 1;
                 continue;
@@ -375,7 +391,7 @@ impl Storage {
         let shared = self.postgres_file.is_some() && !self.hybrid;
         let manifest = verify(&mut store, shared).await.map_err(|error| {
             if error.is::<CounterConflict>() {
-                "History verification found overlapping Codex counters. Preserve this ledger and compare a separate import before using the totals."
+                OVERLAP
             } else {
                 FAILED
             }
@@ -400,6 +416,30 @@ impl Backup {
         }
         let mut source = self.storage.connect(false, false).await?;
         let expected = verify(&mut source, false).await?;
+        // A full backup may contain other profiles that need the default key.
+        let key = self.storage.history_dir.join("local.key");
+        let local_key = key.try_exists()?.then_some(key.as_path());
+        self.copy(&mut source, &expected, local_key).await?;
+        crate::cli::receipt(true, serde_json::to_string(&expected)?)?;
+        Ok(())
+    }
+
+    async fn copy(
+        self,
+        source: &mut Store,
+        expected: &Manifest,
+        local_key: Option<&Path>,
+    ) -> Result<()> {
+        // Creating a child, even an empty one, would make the original fail
+        // the dedicated-directory check on its next open.
+        let parent = self
+            .to
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if parent.canonicalize()? == self.storage.history_dir.canonicalize()? {
+            return Err("nested history".into());
+        }
         let lock = crate::state::private_directory(&self.to)?;
         if std::fs::read_dir(&self.to)?.next().is_some() {
             return Err("destination not empty".into());
@@ -415,14 +455,13 @@ impl Backup {
             .execute(&mut source.db)
             .await?;
         file.sync_all()?;
-        let key = self.storage.history_dir.join("local.key");
-        if key.try_exists()? {
+        if let Some(key) = local_key {
             let mut dest = File::options()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(self.to.join("local.key"))?;
-            std::io::copy(&mut reader::open(&key)?, &mut dest)?;
+            std::io::copy(&mut reader::open(key)?, &mut dest)?;
             dest.sync_all()?;
         }
         lock.sync_all()?;
@@ -432,10 +471,9 @@ impl Backup {
             ..self.storage
         };
         let mut scratch = storage.connect(false, false).await?;
-        if verify(&mut scratch, false).await? != expected {
+        if &verify(&mut scratch, false).await? != expected {
             return Err("backup mismatch".into());
         }
-        crate::cli::receipt(true, serde_json::to_string(&expected)?)?;
         Ok(())
     }
 }
