@@ -1,5 +1,6 @@
-"""Prepare a private tag build. Signing starts at v0.3.0-rc.1."""
+"""Prepare one verified tag build. Public staging and announcement are separate owner actions."""
 import argparse
+from enum import Enum
 import hashlib
 import io
 import json
@@ -31,6 +32,28 @@ def require(condition, reason):
         raise ValueError(reason)
 
 
+class Channel(Enum):
+    PRIVATE = "private"
+    PUBLIC = "public"
+
+    @property
+    def registry(self):
+        # Visibility applies to an entire GHCR package, including older tags.
+        return REGISTRY + "-public" if self is Channel.PUBLIC else REGISTRY
+
+
+def channel_for(public_tag):
+    if public_tag is None:
+        return Channel.PRIVATE
+    require(public_tag == TAG, f"confirm the exact public tag {TAG}")
+    return Channel.PUBLIC
+
+
+def check_reporting():
+    require(repo("/private-vulnerability-reporting").get("enabled") is True,
+            "verify private vulnerability reporting before public distribution")
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -54,7 +77,8 @@ def check_recovery_diff(revision, head):
             "expected full commit IDs")
     output("git", "merge-base", "--is-ancestor", revision, head)
     paths = output("git", "diff", "--no-renames", "--name-only", "-z", revision, head, "--")
-    allowed = {b".github/workflows/private-release.yml", b"packaging/prerelease.py",
+    allowed = {b".github/workflows/private-release.yml", b".github/workflows/release.yml",
+               b"packaging/prerelease.py",
                b"packaging/test_prerelease.py", b"docs/release.md"}
     require(set(paths.split(b"\0")) - {b""} <= allowed, "changes outside release automation")
 
@@ -66,11 +90,9 @@ def requires_signature():
     return match[1] == "3"
 
 
-def check_source(revision, run, *, current_main=None):
+def check_source(revision, run, *, current_main=None, channel=Channel.PRIVATE):
     requires_signature()
-    project = repo()
-    require(project["full_name"] == REPO and project["visibility"] == "private",
-            "private repository required")
+    check_repository(channel)
     require(repo("/commits/main")["sha"] == (current_main or revision)
             and repo(f"/commits/tags/{TAG}")["sha"] == revision, "unexpected tag or main commit")
     require(run["event"] == "push" and run["head_branch"] == TAG
@@ -149,7 +171,7 @@ def image_index(layout, revision):
     return f"sha256:{digest}"
 
 
-def assemble(builds, out, revision, run):
+def assemble(builds, out, revision, run, *, channel=Channel.PRIVATE):
     assets = out / "assets"
     assets.mkdir()
     layout = out / "oci"
@@ -162,7 +184,7 @@ def assemble(builds, out, revision, run):
         subprocess.run(["skopeo", "copy", "--format", "oci", f"docker-archive:{assets / image}",
                         f"oci:{layout}:{arch}"], check=True)
     digest = image_index(layout, revision)
-    (assets / "IMAGE").write_text(f"{REGISTRY}@{digest}\n")
+    (assets / "IMAGE").write_text(f"{channel.registry}@{digest}\n")
     (assets / "REVISION").write_text(revision + "\n")
     (assets / "VERSION").write_text(VERSION + "\n")
     files = sorted(assets.iterdir())
@@ -203,7 +225,7 @@ def check_dispatch(env, revision):
             and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
             and env.get("GITHUB_REF") == "refs/heads/main"
             and env.get("GITHUB_ACTOR") == owner and env.get("GITHUB_TRIGGERING_ACTOR") == owner,
-            "only an owner dispatch on main can promote a private unsigned candidate")
+            "only an owner dispatch on main can promote an unsigned candidate")
 
 
 def check_anonymous_pull():
@@ -220,16 +242,21 @@ def check_anonymous_pull():
                 "could not verify GHCR access restrictions")
 
 
-def actions_package_exists():
+def registry_tags(registry):
     # A repository installation token cannot enumerate the owner's /user/packages.
-    # Use the authenticated registry and require an explicit absence on first push.
-    check_anonymous_pull()
-    result = subprocess.run(["skopeo", "list-tags", f"docker://{REGISTRY}"], capture_output=True)
+    # Require an explicit absence on first push. Access errors are inconclusive.
+    result = subprocess.run(["skopeo", "list-tags", f"docker://{registry}"], capture_output=True)
     if result.returncode:
         require(b"name unknown" in result.stderr.lower(), "cannot determine existing GHCR tags")
-        return False
-    require(isinstance(json.loads(result.stdout)["Tags"], list), "invalid tag list")
-    return True
+        return None
+    tags = json.loads(result.stdout)["Tags"]
+    require(isinstance(tags, list), "invalid tag list")
+    return tags
+
+
+def actions_package_exists():
+    check_anonymous_pull()
+    return registry_tags(REGISTRY) is not None
 
 
 def package_exists():
@@ -256,17 +283,24 @@ def check_release(assets, draft):
     require(remote == local, "release asset digest mismatch")
 
 
-def check_registry():
-    remote = f"docker://{REGISTRY}"
-    existing = package_exists()
+def check_registry(channel=Channel.PRIVATE):
+    remote = f"docker://{channel.registry}"
+    if channel is Channel.PUBLIC:
+        tags = registry_tags(channel.registry)
+        if tags is not None:
+            require(VERSION not in tags, "refusing to overwrite an existing image tag")
+            # Only bootstrap an absent package. Never add to a private package
+            # and then ask the owner to expose unrelated old images.
+            public = json.loads(output("skopeo", "list-tags", "--no-creds", remote))
+            require(isinstance(public["Tags"], list), "expected a public package")
+    elif package_exists():
+        require(VERSION not in json.loads(output("skopeo", "list-tags", remote))["Tags"],
+                "refusing to overwrite an existing image tag")
     # A first push has no remote tag list to check. Catch a missing login
     # before staging a draft. Only the push can establish write access.
     login = subprocess.run(["skopeo", "login", "--get-login", REGISTRY.split("/")[0]],
                            capture_output=True)
     require(login.returncode == 0 and login.stdout.strip(), "GHCR login required before publication")
-    if existing:
-        require(VERSION not in json.loads(output("skopeo", "list-tags", remote))["Tags"],
-                "refusing to overwrite an existing image tag")
 
 
 def release_notes():
@@ -280,9 +314,9 @@ def release_notes():
     return notes
 
 
-def publish(out, digest):
-    check_registry()
-    remote = f"docker://{REGISTRY}"
+def publish(out, digest, *, channel=Channel.PRIVATE):
+    check_registry(channel)
+    remote = f"docker://{channel.registry}"
     # Stage as a draft first. A failed push must never announce a release.
     release = ["gh", "release"]
     project = ["--repo", f"github.com/{REPO}"]
@@ -291,52 +325,86 @@ def publish(out, digest):
                     "--title", TAG, "--notes-file", "-", *sorted((out / "assets").iterdir())],
                    input=notes.encode(), check=True)
     check_release(out / "assets", draft=True)
+    if channel is Channel.PUBLIC:
+        check_repository(channel)
+        check_reporting()
     subprocess.run(["skopeo", "copy", "--all", "--preserve-digests",
                     f"oci:{out / 'oci'}", f"{remote}:{VERSION}"], check=True)
+    if channel is Channel.PUBLIC:
+        verify_image(channel, digest)
+        print("Public candidate staged. Verify package visibility before finishing the draft.")
+        return
     finish_draft(out / "assets", digest)
 
 
-def finish_draft(assets, digest):
-    check_release(assets, draft=True)
-    require(package_exists() and repo()["visibility"] == "private", "recheck visibility")
-    raw = output("skopeo", "inspect", "--raw", f"docker://{REGISTRY}:{VERSION}")
+def check_repository(channel):
+    project = repo()
+    require(project["full_name"] == REPO and project["visibility"] == channel.value,
+            f"{channel.value} repository required")
+
+
+def verify_image(channel, digest, *, anonymous=False):
+    options = ["--no-creds"] if anonymous else []
+    raw = output("skopeo", "inspect", "--raw", *options, f"docker://{channel.registry}:{VERSION}")
     require(f"sha256:{sha(raw)}" == digest, "registry digest mismatch")
+
+
+def finish_draft(assets, digest, *, channel=Channel.PRIVATE):
+    check_release(assets, draft=True)
+    if channel is Channel.PUBLIC:
+        check_repository(channel)
+        check_reporting()
+        verify_image(channel, digest, anonymous=True)
+    else:
+        require(package_exists() and repo()["visibility"] == "private", "recheck visibility")
+        verify_image(channel, digest)
     subprocess.run(["gh", "release", "edit", TAG, "--repo", f"github.com/{REPO}",
                     "--draft=false", "--prerelease", "--latest=false"], check=True)
     check_release(assets, draft=False)
 
 
 def main():
-    operations = {"--publish", "--finish-draft", "--check-registry"}
-    if os.environ.get("GITHUB_ACTIONS") == "true" and operations.intersection(sys.argv):
-        check_dispatch(os.environ, output("git", "rev-parse", "HEAD").decode().strip())
-    if sys.argv[1:] == ["--check-registry"]:
-        require(repo()["visibility"] == "private", "private repository required")
-        check_registry()
-        print("Registry preflight passed. No write attempted.")
-        return
     signed = requires_signature()
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--public-tag", help="explicit public candidate tag including the v prefix")
+    if "--check-registry" in sys.argv[1:]:
+        parser.add_argument("--check-registry", action="store_true", required=True)
+        channel = channel_for(parser.parse_args().public_tag)
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            check_dispatch(os.environ, output("git", "rev-parse", "HEAD").decode().strip())
+        check_repository(channel)
+        if channel is Channel.PUBLIC:
+            check_reporting()
+        check_registry(channel)
+        print("Registry preflight passed. No write attempted.")
+        return
     parser.add_argument("run", type=int, help="successful tag workflow run ID")
     parser.add_argument("directory", type=Path, help="new private directory outside the repository")
     if signed:
         parser.add_argument("--key", type=Path, required=True)
         parser.add_argument("--signers", type=Path, required=True)
     operation = parser.add_mutually_exclusive_group()
-    operation.add_argument("--publish", action="store_true", help="write GHCR and GitHub prerelease")
+    operation.add_argument("--publish", action="store_true", help="publish a private candidate")
+    operation.add_argument("--stage", action="store_true", help="upload public image and draft only")
     if not signed:
         operation.add_argument("--finish-draft", action="store_true",
-                               help="publish an exact existing private draft and verify its uploaded image")
+                               help="verify an existing draft and uploaded image before announcement")
     args = parser.parse_args()
+    channel = channel_for(args.public_tag)
+    recovery = not signed and args.finish_draft
+    writing = args.publish or args.stage or recovery
+    require(not args.stage or channel is Channel.PUBLIC, "staging requires --public-tag")
+    require(not args.publish or channel is Channel.PRIVATE, "public candidates require --stage first")
     os.umask(0o077)
     require(not output("git", "status", "--porcelain"), "clean checkout required")
     if signed:
         require(args.key.is_file() and args.signers.is_file(), "signing key and trusted signers required")
     head = output("git", "rev-parse", "HEAD").decode().strip()
+    if writing and (channel is Channel.PUBLIC or os.environ.get("GITHUB_ACTIONS") == "true"):
+        check_dispatch(os.environ, head)
     run = repo(f"/actions/runs/{args.run}")
-    recovery = not signed and args.finish_draft
     revision = run["head_sha"] if recovery else head
-    check_source(revision, run, current_main=head)
+    check_source(revision, run, current_main=head, channel=channel)
     if recovery:
         check_recovery_diff(revision, head)
     artifacts = repo(f"/actions/runs/{args.run}/artifacts")["artifacts"]
@@ -348,19 +416,21 @@ def main():
         for arch in ARCHES:
             (builds / arch).mkdir()
             fetch(builds / arch, arch, revision, artifacts)
-        digest = assemble(builds, out, revision, run)
+        digest = assemble(builds, out, revision, run, channel=channel)
     assets = out / "assets"
     verify_inventory(assets, (assets / "SHA256SUMS").read_bytes())
     if signed:
         sign(assets, args.key, args.signers)
-    if args.publish or recovery:
+    if writing:
         latest = repo(f"/actions/runs/{args.run}")
-        check_source(revision, latest, current_main=head)
+        check_source(revision, latest, current_main=head, channel=channel)
         require(latest["run_attempt"] == run["run_attempt"], "workflow ran again during preparation")
+        if channel is Channel.PUBLIC:
+            check_reporting()
         if recovery:
-            finish_draft(assets, digest)
+            finish_draft(assets, digest, channel=channel)
         else:
-            publish(out, digest)
+            publish(out, digest, channel=channel)
     else:
         status = "signed" if signed else "unsigned"
         print(f"Verified checksums for {status} candidate. No release or registry writes.")
