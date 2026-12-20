@@ -435,6 +435,35 @@ nano_usd={input_inclusive=1,output_inclusive=2}
         assert "crossing" not in content.lower()
 
 
+def verify_sessions(page, binary, root):
+    directory = root / "sessions"
+    for version, elapsed, api in [("2.1.90", 1000, 200), ("2.1.90", 41000, 2200),
+                                  ("2.1.346", 50000, 3000), ("2.1.346", 80000, 4000)]:
+        row = dict(session_id="PRIVATE", version=version, model=dict(id="demo"),
+                   cost=dict(total_duration_ms=elapsed, total_api_duration_ms=api),
+                   context_window=dict(context_window_size=100000, total_input_tokens=65000))
+        subprocess.run([binary, "claude-session", "--directory", directory, "--workload", "coding"],
+                       input=json.dumps(row).encode(), check=True)
+    cli = json.loads(subprocess.check_output([binary, "sessions", "--directory", directory]))
+    with opened(page, binary, root, ["serve", "--claude-session-dir", "sessions",
+                                     "--scrape-token-file", "auth"]):
+        endpoint = page.url + "api/v1/sessions"
+        assert page.request.get(endpoint).status == 401
+        headers = {"Authorization": "Bearer " + (root / "auth").read_text()}
+        assert page.request.get(endpoint + "?path=PRIVATE", headers=headers).status == 400
+        report = page.request.get(endpoint, headers=headers).json()
+        assert report["comparisons"] == cli["comparisons"] and "PRIVATE" not in json.dumps(report)
+        page.get_by_role("button", name="Sessions", exact=True).click()
+        rows = page.get_by_role("table", name="Workloads by CLI version").locator("tbody tr")
+        rows.first.wait_for(timeout=5000)
+        assert rows.count() == 2
+        assert rows.first.locator("td").all_text_contents() == [
+            "coding", "demo", "2.1.90", "1", "40,000", "1", "2,000", "1", "65,000 / 100,000"]
+        assert rows.last.locator("td").all_text_contents()[2:7] == ["2.1.346", "1", "30,000", "1", "1,000"]
+        assert "Excluded intervals · 1" in page.locator("#content").text_content()
+        assert "PRIVATE" not in page.locator("#content").text_content()
+
+
 def verify_forecasts(page, binary, root):
     trend = root / "trend"
     trend.mkdir(mode=0o700)
@@ -524,6 +553,7 @@ if __name__ == "__main__":
         checks = Path(tmp) / "comparison"
         checks.mkdir(mode=0o700)
         verify_statements(tab, executable, checks)
+        verify_sessions(tab, executable, checks)
         verify_forecasts(tab, executable, checks)
         browser.close()
         assert not errors, errors

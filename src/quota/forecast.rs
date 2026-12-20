@@ -751,45 +751,7 @@ pub fn report(directory: &Path, as_of: u64, ttl: u64) -> Result<Value> {
 
 /// Serve derived values only on the explicitly authenticated live listener.
 pub fn route(app: axum::Router, dir: PathBuf, auth: access::Bearer, ttl: u64) -> axum::Router {
-    use axum::{
-        http::{HeaderMap, StatusCode, Uri},
-        routing::get,
-    };
-    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-    app.route(
-        "/api/v1/forecast",
-        get(move |headers: HeaderMap, uri: Uri| {
-            let slots = slots.clone();
-            let dir = dir.clone();
-            async move {
-                if !auth.accepts(
-                    headers
-                        .get("authorization")
-                        .map(axum::http::HeaderValue::as_bytes),
-                ) {
-                    return Err(StatusCode::UNAUTHORIZED);
-                }
-                if uri.query().is_some() {
-                    return Err(StatusCode::BAD_REQUEST);
-                }
-                let permit = slots
-                    .try_acquire_owned()
-                    .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-                let data = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    report(&dir, now(), ttl)
-                })
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-                Ok((
-                    [
-                        ("content-type", "application/json"),
-                        ("cache-control", "no-store"),
-                    ],
-                    data.to_string(),
-                ))
-            }
-        }),
-    )
+    crate::dashboard::private_json(app, "/api/v1/forecast", auth, move || {
+        report(&dir, now(), ttl)
+    })
 }

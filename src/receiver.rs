@@ -48,7 +48,13 @@ enum Outcome {
     Invalid,
 }
 
-fn advance(streams: &mut HashMap<Key, Interval>, id: Key, next: Interval, started: u64) -> Outcome {
+fn advance(
+    streams: &mut HashMap<Key, Interval>,
+    id: Key,
+    next: Interval,
+    started: u64,
+    kind: &Kind,
+) -> Outcome {
     // A zero-duration cumulative point supplies a baseline after an unknown start.
     let reset = next.temporality == Temp::Cumulative && next.start == next.end;
     if next.start == 0
@@ -89,7 +95,12 @@ fn advance(streams: &mut HashMap<Key, Interval>, id: Key, next: Interval, starte
     };
     // Bound individual credits, not long-lived cumulative totals. A rejected
     // jump must not replace the baseline for the next valid observation.
-    if delta > u64::from(u32::MAX) {
+    let limit = match kind {
+        // Activity is tracked in nanoseconds until the final conversion to seconds.
+        Kind::Active(_) => crate::metrics::MAX_EXACT_COUNT,
+        _ => u64::from(u32::MAX),
+    };
+    if delta > limit {
         return Outcome::Invalid;
     }
     let gap = previous.is_some_and(|p| next.start > p.end);
@@ -109,6 +120,7 @@ struct Inner {
     duplicates: Counter<u64>,
     older: Counter<u64>,
     gaps: Counter<u64>,
+    active: Counter<f64>,
     subtotals: Counter<u64>,
     requests: Counter<u64>,
     permits: Semaphore,
@@ -138,6 +150,10 @@ impl Receiver {
             gaps: meter
                 .u64_counter("ai_otlp_interval_gaps")
                 .with_unit("{gap}")
+                .build(),
+            active: meter
+                .f64_counter("ai_active_time_seconds")
+                .with_unit("s")
                 .build(),
             subtotals: meter
                 .u64_counter("ai_included_tokens")
@@ -169,9 +185,17 @@ impl Receiver {
             return Outcome::Invalid;
         };
         let end = interval.end;
-        let result = advance(&mut streams, id, interval, self.0.started);
+        let result = advance(&mut streams, id, interval, self.0.started, &kind);
         if let Outcome::Credit { value, .. } = result {
-            if let Kind::Subtotal(name) = kind {
+            if let Kind::Active(name) = kind {
+                self.0.active.add(
+                    std::time::Duration::from_nanos(value).as_secs_f64(),
+                    &[
+                        KeyValue::new("agent", agent.name()),
+                        KeyValue::new("type", name),
+                    ],
+                );
+            } else if let Kind::Subtotal(name) = kind {
                 self.0.subtotals.add(
                     value,
                     &[
@@ -199,6 +223,29 @@ impl Receiver {
         }
         result
     }
+    fn health(
+        &self,
+        token_credit: bool,
+        activity_credit: bool,
+        invalid: u64,
+        invalid_activity: u64,
+    ) {
+        // A partial batch can prove support while failing its latest check.
+        let agent = self.0.mapping.agent();
+        for (feature, credited, errors) in [
+            ("tokens", token_credit, invalid - invalid_activity),
+            ("native_otlp", token_credit || activity_credit, invalid),
+            ("active_time", activity_credit, invalid_activity),
+        ] {
+            if credited {
+                self.0.metrics.supported(agent, feature);
+            }
+            if credited || errors > 0 {
+                self.0.metrics.feature(agent, feature, errors == 0);
+            }
+        }
+    }
+
     fn accept(&self, batch: Batch, transport: Transport) -> Ack {
         let labels = [KeyValue::new("transport", transport.name())];
         self.0.requests.add(1, &labels);
@@ -206,7 +253,9 @@ impl Receiver {
         let mut unmapped = 0;
         let mut invalid = 0;
         let mapper = self.0.mapping;
-        let mut credited = false;
+        let mut token_credit = false;
+        let mut activity_credit = false;
+        let mut invalid_activity = 0;
         for m in batch
             .resource_metrics
             .into_iter()
@@ -219,13 +268,19 @@ impl Receiver {
                 unmapped += n;
                 continue;
             }
+            let activity = m.name == crate::mapping::ACTIVE_TIME;
+            let before = invalid;
             if received > 512 {
+                if activity {
+                    invalid_activity += n;
+                }
                 invalid += n;
                 continue;
             }
             let mut process = |p| match self.point(p) {
                 Outcome::Credit { gap, .. } => {
-                    credited = true;
+                    activity_credit |= activity;
+                    token_credit |= !activity;
                     if gap {
                         self.0.gaps.add(1, &labels);
                     }
@@ -258,17 +313,11 @@ impl Receiver {
                 }
                 _ => invalid += n,
             }
-        }
-        // A partial batch can prove support while failing its latest check.
-        if credited || invalid > 0 {
-            let agent = mapper.agent();
-            for feature in ["tokens", "native_otlp"] {
-                if credited {
-                    self.0.metrics.supported(agent, feature);
-                }
-                self.0.metrics.feature(agent, feature, invalid == 0);
+            if activity {
+                invalid_activity += invalid - before;
             }
         }
+        self.health(token_credit, activity_credit, invalid, invalid_activity);
         let rejected = invalid + unmapped;
         self.0
             .received

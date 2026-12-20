@@ -10,6 +10,7 @@ struct Reader {
     tokens_up: Option<bool>,
     native_up: Option<bool>,
     quota_up: Option<bool>,
+    context_up: Option<bool>,
     #[serde(skip)]
     checks: Checks,
     parse_errors: Option<u64>,
@@ -17,6 +18,8 @@ struct Reader {
     exclusions: BTreeMap<String, u64>,
     sessions_started: Option<u64>,
     turns_completed: Option<u64>,
+    active_user_seconds: Option<f64>,
+    active_cli_seconds: Option<f64>,
     versions: Vec<String>,
     last_success: Option<u64>,
     last_event: Option<u64>,
@@ -52,7 +55,9 @@ impl Reader {
         if self.checks.native_enabled == Some(true) {
             return self.native_up.is_none();
         }
-        self.up.is_none() && !(self.checks.tokens_enabled == Some(false) && self.quota_up.is_some())
+        self.up.is_none()
+            && !(self.checks.tokens_enabled == Some(false)
+                && (self.quota_up.is_some() || self.context_up.is_some()))
     }
 }
 
@@ -251,6 +256,7 @@ impl<'a> Snapshot<'a> {
                     ("ai_collector_feature_up", Some("native_otlp")) => {
                         reader.checks.transport_up = status;
                     }
+                    ("ai_collector_feature_up", Some("context")) => reader.context_up = status,
                     ("ai_collector_feature_up", Some("quota")) => reader.quota_up = status,
                     _ => {}
                 }
@@ -262,6 +268,14 @@ impl<'a> Snapshot<'a> {
             "ai_turns_total" => {
                 self.readers.entry(agent).or_default().turns_completed =
                     Some(crate::metrics::exact_count(n)?);
+            }
+            "ai_active_time_seconds_total" => {
+                let reader = self.readers.entry(agent).or_default();
+                match label("type")? {
+                    "user" => reader.active_user_seconds = Some(n),
+                    "cli" => reader.active_cli_seconds = Some(n),
+                    _ => return None,
+                }
             }
             "ai_agent_build_info" if is_up(n) => {
                 self.readers
@@ -354,6 +368,7 @@ impl<'a> Snapshot<'a> {
                 reader.tokens_up,
                 reader.native_up,
                 reader.quota_up,
+                reader.context_up,
             ]
             .contains(&Some(false));
         }

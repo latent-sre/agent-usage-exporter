@@ -26,6 +26,7 @@ mod quota;
 mod reader;
 mod receiver;
 mod service;
+mod sessions;
 mod state;
 mod tokens;
 mod watch;
@@ -56,6 +57,10 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Capture one Claude Code status line from stdin in private session storage.
+    ClaudeSession(sessions::Capture),
+    /// Compare session samples by workload, model and CLI version.
+    Sessions(sessions::Report),
     /// Exercise a synthetic month with two offline replicas. Requires no provider login.
     Demo {
         /// Keep the fixture, report store and live configuration in an empty private directory.
@@ -264,6 +269,8 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
             observed_at,
         } => capture::<quota::opencode::Snapshot>(&directory, Some(&observed_at))
             .map_err(|_| "Check Go input, observation time and private directory. Valid meters may have updated."),
+        Command::ClaudeSession(args) => finish(args.run(), "Check status line fields, session ordering and dedicated private storage (4 MiB maximum)."),
+        Command::Sessions(args) => finish(args.run(), "Check the private session recording and its format."),
         Command::ConfigSchema => config::schema(),
         Command::Doctor { config } => config::load(&config)?.doctor().await,
         Command::Serve(args) => {

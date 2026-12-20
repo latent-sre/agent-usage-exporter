@@ -34,6 +34,7 @@ pub struct Observer(Arc<Signals>);
 
 #[derive(Default)]
 struct Signals {
+    contexts: Option<crate::sessions::Published>,
     metrics: OnceLock<Weak<Metrics>>,
     stopping: OnceLock<Shutdown>,
 }
@@ -44,6 +45,13 @@ struct Shutdown {
 }
 
 impl Observer {
+    pub fn new(contexts: Option<crate::sessions::Published>) -> Self {
+        Self(Arc::new(Signals {
+            contexts,
+            ..Default::default()
+        }))
+    }
+
     pub fn attach(&self, metrics: &Arc<Metrics>) {
         self.0.metrics.get_or_init(|| Arc::downgrade(metrics));
     }
@@ -378,7 +386,17 @@ impl Request<'_> {
 
 impl PushMetricExporter for Sink {
     async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
-        let batch = Batch::from(metrics);
+        let mut batch = Batch::from(metrics);
+        // The service has one instrumentation scope. Attach the complete
+        // context set before sizing the snapshot or reserving queue capacity.
+        if let Some(contexts) = &self.queue.observer.0.contexts
+            && let Some(scope) = batch
+                .resource_metrics
+                .first_mut()
+                .and_then(|r| r.scope_metrics.first_mut())
+        {
+            contexts.append(&mut scope.metrics);
+        }
         let points = batch
             .resource_metrics
             .iter()

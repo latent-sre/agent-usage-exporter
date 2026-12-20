@@ -286,6 +286,8 @@ Use native metrics or sanitized execution evidence. Separate one logical model r
 
 ### Context and sessions
 
+The source build implements [Claude Code context gauges and native active time](sessions.md). The examples below also include planned signals. The four implemented gauges use `agent="claude"` and bounded `model`. They share the busiest fresh full window. The sampled session clock is available through the private report, separate from the proposed finished-session histogram.
+
 Use supported status snapshots and lifecycle events. For concurrent sessions group by agent and model, select the session with the highest verified utilization and use its values for all four context gauges. Mark the panel as the busiest context. Use a consistent window definition and expire snapshots together. Keep the model's published maximum separate from the effective context available to a session.
 
 | Example | Kind | Meaning |
@@ -301,7 +303,7 @@ Use supported status snapshots and lifecycle events. For concurrent sessions gro
 | `ai_sessions_completed_total{agent="claude"} 6` | C | Confirmed successful session endings |
 | `ai_sessions_failed_total{agent="claude"} 1` | C | Confirmed unsuccessful endings |
 | `ai_session_duration_seconds{agent="claude"} 420` | H | Elapsed time for a finished session |
-| `ai_active_time_seconds_total{agent="claude"} 120` | C | Provider-recorded active time |
+| `ai_active_time_seconds_total{agent="claude",type="cli"} 1.25` | C | Provider-recorded active time |
 | `ai_waiting_time_seconds_total{agent="agy"} 30` | C | Observed waiting intervals |
 | `ai_subagents_started_total{agent="agy"} 4` | C | Distinct child starts |
 | `ai_subagents_active{agent="agy"} 1` | G | Children known to be running |

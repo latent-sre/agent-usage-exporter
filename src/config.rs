@@ -91,6 +91,13 @@ pub struct Serve {
     pub inputs: Inputs,
     #[command(flatten)]
     pub watch: crate::watch::Roots,
+    /// Read normalized Claude Code session snapshots for context gauges.
+    #[arg(long)]
+    pub claude_session_dir: Option<PathBuf>,
+    /// Maximum age of a current context sample in seconds.
+    #[arg(long, default_value_t=300,value_parser=clap::value_parser!(u64).range(1..=86400))]
+    #[schemars(range(min = 1, max = 86400))]
+    pub session_ttl: u64,
     /// Dedicated private directory per local profile.
     #[arg(long, default_value = "state")]
     pub state_dir: PathBuf,
@@ -158,6 +165,8 @@ impl Default for Serve {
             opencode_db: None,
             inputs: Inputs::default(),
             watch: crate::watch::Roots::default(),
+            claude_session_dir: None,
+            session_ttl: 300,
             state_dir: "state".into(),
             port: 9108,
             poll_ms: 1000,
@@ -250,6 +259,7 @@ fn resolve(path: &Path, contents: &str) -> Check<Serve> {
         .chain(&mut s.watch.claude_root)
         .chain(&mut s.watch.codex_root)
         .chain(&mut s.watch.agy_root)
+        .chain(&mut s.claude_session_dir)
         .chain(&mut s.claude_quota_dir)
         .chain(&mut s.agy_quota_dir)
         .chain(&mut s.opencode_quota_dir)
@@ -338,6 +348,27 @@ impl Serve {
         Ok(())
     }
 
+    fn check_sessions(&self) -> Check<()> {
+        if !(1..=86400).contains(&self.session_ttl) {
+            return Err("Use a session lifetime between 1 and 86400 seconds.");
+        }
+        if let Some(dir) = &self.claude_session_dir {
+            let sessions = writer_path(dir)?;
+            for path in std::iter::once(&self.state_dir)
+                .chain(&self.forecast_dir)
+                .chain(&self.claude_quota_dir)
+                .chain(&self.agy_quota_dir)
+                .chain(&self.opencode_quota_dir)
+            {
+                let other = writer_path(path)?;
+                if sessions.starts_with(&other) || other.starts_with(&sessions) {
+                    return Err("Select a separate session directory.");
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Check<Access> {
         if self.codex_quota && self.inputs.codex.is_none() && self.watch.codex_root.is_none() {
             return Err("Select a Codex file or root before enabling local quota.");
@@ -360,6 +391,7 @@ impl Serve {
             return Err("Select receiver ports and a private receiver token together.");
         }
         self.check_quota_sources(native)?;
+        self.check_sessions()?;
         let mut used = vec![self.port];
         for p in [
             self.receive_http,
@@ -400,12 +432,13 @@ impl Serve {
         if count > 32
             || (count == 0
                 && !native
+                && self.claude_session_dir.is_none()
                 && self.opencode_db.is_none()
                 && self.opencode_quota_dir.is_none()
                 && self.watch.selected().next().is_none())
         {
             return Err(
-                "Select a watch root, up to 32 files, an OpenCode database, Go quota or a native receiver.",
+                "Select a watch root, up to 32 files, Claude sessions, an OpenCode database, Go quota or a native receiver.",
             );
         }
         let credential = |path: &Option<PathBuf>| {
@@ -438,6 +471,11 @@ impl Serve {
             "config valid=true scrape_auth={} native_writer={native}",
             access.scrape.is_some()
         ))?;
+        if let Some(dir) = &self.claude_session_dir {
+            let readable = crate::sessions::readable(dir);
+            crate::cli::line(format_args!("sessions readable={readable}"))?;
+            ok &= readable;
+        }
         let preview = crate::state::State::preview(&self.state_dir).await;
         let state = match &preview {
             Ok(Some(_)) => "private-v1",

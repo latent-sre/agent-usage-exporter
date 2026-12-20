@@ -963,6 +963,55 @@ async fn check_native_delta_replay(server: &Server, start: u64, send: impl Async
 }
 
 #[tokio::test]
+async fn active_seconds_do_not_change_token_coverage_or_double_count_retries() {
+    let temp = tempdir().unwrap();
+    let token = receiver_token(temp.path());
+    let (server, port, _) =
+        Server::native(temp.path(), &["--native-mapping", "claude-activity"], false);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let start = now_nanos();
+    let active = |offset, kind: &str, seconds| {
+        let mut batch = native(start, start + offset, 0, AggregationTemporality::Cumulative);
+        let metric = &mut batch.resource_metrics[0].scope_metrics[0].metrics[0];
+        metric.name = "claude_code.active_time.total".into();
+        metric.unit = "s".into();
+        let Some(Data::Sum(s)) = &mut metric.data else {
+            panic!()
+        };
+        s.data_points[0].attributes =
+            native_attributes(&[("session.id", "PRIVATE-session"), ("type", kind)]);
+        s.data_points[0].value = Some(Value::AsDouble(seconds));
+        batch
+    };
+    let send = async |batch: &Batch| {
+        post_native(&client, &port, &token, batch)
+            .await
+            .partial_success
+            .is_none()
+    };
+    assert!(!send(&active(1, "PRIVATE-type", 10.)).await);
+    assert!(!send(&active(1, "cli", -1.)).await);
+    assert!(send(&active(2, "cli", 10.)).await);
+    assert!(send(&active(2, "user", 20.)).await);
+    assert!(send(&active(3, "cli", 15.)).await);
+    assert!(!send(&active(4, "cli", 10_000_000.)).await);
+    for _ in 0..2 {
+        assert!(send(&active(5, "cli", 75.25)).await);
+        assert!(send(&active(3, "user", 23.5)).await);
+    }
+    let body = server
+        .expect(&[
+            r#"ai_active_time_seconds_total{agent="claude",type="cli"} 65.25"#,
+            r#"ai_active_time_seconds_total{agent="claude",type="user"} 3.5"#,
+            r#"ai_otlp_duplicate_points_total{transport="http"} 2"#,
+        ])
+        .await;
+    assert!(!body.contains("PRIVATE"));
+    assert!(!body.contains("ai_tokens_total{"));
+    assert!(!body.contains(r#"ai_collector_feature_up{agent="claude",feature="tokens"} 1"#));
+}
+
+#[tokio::test]
 async fn native_writer_authenticated_replay_and_overlap() {
     use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
     let dir = tempdir().unwrap();
