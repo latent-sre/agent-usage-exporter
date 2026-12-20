@@ -1,6 +1,17 @@
-# Private candidate measurements
+# Release candidate measurements
 
 Unless dated separately, the synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The [installed CLI checks](#installed-cli-checks) and [earlier Antigravity check](#antigravity-cli-provider-check) used real clients. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
+
+## RC3 release and rollback trial
+
+On 2026-12-20 UTC, the [main build at b89b4f3](https://github.com/latent-sre/agent-usage-exporter/actions/runs/50582311724) supplied both native Linux packages for an offline trial. These were development artifacts. No RC3 tag, upload, registry operation or deployment was part of this trial.
+
+- Checked the GitHub artifact ZIP digests, file inventories, source revision, workflow, attempt and lockfile hash. Independently verified the [RC2 manifest and revision](release.md#unsigned-private-candidates) for the previous installation.
+- Assembled both Docker archives into a local OCI index. Exercised the anonymous download helper with a local substitute for the release URLs. The manifest covered eleven files. Changing the amd64 archive caused rejection before extraction.
+- The amd64 and emulated arm64 binaries each reported 32 synthetic events and 33,511 tokens. The corresponding binaries unpacked from the image layers matched byte for byte and produced the same totals. The [hosted verification](../.github/workflows/verify.yml) runs Docker natively on both architectures.
+- In the [RC2 upgrade and rollback exercise](../examples/systemd/README.md#rehearse-an-upgrade-and-rollback) both architectures recovered 80 tokens without live credit. A new burst added 20,480 live tokens. Restoring the RC2 checkpoint recovered 20,560 with zero live credit. The next 80 appeared once. These overlapping recovery totals cannot be added.
+
+The [owner checklist](release.md#public-rc3-checklist) still requires the actual tag artifacts, an independent manifest pin and anonymous downloads after publication. Repeat the rehearsal on the final revision.
 
 ## History recheck after RC2
 
@@ -399,7 +410,7 @@ During a separate logout on the same boot, the operator user manager stayed stop
 
 ## Private RC1 release
 
-The [v0.1.0-rc.1 prerelease](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.1.0-rc.1) was published on 2026-12-16 UTC. The [tag build](https://github.com/latent-sre/agent-usage-exporter/actions/runs/49702590813) produced the amd64 and arm64 archives from the same approved commit. The approved revision was `41b9b9190cc7ecbaceb1de1b05eeacc3ba6b8e21`. The unsigned `SHA256SUMS` file has SHA-256 `54ca81a422a3690f44e26b7e897cc696a5adf9ad61efda3c72aebe6564c13846`. Compare the verified `IMAGE` to `ghcr.io/latent-sre/agent-usage-exporter@sha256:44edcf06c824d17c4c495f90cb0735a91e78d0ecf35d51f7076b00b654591b9e`. Follow the [installation checks](release.md#unsigned-private-candidates) and the [signing policy](release.md#install-a-private-candidate) for the planned v0.3.0 RC1 transition.
+The [v0.1.0-rc.1 prerelease](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.1.0-rc.1) was published on 2026-12-16 UTC. The [tag build](https://github.com/latent-sre/agent-usage-exporter/actions/runs/49702590813) produced the amd64 and arm64 archives from the same approved commit. The approved revision was `41b9b9190cc7ecbaceb1de1b05eeacc3ba6b8e21`. The unsigned `SHA256SUMS` file has SHA-256 `54ca81a422a3690f44e26b7e897cc696a5adf9ad61efda3c72aebe6564c13846`. Compare the verified `IMAGE` to `ghcr.io/latent-sre/agent-usage-exporter@sha256:44edcf06c824d17c4c495f90cb0735a91e78d0ecf35d51f7076b00b654591b9e`. Follow the [installation checks](release.md#unsigned-private-candidates) and the [signing policy](release.md#install-a-verified-candidate) for the planned v0.3.0 RC1 transition.
 
 The [first upload](https://github.com/latent-sre/agent-usage-exporter/actions/runs/49703677868) stopped at the visibility check. The registry denied anonymous access with HTTP 403 before upload and HTTP 401 afterward. The [recovery fix](https://github.com/latent-sre/agent-usage-exporter/pull/19) accepts only the two observed status and error-code pairs. It preserved the tag, all 12 draft assets and the image. The [successful promotion and consumption checks](https://github.com/latent-sre/agent-usage-exporter/actions/runs/49706173589) verified the published index digest, denied anonymous access and confirmed authenticated pulls. Separate read-only jobs downloaded the release and ran both the native binary and the image on each architecture. All four demos returned 32 events and 33,511 synthetic tokens.
 

@@ -1,4 +1,4 @@
-"""Private release guards. No provider credentials, signing identity or remote writes."""
+"""Release guards. No provider credentials, signing identity or remote writes."""
 import contextlib
 import io
 import json
@@ -18,7 +18,10 @@ def tag_build(tag):
     run = dict(event="push", head_branch=tag, path=rc.WORKFLOW, head_sha=rev,
                head_repository={"full_name": rc.REPO}, status="completed", conclusion="success",
                id=17, run_attempt=1)
+    jobs = [dict(name=name, head_sha=rev, run_attempt=1, conclusion="success")
+            for name in ("Verify and package", "Native Linux arm64 package")]
     return {"": {"full_name": rc.REPO, "visibility": "private"},
+            "/actions/runs/17/attempts/1/jobs": {"jobs": jobs},
             "/commits/main": {"sha": rev}, f"/commits/tags/{tag}": {"sha": rev},
             "/actions/runs/17": run, "/actions/runs/17/artifacts": {"artifacts": []}}
 
@@ -36,7 +39,200 @@ def inventory(assets, version):
     (assets / "SHA256SUMS").write_text(data)
 
 
+@patch.multiple(rc, VERSION="0.2.0-rc.3", TAG="v0.2.0-rc.3")
+class PublicRelease(unittest.TestCase):
+    def test_public_download_pins_source_and_manifest_before_installation(self):
+        revision = "a" * 40
+        source = "https://github.com/latent-sre/agent-usage-exporter/releases/download/v0.2.0-rc.3/"
+        with tempfile.TemporaryDirectory() as tmp:
+            files = Path(tmp) / "server"
+            inventory(files, rc.VERSION)
+            (files / "REVISION").write_text(revision + "\n")
+
+            def download(url, timeout):
+                self.assertTrue(url.startswith(source))
+                return (files / url.removeprefix(source)).open("rb")
+
+            for fault in ("pin", "revision", "registry", "archive", None):
+                target = Path(tmp) / str(fault)
+                target.mkdir()
+                registry = rc.REGISTRY if fault == "registry" else rc.Channel.PUBLIC.registry
+                (files / "IMAGE").write_text(registry + "@sha256:" + "b" * 64 + "\n")
+                archive = files / "ai-exporter-linux-arm64.docker.tar"
+                archive.write_bytes(b"synthetic")
+                manifest = files / "SHA256SUMS"
+                manifest.write_text("".join(f"{rc.sha(f.read_bytes())}  {f.name}\n"
+                                            for f in sorted(files.iterdir()) if f != manifest))
+                pin = "0" * 64 if fault == "pin" else rc.sha(manifest.read_bytes())
+                if fault == "archive":
+                    archive.write_bytes(b"modified")
+                expected = "c" * 40 if fault == "revision" else revision
+                with self.subTest(fault=fault), patch.object(rehearse, "urlopen", side_effect=download) as get:
+                    if fault:
+                        with self.assertRaises(ValueError):
+                            rehearse.download_public(target, expected, pin)
+                        if fault == "pin":
+                            get.assert_called_once()
+                            self.assertEqual(list(target.iterdir()), [])
+                    else:
+                        rehearse.download_public(target, expected, pin)
+                        self.assertEqual(get.call_count, 12)
+                        self.assertEqual(archive.read_bytes(), (target / archive.name).read_bytes())
+                        with self.assertRaisesRegex(ValueError, "empty"):
+                            rehearse.download_public(target, expected, pin)
+
+    def test_public_candidates_require_an_exact_opt_in_and_matching_visibility(self):
+        fixture = tag_build(rc.TAG)
+        run = fixture["/actions/runs/17"]
+        fixture[""]["visibility"] = "public"
+        with patch.object(rc, "repo", side_effect=lambda path="": fixture[path]):
+            with self.assertRaisesRegex(ValueError, "private"):
+                rc.check_source(run["head_sha"], run)
+            rc.check_source(run["head_sha"], run, channel=rc.Channel.PUBLIC)
+            for visibility in ("private", "internal"):
+                fixture[""]["visibility"] = visibility
+                with self.assertRaisesRegex(ValueError, "public"):
+                    rc.check_source(run["head_sha"], run, channel=rc.Channel.PUBLIC)
+        self.assertEqual(rc.channel_for(None), rc.Channel.PRIVATE)
+        self.assertEqual(rc.channel_for(rc.TAG), rc.Channel.PUBLIC)
+        for tag in ("", "main", rc.VERSION, rc.TAG + "0"):
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, "public tag"):
+                rc.channel_for(tag)
+
+    def test_public_stage_requires_reporting_and_an_isolated_image_destination(self):
+        self.assertEqual(rc.Channel.PUBLIC.registry, "ghcr.io/latent-sre/agent-usage-exporter-public")
+        self.assertEqual(rc.Channel.PRIVATE.registry, "ghcr.io/latent-sre/agent-usage-exporter")
+        for enabled in [True, False, None]:
+            with patch.object(rc, "repo", return_value={"enabled": enabled}) as api:
+                if enabled:
+                    rc.check_reporting()
+                else:
+                    with self.assertRaisesRegex(ValueError, "reporting"):
+                        rc.check_reporting()
+                api.assert_called_once_with("/private-vulnerability-reporting")
+
+    def test_public_stage_then_verify_as_an_anonymous_consumer_before_announcement(self):
+        fixture = tag_build(rc.TAG)
+        fixture[""]["visibility"] = "public"
+        fixture["/private-vulnerability-reporting"] = {"enabled": True}
+        owner = dict(GITHUB_ACTIONS="true", GITHUB_REPOSITORY=rc.REPO, GITHUB_REF="refs/heads/main",
+                     GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_ACTOR="latent-sre",
+                     GITHUB_TRIGGERING_ACTOR="latent-sre", GITHUB_SHA="a" * 40)
+        remote = f"docker://ghcr.io/latent-sre/agent-usage-exporter-public:{rc.VERSION}"
+        digest = "sha256:" + rc.sha(b"index")
+
+        def assemble(builds, directory, revision, run, *, channel):
+            self.assertIs(channel, rc.Channel.PUBLIC)
+            inventory(directory / "assets", rc.VERSION)
+            return digest
+
+        def output(*args):
+            if args[:2] == ("git", "status"):
+                return b""
+            if args[:2] == ("git", "rev-parse"):
+                return b"a" * 40
+            if args[:2] == ("skopeo", "inspect"):
+                self.assertEqual(args[-1], remote)
+                return b"index"
+            self.fail(f"unexpected call {args[:2]}")
+
+        for operation in ("--stage", "--finish-draft"):
+            with (
+                self.subTest(operation=operation),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.dict(rc.os.environ, owner),
+                patch("sys.argv", ["prerelease.py", "17", str(Path(tmp) / "out"),
+                                   "--public-tag", rc.TAG, operation]),
+                patch.object(rc, "repo", side_effect=lambda path="": fixture[path]),
+                patch.object(rc, "output", side_effect=output) as commands,
+                patch.object(rc, "registry_tags", return_value=None),
+                patch.object(rc, "fetch"), patch.object(rc, "assemble", side_effect=assemble),
+                patch.object(rc, "verify_inventory") as verify_inventory,
+                patch.object(rc, "check_recovery_diff"),
+                patch.object(rc, "check_release") as release,
+                patch.object(rc, "release_notes", return_value="fixture"),
+                patch.object(rc.subprocess, "run") as run,
+            ):
+                run.return_value = subprocess.CompletedProcess([], 0, b"owner", b"")
+                rc.main()
+                verify_inventory.assert_called_once()
+                calls = [c.args[0] for c in run.call_args_list]
+                self.assertEqual(release.call_args_list[0].kwargs, {"draft": True})
+                if operation == "--stage":
+                    self.assertEqual([c[:2] for c in calls],
+                                     [["skopeo", "login"], ["gh", "release"], ["skopeo", "copy"]])
+                    self.assertIn("--draft", calls[1])
+                    self.assertIn("--verify-tag", calls[1])
+                    self.assertIn("--preserve-digests", calls[2])
+                    self.assertEqual(calls[2][-1], remote)
+                    commands.assert_called_with("skopeo", "inspect", "--raw", remote)
+                    release.assert_called_once()
+                else:
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0][:3], ["gh", "release", "edit"])
+                    self.assertIn("--latest=false", calls[0])
+                    commands.assert_called_with("skopeo", "inspect", "--raw", "--no-creds", remote)
+                    self.assertEqual(release.call_args.kwargs, {"draft": False})
+
+    def test_public_publication_rejects_shortcuts_and_unapproved_writers(self):
+        for options, reason in [
+            (["--stage"], "staging requires"),
+            (["--public-tag", rc.TAG, "--publish"], "stage first"),
+            (["--public-tag", rc.TAG, "--stage"], "owner dispatch"),
+            (["--public-tag", rc.TAG, "--finish-draft"], "owner dispatch"),
+        ]:
+            with (
+                self.subTest(options=options),
+                patch.dict(rc.os.environ, {}, clear=True),
+                patch("sys.argv", ["prerelease.py", "17", "unused", *options]),
+                patch.object(rc, "output", side_effect=[b"", b"a" * 40]),
+                patch.object(rc, "repo") as repo,
+                self.assertRaisesRegex(ValueError, reason),
+            ):
+                rc.main()
+            repo.assert_not_called()
+
+    def test_public_draft_is_never_announced_on_a_failed_visibility_or_digest_check(self):
+        for enabled, image in [(False, b"index"), (True, b"different"), (True, None)]:
+            with (
+                self.subTest(enabled=enabled, image=image),
+                patch.object(rc, "repo", side_effect=[dict(full_name=rc.REPO, visibility="public"),
+                                                       dict(enabled=enabled)]),
+                patch.object(rc, "check_release"),
+                patch.object(rc, "output", return_value=image,
+                             side_effect=None if image else subprocess.CalledProcessError(1, "skopeo")),
+                patch.object(rc.subprocess, "run") as edit,
+                self.assertRaises((ValueError, subprocess.CalledProcessError)),
+            ):
+                rc.finish_draft(Path("unused"), "sha256:" + rc.sha(b"index"), channel=rc.Channel.PUBLIC)
+            edit.assert_not_called()
+
+    def test_public_package_refuses_overwrites_and_private_predecessors(self):
+        for tags in ([rc.VERSION], ["older"]):
+            with (
+                patch.object(rc, "registry_tags", return_value=tags),
+                patch.object(rc, "output", side_effect=subprocess.CalledProcessError(1, "skopeo")),
+                patch.object(rc.subprocess, "run") as run,
+                self.assertRaises((ValueError, subprocess.CalledProcessError)),
+            ):
+                rc.publish(Path("unused"), "unused", channel=rc.Channel.PUBLIC)
+            run.assert_not_called()
+
+
 class ActionsRelease(unittest.TestCase):
+    def test_successful_run_with_skipped_or_unrelated_packages_cannot_ship(self):
+        fixture = tag_build(rc.TAG)
+        run = fixture["/actions/runs/17"]
+        attempt = fixture["/actions/runs/17/attempts/1/jobs"]
+        amd, arm = attempt["jobs"]
+        with patch.object(rc, "repo", side_effect=lambda path="": fixture[path]):
+            rc.check_source(run["head_sha"], run)
+            for jobs in [[amd], [arm], [amd, amd], [amd, dict(arm, conclusion="skipped")],
+                         [amd, dict(arm, head_sha="b" * 40)], [dict(amd, run_attempt=2), arm]]:
+                attempt["jobs"] = jobs
+                with self.subTest(jobs=jobs), self.assertRaisesRegex(ValueError, "packaging jobs"):
+                    rc.check_source(run["head_sha"], run)
+
     def test_promotion_is_owner_dispatched_from_main_for_private_unsigned_candidates(self):
         env = dict(GITHUB_REPOSITORY=rc.REPO, GITHUB_REF="refs/heads/main",
                    GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_ACTOR="latent-sre",
@@ -106,7 +302,7 @@ class ActionsRelease(unittest.TestCase):
             patch("sys.argv", ["prerelease.py", "--check-registry"]),
             patch.object(rc, "check_dispatch") as gate,
             patch.object(rc, "output", return_value=b"a" * 40),
-            patch.object(rc, "repo", return_value={"visibility": "private"}),
+            patch.object(rc, "repo", return_value={"full_name": rc.REPO, "visibility": "private"}),
             patch.object(rc, "actions_package_exists", return_value=False) as registry,
             patch.object(rc.subprocess, "run") as run,
             patch.object(rc, "publish") as publish,
@@ -152,7 +348,7 @@ class ActionsRelease(unittest.TestCase):
             run.return_value = subprocess.CompletedProcess([], 0, b"owner", b"")
             with self.assertRaisesRegex(ValueError, "overwrite"):
                 rc.publish(Path("unused"), "unused")
-            self.assertEqual(run.call_count, 1)
+            run.assert_not_called()
 
 
 @patch.dict(rc.os.environ, {"GITHUB_ACTIONS": "false"})
@@ -173,7 +369,7 @@ class Candidate(unittest.TestCase):
                     signers.write_text("release " + key.with_suffix(".pub").read_text())
                     options += ["--key", str(key), "--signers", str(signers)]
 
-                def assemble(builds, directory, revision, run):
+                def assemble(builds, directory, revision, run, *, channel):
                     inventory(directory / "assets", version)
                     return "synthetic"
 
@@ -197,7 +393,7 @@ class Candidate(unittest.TestCase):
 
     @patch.multiple(rc, VERSION="0.2.0-rc.1", TAG="v0.2.0-rc.1")
     def test_unsigned_candidate_still_checks_assets_before_publication(self):
-        def damaged(builds, directory, revision, run):
+        def damaged(builds, directory, revision, run, *, channel):
             assets = directory / "assets"
             inventory(assets, rc.VERSION)
             (assets / "ai-exporter-linux-amd64.tar.gz").write_bytes(b"modified")

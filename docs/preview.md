@@ -270,7 +270,7 @@ The direct dependency versions matched crates.io stable releases on 2026-12-12. 
 
 ## Build a minimal image
 
-From the repository root, build the [native package](../CONTRIBUTING.md#verification-and-private-delivery) on Linux amd64. The Dockerfile expands the same archive as the native install, including its license notices and compatibility link. Use a fresh context and Docker BuildKit.
+From the repository root, build the [native package](../CONTRIBUTING.md#verification-and-delivery) on Linux amd64. The Dockerfile expands the same archive as the native install, including its license notices and compatibility link. Use a fresh context and Docker BuildKit.
 
 ```sh
 ./ci/package-linux
@@ -296,7 +296,7 @@ For continuous file collection with a home directory available at boot, follow t
 
 The [user unit](../examples/systemd/ai-exporter-user.service) expects a binary under `~/.local/bin` and private TOML under `~/.config/ai-exporter`. Select only the necessary read-only files. The [system unit](../examples/systemd/ai-exporter.service) uses a dedicated service account with no home access. It suits loopback OTLP reception. The system config and token files must be owned by the service user with mode 0600. Set `state_dir = "/var/lib/ai-exporter"` in that config. For either unit, protect the scrape port, disable core dumps and check `doctor` as the intended user first.
 
-Start with a [two-version rehearsal](../examples/systemd/README.md#rehearse-an-upgrade-and-rollback) using synthetic files. For a private upgrade, compare `REVISION` and verify the checksums in the [artifact directory](../CONTRIBUTING.md#verification-and-private-delivery). Test the new binary with a copy of the configuration and synthetic inputs in an isolated environment. Stop the old process before copying its whole private state directory. Keep the old executable and its matching state, key and configuration together. Start only one writer on a given state directory. Recheck readiness, fresh increments and both destinations. Roll back the complete saved set if any check fails. A restored live checkpoint establishes a fresh baseline. Review offline history for any missed interval. Do not restore a disconnected replica without reconciling outstanding revisions and deletions.
+Start with a [two-version rehearsal](../examples/systemd/README.md#rehearse-an-upgrade-and-rollback) using synthetic files. For a private upgrade, compare `REVISION` and verify the checksums in the [artifact directory](../CONTRIBUTING.md#verification-and-delivery). Test the new binary with a copy of the configuration and synthetic inputs in an isolated environment. Stop the old process before copying its whole private state directory. Keep the old executable and its matching state, key and configuration together. Start only one writer on a given state directory. Recheck readiness, fresh increments and both destinations. Roll back the complete saved set if any check fails. A restored live checkpoint establishes a fresh baseline. Review offline history for any missed interval. Do not restore a disconnected replica without reconciling outstanding revisions and deletions.
 
 ## Preview and roll back a passive integration
 
