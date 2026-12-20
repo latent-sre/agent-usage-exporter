@@ -413,6 +413,7 @@
             "credits_nano_usd": {"type": ["integer","null"]},
             "payments_nano_usd": {"type": ["integer","null"]},
             "net_nano_usd": {"type": ["integer","null"]},
+            "over_budget": {"type": ["boolean","null"], "description": "Included when a budget is configured. True if closed-period net charges exceed the limit. Null for open periods or incomplete net charges."},
             "estimate_minus_net_nano_usd": {"type": ["integer","null"]}
           }},
           "pending": {"type": "integer"}

@@ -100,9 +100,12 @@ async fn a_closed_month_needs_an_idle_scan_after_period_end_on_every_source() {
             "2099-04-01",
             "--statement",
             "bill",
+            "--budget-nano-usd",
+            "1",
         ],
     );
     assert_eq!(future["financial"]["period_ended"], false);
+    assert_eq!(future["financial"].get("over_budget"), Some(&Value::Null));
     assert!(future["financial"]["estimate_minus_net_nano_usd"].is_null());
 }
 
@@ -135,6 +138,7 @@ async fn api_statement_is_fixed_at_startup_and_cannot_hide_usage() {
                 .args(["api", "--token-file", "auth", "--port", "0"])
                 .args(SCOPE)
                 .args(PERIOD)
+                .args(["--budget-nano-usd", "19000000000"])
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap(),
@@ -156,6 +160,7 @@ async fn api_statement_is_fixed_at_startup_and_cannot_hide_usage() {
         assert_eq!(r.get("financial").is_some(), matches);
         if matches {
             assert_eq!(r["financial"]["net_nano_usd"], 20_000_000_000_i64);
+            assert_eq!(r["financial"]["over_budget"], true);
         }
     }
 }
@@ -910,4 +915,39 @@ fn correcting_a_disputed_claude_quantity_does_not_resolve_the_date() {
         assert!(bill["estimate_minus_net_nano_usd"].is_null());
         assert_eq!(output["at"], 1_772_323_203);
     }
+}
+
+#[test]
+fn budget_uses_closed_net_statement_and_preserves_unknown() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup(root);
+    let check = |limit: &str| {
+        run(
+            root,
+            &[SCOPE, PERIOD].concat(),
+            &["report", "--budget-nano-usd", limit],
+        )["financial"]
+            .clone()
+    };
+    assert!(report(root).get("over_budget").is_none());
+    assert_eq!(check("20000000000")["over_budget"], false);
+    assert_eq!(check("19999999999")["over_budget"], true);
+    private(
+        root,
+        "bill",
+        &BILL.replace("credit\",nano_usd=0", "credit\",nano_usd=21000000000"),
+    );
+    assert_eq!(check("0")["over_budget"], false);
+    private(
+        root,
+        "bill",
+        &BILL.replace(",{id=\"credit\",kind=\"credit\",nano_usd=0}", ""),
+    );
+    assert_eq!(check("1").get("over_budget"), Some(&Value::Null));
+    assert!(
+        !command(root, SCOPE, &["report", "--budget-nano-usd", "1"])
+            .status
+            .success()
+    );
 }

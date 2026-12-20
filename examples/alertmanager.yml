@@ -1,0 +1,27 @@
+# Standalone, opt-in example. Configure a trusted local receiver before use.
+route:
+  receiver: ignore
+  group_by: [alertname, job, instance, agent, bucket, window, scope]
+  group_wait: 15s
+  group_interval: 2m
+  repeat_interval: 1h
+  routes:
+    - receiver: usage
+      matchers:
+        - 'alertname=~"AgentQuotaLow|AgentEstimatedCostHigh|AgentUnusualConsumption"'
+      mute_time_intervals: [quiet]
+time_intervals:
+  - name: quiet
+    time_intervals:
+      - times:
+          - start_time: '22:00'
+            end_time: '24:00'
+          - start_time: '00:00'
+            end_time: '07:00'
+        location: 'America/Chicago'
+receivers:
+  - name: ignore
+  - name: usage
+    webhook_configs:
+      - url: 'http://127.0.0.1:19193/alerts'
+        send_resolved: true

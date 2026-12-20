@@ -40,3 +40,58 @@ tests:
         exp_alerts:
           - exp_labels: {destination: grpc, reason: queue_full, severity: warning}
             exp_annotations: {summary: Check the affected OTLP destination and delivery queue}
+  - interval: 1m
+    input_series:
+      - series: 'ai_quota_remaining_ratio{agent="codex",bucket="primary",window="weekly"}'
+        values: '0.35 0.15 0.1 0 0 0 0.8'
+      - series: 'ai_quota_available{agent="codex",bucket="primary",window="weekly"}'
+        values: '1x4 0 1'
+      - series: 'ai_quota_remaining_ratio{agent="codex",bucket="secondary"}'
+        values: '0x7'
+      - series: 'ai_quota_available{agent="codex",bucket="secondary"}'
+        values: '0x7'
+      - series: 'ai_quota_disabled{agent="codex",bucket="secondary"}'
+        values: '1x7'
+      - series: 'ai_estimated_cost_usd_total{agent="claude",type="output"}'
+        values: '0 3 3+0x70'
+      - series: 'ai_estimated_cost_usd_total{agent="claude",type="input"}'
+        values: '0 0 3+0x70'
+      - series: 'ai_unpriced_tokens_total{agent="codex"}'
+        values: '0+5000x70'
+    alert_rule_test:
+      - {eval_time: 3m, alertname: AgentQuotaLow, exp_alerts: []}
+      - eval_time: 4m
+        alertname: AgentQuotaLow
+        exp_alerts:
+          - exp_labels: {agent: codex, bucket: primary, window: weekly, severity: warning}
+            exp_annotations: {summary: Under 15 percent of fresh quota remains in this window}
+      - {eval_time: 5m, alertname: AgentQuotaLow, exp_alerts: []}
+      - {eval_time: 6m, alertname: AgentQuotaLow, exp_alerts: []}
+      - {eval_time: 3m, alertname: AgentEstimatedCostHigh, exp_alerts: []}
+      - eval_time: 5m
+        alertname: AgentEstimatedCostHigh
+        exp_alerts:
+          - exp_labels: {agent: claude, severity: warning}
+            exp_annotations: {summary: Priced usage exceeds an estimated USD 5 in one hour. Check unpriced usage and the bill.}
+      - {eval_time: 66m, alertname: AgentEstimatedCostHigh, exp_alerts: []}
+  - interval: 1m
+    input_series:
+      - series: 'ai_tokens_total{agent="codex",type="output"}'
+        values: '0+600x65 42600+3600x9 75000+600x10'
+      - series: 'ai_unclassified_tokens_total{agent="codex"}'
+        values: '0+60x65 5100+1200x9 15900+60x10'
+      - series: 'ai_provider_tokens_total{agent="claude",provider="anthropic"}'
+        values: '0+600x65 57000+18000x9'
+      - series: 'ai_tokens_total{agent="claude",type="input"}'
+        values: '0+600x65 39600+600x12'
+      - series: 'ai_tokens_total{agent="agy",type="output"}'
+        values: '0+600x8 22800+18000x8'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: AgentUnusualConsumption, exp_alerts: []}
+      - {eval_time: 69m, alertname: AgentUnusualConsumption, exp_alerts: []}
+      - eval_time: 72m
+        alertname: AgentUnusualConsumption
+        exp_alerts:
+          - exp_labels: {agent: codex, severity: warning}
+            exp_annotations: {summary: Token rate exceeds 50 per second and three times the preceding baseline}
+      - {eval_time: 82m, alertname: AgentUnusualConsumption, exp_alerts: []}

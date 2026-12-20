@@ -21,3 +21,36 @@ groups:
           severity: warning
         annotations:
           summary: Check the affected OTLP destination and delivery queue
+      - alert: AgentQuotaLow
+        expr: (ai_quota_remaining_ratio < 0.15) and (ai_quota_available == 1) unless (ai_quota_disabled == 1)
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Under 15 percent of fresh quota remains in this window
+      - alert: AgentEstimatedCostHigh
+        expr: sum by (job, instance, agent) (increase(ai_estimated_cost_usd_total[1h])) > 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Priced usage exceeds an estimated USD 5 in one hour. Check unpriced usage and the bill.
+      - alert: AgentUnusualConsumption
+        expr: |
+          (
+            sum by (job, instance, agent) (
+              rate({__name__=~"ai_(unclassified_)?tokens_total"}[5m])
+            ) > 50
+          ) > 3 * (
+            sum by (job, instance, agent) (
+              rate({__name__=~"ai_(unclassified_)?tokens_total"}[1h] offset 5m)
+            ) > 0
+          )
+          and max by (job, instance, agent) (
+            count_over_time({__name__=~"ai_(unclassified_)?tokens_total"}[1h] offset 5m)
+          ) >= 30
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: Token rate exceeds 50 per second and three times the preceding baseline
