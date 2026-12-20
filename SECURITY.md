@@ -2,15 +2,15 @@
 
 ## Reporting a vulnerability
 
-During private testing, use a restricted GitHub repository or advisory channel already shared with the maintainer and accessible only to the intended recipients. If no such channel exists, open a **contact request only** in the private repository and ask the owner to arrange a restricted GitHub discussion. Withhold vulnerability details until that channel exists. Anyone with repository access can see ordinary issues.
+Use **Security → Report a vulnerability** when available. If the option is missing, ask the maintainer for a restricted contact channel without sharing details. Wait for that channel before sending a report. Issues, pull requests and workflow logs are public. Never disclose a vulnerability there.
 
-When the repository becomes public, the owner must enable and verify [GitHub private vulnerability reporting](https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/configuring-private-vulnerability-reporting-for-a-repository). Once enabled, use **Security → Report a vulnerability**. This feature requires a public repository. Never use ordinary issues or pull requests to disclose a vulnerability.
+The owner must enable and verify [GitHub private vulnerability reporting](https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/configuring-private-vulnerability-reporting-for-a-repository) before public distribution. The [release procedure](docs/release.md#public-rc3-checklist) checks this setting before staging and again before announcement.
 
 Include the affected revision, installation mode, impact and a minimal synthetic reproduction. Never attach live transcripts, databases, credentials or unredacted diagnostics. The maintainer should confirm the affected versions, reproduce privately, add a regression test, prepare a fix and coordinate disclosure through GitHub. Replace affected candidates with a new version.
 
 ## Supported versions
 
-Security fixes target the current private candidate. Superseded development builds and experimental readers have no separate maintenance branch. The [local preview](docs/preview.md) uses synthetic fixtures. [Qualification notes](docs/qualification.md) distinguish those checks from installed CLI observations.
+Security fixes target the current release candidate on Linux amd64 and arm64. Superseded development builds and experimental readers have no separate maintenance branch. The [local preview](docs/preview.md) uses synthetic fixtures. [Qualification notes](docs/qualification.md) distinguish those checks from installed CLI observations.
 
 ## Trust boundaries
 
