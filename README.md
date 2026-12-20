@@ -1,10 +1,10 @@
 # Agent Usage Exporter
 
-Run one Rust binary on Linux to monitor Claude Code, Codex, Antigravity CLI (`agy`) and OpenCode. Use live counters for new activity and a separate historical ledger for imports, corrections and cost reports. The exporter runs locally and does not require a provider login.
+Run one Rust binary on Linux to monitor Claude Code, Codex, Antigravity CLI (`agy`) and OpenCode. The RC3 source build also accepts live Gemini CLI metrics. Use live counters for new activity and a separate historical ledger for imports, corrections and cost reports. The exporter runs locally and does not require a provider login.
 
-## Start with the private release
+## Start with the latest prerelease
 
-[Download v0.2.0-rc.2](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.2.0-rc.2) for Linux amd64 or arm64. [Verify the manifest and release revision](docs/release.md#unsigned-private-candidates) before extraction. Private v0.1 and v0.2 candidates use unsigned SHA-256 checksums. Dedicated signing starts with v0.3. Keep the included notices and the `ai-exporter` compatibility link with the executable.
+[Download v0.2.0-rc.2](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.2.0-rc.2) for Linux amd64 or arm64. [Verify the manifest and release revision](docs/release.md#unsigned-private-candidates) before extraction. The v0.2 candidates use unsigned SHA-256 checksums. Dedicated signing starts with v0.3. Keep the included notices and the `ai-exporter` compatibility link with the executable.
 
 With the verified executable on your PATH, try the [synthetic month](examples/README.md#try-the-synthetic-month) without accessing your sessions.
 
@@ -17,7 +17,17 @@ Check the version and compare the [expected demo totals](examples/README.md#try-
 
 **Upgrading an existing installation?** [Rehearse a checkpoint upgrade and rollback](examples/systemd/README.md#rehearse-an-upgrade-and-rollback) first. Historical stores require a separate [schema and protocol upgrade](docs/history.md#upgrading-history). Back up each ledger before changing it. See the [changes since RC1](CHANGELOG.md) and [published build checks](docs/qualification.md#private-v020-rc2-release).
 
-The RC3 source build can [compare a verified ledger with a fresh import](docs/history.md#compare-a-fresh-import) before you switch. An older ledger can pass verification even when its reader skipped usage.
+## Try the RC3 source build
+
+RC3 is awaiting publication. Use the source build for the following workflows. See the [upgrade rehearsal](docs/qualification.md#rc3-release-and-rollback-trial) and [public download procedure](docs/release.md#public-v02-rc3-download) before switching. An older ledger can pass verification even when its reader skipped usage. [Compare it with a fresh import](docs/history.md#compare-a-fresh-import) first.
+
+| Goal | Where to start |
+| --- | --- |
+| See quota and reset times without a provider call | [Terminal status](docs/terminal.md) for Bash, Zsh, Starship, tmux and Waybar |
+| Get notified before running out | [Alertmanager rules](examples/README.md#usage-notifications) for low quota, estimated cost and unusual consumption. Check [statement budgets](docs/financial.md#statement-budget-alerts) separately. |
+| Judge an early quota warning | [Forecast calibration](docs/forecast.md#calibrate-early-warnings) by decision type and completed reset window |
+| Collect Gemini CLI usage | [Live OTLP mapping](docs/gemini.md) with a local metrics relay |
+| Compare sessions across CLI versions | [Claude Code measurements](docs/sessions.md) for context, elapsed time, API wait and separate active seconds |
 
 ## Choose what to collect
 

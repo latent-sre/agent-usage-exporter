@@ -1,9 +1,14 @@
 # Changelog
 
-## 0.2.0-rc.3 (private candidate)
+## 0.2.0-rc.3 (release candidate)
 
 ### Changes since v0.2 RC2
 
+- [Terminal status](docs/terminal.md) reads the authenticated local dashboard once. It shows quota, reset times and process-wide usage in Bash, Zsh, Starship, tmux and Waybar. Unavailable readings stay distinct from zero.
+- [Usage alerts](examples/README.md#usage-notifications) cover low quota, high estimated cost and unusual token rates. A separate [statement budget](docs/financial.md#statement-budget-alerts) flags closed periods over the configured limit in reports and the Costs view.
+- [Forecast calibration](docs/forecast.md#calibrate-early-warnings) scores early warnings and missed exhaustions against earlier completed windows. It reports support and uncertainty, with no estimate for an unsupported class.
+- [Gemini CLI](docs/gemini.md) supports live token counters through an opt-in native mapping. Cache reads are included in input. Gemini history, quota and billing remain outside this mapping.
+- [Claude Code sessions](docs/sessions.md) compare elapsed time, API wait and context by version, model and workload. The optional native activity mapping measures user and CLI seconds separately.
 - [`recheck-history`](docs/history.md#compare-a-fresh-import) compares the stored scope with a fresh replay and reports which events and sources differ. Eligible local replays can be saved for review in a separate directory. Backup and restore also reject destinations inside the source ledger.
 - [Codex counters](docs/history.md#rechecking-older-codex-ranges) retain evidence across gaps in both totals and component readings. Check older ledgers before trusting their totals. The [forecast reader](docs/forecast.md) requires named fields. Large [daily reports](docs/history.md#local-replay) enforce the group limit as each new group is introduced.
 - [Codex thread spawns](docs/metrics.md#first-codex-response) can include a copy of the parent session header. The reader checks the parent and the child’s starting position before assigning usage. It discards inherited context and keeps the child’s own model, quota and token increments. Unsupported relationships remain excluded.
@@ -16,7 +21,7 @@
 
 ### Install and recover
 
-Use the [private verification procedure](docs/release.md#unsigned-private-candidates) with the independently confirmed revision and manifest hash for this candidate. The v0.2 manifest is unsigned. Dedicated signing starts with v0.3 RC1.
+Follow the [public download procedure](docs/release.md#public-v02-rc3-download) with the independently confirmed revision and manifest hash for this candidate. Public images use the separate `ghcr.io/latent-sre/agent-usage-exporter-public` package. The v0.2 manifest is unsigned. Dedicated signing starts with v0.3 RC1.
 
 Stop writers and preserve the binary, settings, live checkpoints, forecast directory and historical ledger with their keys before switching. Upgrade shared history peers together. RC2 verification cannot validate merged Claude timestamps. To [reassess skipped Codex records and Claude conflicts](docs/history.md#reassessing-codex-subagents-after-rc2), replay the selected inputs into a separate empty ledger. Compare totals, gaps, account scope and corrections before adopting it. Keep the original for rollback. Never combine both totals. An existing live checkpoint will not retroactively credit earlier skipped rows.
 

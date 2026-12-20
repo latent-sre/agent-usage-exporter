@@ -1,6 +1,17 @@
-# Private candidate measurements
+# Release candidate measurements
 
 Unless dated separately, the synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The [installed CLI checks](#installed-cli-checks) and [earlier Antigravity check](#antigravity-cli-provider-check) used real clients. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
+
+## RC3 release and rollback trial
+
+On 2026-12-20 UTC, the [main build at b89b4f3](https://github.com/latent-sre/agent-usage-exporter/actions/runs/50582311724) supplied both native Linux packages for an offline trial. These were development artifacts. No RC3 tag, upload, registry operation or deployment was part of this trial.
+
+- Checked the GitHub artifact ZIP digests, file inventories, source revision, workflow, attempt and lockfile hash. Independently verified the [RC2 manifest and revision](release.md#unsigned-private-candidates) for the previous installation.
+- Assembled both Docker archives into a local OCI index. Exercised the anonymous download helper with a local substitute for the release URLs. The manifest covered eleven files. Changing the amd64 archive caused rejection before extraction.
+- The amd64 and emulated arm64 binaries each reported 32 synthetic events and 33,511 tokens. The corresponding binaries unpacked from the image layers matched byte for byte and produced the same totals. The [hosted verification](../.github/workflows/verify.yml) runs Docker natively on both architectures.
+- In the [RC2 upgrade and rollback exercise](../examples/systemd/README.md#rehearse-an-upgrade-and-rollback) both architectures recovered 80 tokens without live credit. A new burst added 20,480 live tokens. Restoring the RC2 checkpoint recovered 20,560 with zero live credit. The next 80 appeared once. These overlapping recovery totals cannot be added.
+
+The [owner checklist](release.md#public-rc3-checklist) still requires the actual tag artifacts, an independent manifest pin and anonymous downloads after publication. Repeat the rehearsal on the final revision.
 
 ## History recheck after RC2
 
