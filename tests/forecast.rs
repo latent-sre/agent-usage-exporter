@@ -890,3 +890,56 @@ fn positional_arrays_cannot_supply_a_timestamp_meter_or_sample() {
         );
     }
 }
+
+#[test]
+fn calibration_scores_before_learning_and_keeps_outcomes_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = vec![];
+    let mut cutoff = 0;
+    for (index, (warn, zero)) in [(true, true), (true, false), (false, false), (false, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let start = 10000 + u64::try_from(index).unwrap() * 604_800;
+        cutoff = start + 10800;
+        for (offset, left) in [(0, 0.2), (1800, 0.15), (3600, 0.10)] {
+            let row = sample(start + offset, cutoff, if warn { left } else { 0.5 });
+            rows.extend([row.clone(), row]);
+        }
+        rows.push(sample(
+            if zero { start + 7300 } else { cutoff - 1 },
+            cutoff,
+            if zero {
+                0.0
+            } else if warn {
+                0.1
+            } else {
+                0.5
+            },
+        ));
+    }
+    let calibration =
+        |at| forecast(dir.path(), &rows, at)["meters"][0]["backtest"]["calibration"].clone();
+    let first = calibration(20800);
+    assert_eq!(first["recent"]["tested"], 0);
+    assert!(first["recent"]["brier"].is_null());
+    assert_eq!(first["recent"]["warning"]["next_probability"], 0.666_667);
+    assert!(first["recent"]["no_warning"]["next_probability"].is_null());
+    assert_eq!(first["same_weekday_utc"]["warning"]["windows"], 0);
+    let partial = calibration(cutoff - 1);
+    assert_eq!(partial["recent"]["no_warning"]["windows"], 1);
+    let all = calibration(cutoff);
+    let recent = &all["recent"];
+    for class in ["warning", "no_warning"] {
+        assert_eq!(recent[class]["windows"], 2);
+        assert_eq!(recent[class]["exhausted"], 1);
+        assert_eq!(recent[class]["rate"], 0.5);
+        assert_eq!(recent[class]["wilson_95"], json!([0.094_531, 0.905_469]));
+    }
+    // The two eligible predictions use 2/3 before a non-event and 1/3
+    // before exhaustion. Neither has seen the second label in its class.
+    assert_eq!(recent["tested"], 2);
+    assert_eq!(recent["brier"], 0.444_444);
+    assert_eq!(recent["binary_brier"], 1.0);
+    assert_eq!(all["same_weekday_utc"]["tested"], 1);
+}

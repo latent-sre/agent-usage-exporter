@@ -41,6 +41,27 @@ def forecast(report):
             summary.append(f"  {method}  issued={issued} timed={timed} "
                            f"false_warnings={false} missed_exhaustions={missed} "
                            f"mean_absolute_seconds={mae}")
+            if "calibration" in test:
+                data = test["calibration"][method]
+                warned = timed + false
+                quiet = issued - warned
+                tested = max(warned - 1, 0) + max(quiet - 1, 0)
+                require(count(data["tested"]) == tested)
+                for decision, n, exhausted in [("warning", warned, timed), ("no_warning", quiet, missed)]:
+                    bucket = data[decision]
+                    require(count(bucket["windows"]) == n and count(bucket["exhausted"]) == exhausted)
+                    if n:
+                        require(abs(bucket["rate"] - exhausted / n) < 1e-6)
+                        require(abs(bucket["next_probability"] - (exhausted + 1) / (n + 2)) < 1e-6)
+                        lo, hi = bucket["wilson_95"]
+                        require(0 <= lo <= bucket["rate"] <= hi <= 1)
+                    else:
+                        require(all(bucket[key] is None for key in ("rate", "next_probability", "wilson_95")))
+                for key in ("brier", "binary_brier"):
+                    value = data[key]
+                    require((type(value) in (float, int) and 0 <= value <= 1) if tested else value is None)
+                summary.append(f"    warned={warned} quiet={quiet} tested={tested} "
+                               f"brier={data['brier']} binary_brier={data['binary_brier']}")
     if not supported:
         summary.append("Insufficient observations to score both methods on every meter.")
     return "\n".join(summary), supported

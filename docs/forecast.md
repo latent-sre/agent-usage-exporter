@@ -22,7 +22,7 @@ The [shared example](v0.2.md#shared-subscription-example) at 35% remaining with 
 | Recent | 5 | After 7 hours | 0% |
 | 1.5 times recent | 7.5 | After 4 hours 40 minutes | 0% |
 
-`confidence: single_window` describes limited evidence. No calibrated probability is available. Each projection reports one `support_windows` together with its actual `observations` and `span_seconds`. The meter’s `independent_windows` includes incomplete or unscored windows and only describes observed history. Display values and rate comparisons use six decimal places so equal displayed rates do not trigger a warning. Deadlines and unused capacity use the unrounded rate.
+`confidence: single_window` describes limited evidence. The rolling projection has no calibrated probability. Historical calibration applies only to the early decision at the third observation. Each projection reports one `support_windows` together with its actual `observations` and `span_seconds`. The meter’s `independent_windows` includes incomplete or unscored windows and only describes observed history. Display values and rate comparisons use six decimal places so equal displayed rates do not trigger a warning. Deadlines and unused capacity use the unrounded rate.
 
 A null projection carries one `withheld` reason.
 
@@ -80,3 +80,13 @@ agent-usage-exporter forecast --directory "$trend" --as-of "$cutoff" |
 The [offline check](../examples/check-reports.py) reads one JSON report on standard input and prints counts and timing errors by meter number in that report. It never opens a recording or contacts a provider. Use the original JSON privately to identify the same agent, bucket and window at both cutoffs. Meter numbers can change if a new bucket appears.
 
 Exit 0 means both methods issued at least one prediction per meter and the counts reconcile. Exit 2 means incomplete evidence, including an interrupted append. Exit 1 means invalid or inconsistent input. On the four-window example above expect four recent predictions and two weekday predictions, with one false warning each. The mean error is 60 seconds for both, based on three and one timed predictions respectively. Compare errors only alongside coverage. Do not turn this small sample into a confidence percentage. A future accuracy claim needs observed outcomes from real independent windows on the same profile.
+
+## Calibrate early warnings
+
+Use the source build with the [private recording check](#check-a-private-recording) or open **Subscriptions**. Each meter's `backtest.calibration` separates the recent and same-weekday methods. A warning predicts exhaustion before reset. A no-warning decision can still be followed by exhaustion. The dashboard shows both outcomes, including misses. Eligible periods use the same third-observation decision and held-out outcome rules as the timing comparison. Changing accounts requires a new recording.
+
+Each decision class reports its completed windows, observed exhaustions, fraction exhausted and a [95% Wilson interval](https://www.itl.nist.gov/div898/handbook/prc/section2/prc241.htm). For example, one exhaustion in two warnings gives 50% with a broad interval of about 9%–91%. The interval assumes independent comparable windows. Correlated workloads, dropped samples and unknown outcomes can bias the result. With no support, both rate and interval are null.
+
+`next_probability` estimates exhaustion for the next early decision **of that class** using (exhaustions + 1) / (windows + 2). Adding one prior outcome of each kind avoids immediate certainty. For each later window, score this estimate before learning the outcome. The first example of each class has no prior estimate and cannot be scored. `tested` counts the remaining predictions. `brier` gives mean squared error against 0 or 1. Compare it with `binary_brier` for the original yes/no predictions over exactly the same cases. Lower is better. Both are null without tests. Different methods can cover different periods. Keep the rolling projection's single-window confidence separate.
+
+Run `cargo test --locked --test forecast calibration_scores`. A four-window synthetic trial repeated every prefix sample. Each class saw one exhaustion and one non-exhaustion. Two later predictions scored 0.444444 against 1.0 for binary decisions. Chromium and Firefox displayed the correct support counts and probabilities in the [dashboard trial](dashboard.md#browser-regression). These trials establish arithmetic and display behavior. Real calibration requires completed resets from an approved stable profile.

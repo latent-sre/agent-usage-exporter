@@ -255,6 +255,17 @@ function showBacktest(name, backtest) {
     scores.map(([method, score]) => [method, number(score.windows), number(score.support_windows), number(score.withheld),
       number(score.false_warnings), number(score.missed_exhaustions), number(score.timed),
       score.timed ? number(score.absolute_error_seconds / score.timed) + ' s' : 'Unknown']), hint)
+  if (!backtest.calibration) return
+  const methods = [['Recent', backtest.calibration.recent], ['Same weekday', backtest.calibration.same_weekday_utc]]
+  const pct = n => n == null ? 'Unknown' : number(n * 100) + '%'
+  table('Warning calibration · ' + name, ['Method','Decision','Windows','Exhausted','Observed rate','95% interval','Next estimate'],
+    methods.flatMap(([method, result]) => [['Warned', result.warning], ['No warning', result.no_warning]].map(([decision, bucket]) =>
+      [method, decision, number(bucket.windows), number(bucket.exhausted), pct(bucket.rate),
+        bucket.wilson_95?.map(pct).join(' – ') ?? 'Unknown', pct(bucket.next_probability)])),
+    'Chance of exhaustion by reset for the same early decision. Small samples give wide intervals. Next estimate includes one prior outcome of each kind.')
+  table('Probability errors · ' + name, ['Method','Tested','Calibrated','Binary'],
+    methods.map(([method, result]) => [method, number(result.tested), number(result.brier), number(result.binary_brier)]),
+    'Mean squared probability error on later windows, using only earlier outcomes. Lower is better. Compare within a row.')
 }
 // Activity and the recorder are sampled separately. A refresh can straddle
 // a reset or a refill. Keep the scores but do not join conflicting evidence.
