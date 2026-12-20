@@ -192,13 +192,18 @@ def assemble(builds, out, revision, run, *, channel=Channel.PRIVATE):
     return digest
 
 
-def verify_inventory(assets, manifest):
+def inventory_names():
     # Enumerate the required files independently of the assembly loop.
     # sha256sum --check alone silently skips files omitted by the producer.
     names = {"IMAGE", "REVISION", "VERSION"}
     for arch in ("amd64", "arm64"):
         names.update((f"ai-exporter-linux-{arch}.tar.gz", f"ai-exporter-linux-{arch}.docker.tar",
                       f"{arch}-sbom.cdx.json", f"{arch}-provenance.json"))
+    return names
+
+
+def verify_inventory(assets, manifest):
+    names = inventory_names()
     require({p.name for p in assets.iterdir()} == names | {"SHA256SUMS"}
             and all(p.is_file() and not p.is_symlink() for p in assets.iterdir()),
             "unexpected release files")

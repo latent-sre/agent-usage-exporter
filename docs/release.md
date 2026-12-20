@@ -99,13 +99,13 @@ For an offline install, load the verified `ai-exporter-linux-amd64.docker.tar` a
 
 ## Maintainer procedure
 
-Keep the repository and package private. The read-only [build workflow](../.github/workflows/verify.yml) retains artifacts for 14 days. A separate [Private release workflow](../.github/workflows/private-release.yml) promotes verified private v0.1.0 and v0.2.0 candidates on an explicit owner dispatch from `main`. A merge or tag alone never publishes a release.
+Keep the repository and package private. The read-only [build workflow](../.github/workflows/verify.yml) retains artifacts for 14 days. A separate [Private release workflow](../.github/workflows/release.yml) promotes verified private v0.1.0 and v0.2.0 candidates on an explicit owner dispatch from `main`. A merge or tag alone never publishes a release.
 
 ### Owner dispatch for unsigned candidates
 
-1. Confirm authorization for the private release and check the version, changelog and successful `main` build. Use a clean checkout. Check the registry first with **Actions → Private release → Run workflow** on `main` and leave the tag run field empty. The equivalent CLI invocation is `gh workflow run private-release.yml --ref main`. Confirm the promotion job ran and passed. This checks access without writing a release or image. Only a successful upload proves write permission.
+1. Confirm authorization for the private release and check the version, changelog and successful `main` build. Use a clean checkout. Check the registry first with **Actions → Private release → Run workflow** on `main` and leave the tag run field empty. The equivalent CLI invocation is `gh workflow run release.yml --ref main`. Confirm the promotion job ran and passed. This checks access without writing a release or image. Only a successful upload proves write permission.
 2. Push the approved version tag at the exact successful `main` commit. Wait for both native architecture jobs in the **Exporter** tag push run. Use its numeric ID as `RUN`. Rerun the entire build if necessary so both artifacts come from the same attempt.
-3. Prepare the [local verification](#local-verification-and-promotion) without publishing. Inspect the revision, assets and recorded digest. To publish, run `gh workflow run private-release.yml --ref main -f tag_run="$RUN"` or enter the same run ID in the workflow form. Supplying an ID authorizes publication of that verified build.
+3. Prepare the [local verification](#local-verification-and-promotion) without publishing. Inspect the revision, assets and recorded digest. To publish, run `gh workflow run release.yml --ref main -f tag_run="$RUN"` or enter the same run ID in the workflow form. Supplying an ID authorizes publication of that verified build.
 4. Confirm both independent download jobs succeed. On native Linux amd64 and arm64 they validate the release checksums and revision, pull GHCR by digest and run both demos. Verify the [consumer download](#unsigned-private-candidates) with a separate authenticated client.
 
 The promotion job uses the repository's [temporary GitHub token](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-in-a-github-actions-workflow) with artifact read, release write and package write permissions. It checks for denied anonymous pulls, checks existing authenticated tags and refuses to replace an image version. It verifies draft asset digests before copying the two-platform OCI index. The remote digest, authenticated registry access, denial of anonymous pulls and private repository visibility must all pass before announcing the prerelease. The download jobs use read-only tokens. No personal package token or signing key is stored in Actions.
@@ -119,7 +119,7 @@ If an upload succeeded but publication stopped, keep the tag and image unchanged
 For an existing matching draft **and** a complete registry upload, use the original tag run ID with the explicit recovery operation.
 
 ```sh
-gh workflow run private-release.yml --ref main -f tag_run="$RUN" -f finish_draft=true
+gh workflow run release.yml --ref main -f tag_run="$RUN" -f finish_draft=true
 ```
 
 Recovery performs no image push or asset upload. It checks that the tag is an ancestor of current main, with changes allowed only to the promotion workflow, tool, tests and this procedure. It verifies the original artifact and draft digests, authenticated registry access, denied anonymous access, private repository and exact uploaded image digest before marking the draft as a prerelease. Missing files, a moved tag, changed application or build workflow, and mismatched digests must stop publication. The read-only jobs compare the downloaded revision with the tag commit.
@@ -139,7 +139,7 @@ skopeo login --get-login ghcr.io >/dev/null
 
 If the metadata check returns 403 for missing scope, the owner can [refresh the CLI login](https://cli.github.com/manual/gh_auth_refresh) with `gh auth refresh --hostname github.com --scopes read:packages`. Separately, [authenticate for GHCR uploads](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry) with a classic token scoped to `write:packages`. Use a private credential store and feed secrets through standard input. Keep tokens out of command arguments, logs and the checkout. Missing registry login stops promotion before draft creation. Local preparation needs neither package permission nor a registry login.
 
-1. Confirm authorization for the tag and private release. Merge the reviewed version change and confirm `main` passed verification. Check the candidate version, changelog, security policy, dependency review and [PR checks](../CONTRIBUTING.md#verification-and-private-delivery). Continue production monitoring in parallel. v0.1 has no fixed waiting period.
+1. Confirm authorization for the tag and private release. Merge the reviewed version change and confirm `main` passed verification. Check the candidate version, changelog, security policy, dependency review and [PR checks](../CONTRIBUTING.md#verification-and-delivery). Continue production monitoring in parallel. v0.1 has no fixed waiting period.
 2. Use a clean checkout at the current main commit. Create and push the approved version tag at that exact commit. Wait for both architecture jobs in the **tag push** run. Use its numeric run ID as `RUN`. Rerun the whole workflow if necessary to keep both builds on one attempt.
 3. Use Python 3.11+, Git, GNU coreutils, a GitHub CLI with asset digest support and Skopeo with OCI index support. The version in `Cargo.toml` determines which command applies. Use a new directory outside the checkout.
 
@@ -181,7 +181,7 @@ Review the three edits, add the candidate’s own changelog section and submit t
 
 ## Offline v0.2 rehearsal
 
-On a clean candidate checkout with the tools in [Contributing](../CONTRIBUTING.md#verification-and-private-delivery), build both architectures at the same revision. Use native runners or the documented musl cross-toolchain and QEMU. Retain each `target/delivery/<arch>` directory including its checksum file. Run the following on a compatible Linux host with OpenSSH signing support and both native or emulated targets.
+On a clean candidate checkout with the tools in [Contributing](../CONTRIBUTING.md#verification-and-delivery), build both architectures at the same revision. Use native runners or the documented musl cross-toolchain and QEMU. Retain each `target/delivery/<arch>` directory including its checksum file. Run the following on a compatible Linux host with OpenSSH signing support and both native or emulated targets.
 
 ```sh
 python3 -B packaging/rehearse.py

@@ -117,7 +117,7 @@ The duplicate Claude history counts once, contributing 32,400. Codex contributes
 
 ## Optional Compose lab
 
-Use an isolated Linux host with Docker Compose v2. Load the [private image archive](../CONTRIBUTING.md#verification-and-private-delivery) for the host architecture. From the repository root, set the local image tag, create a fresh lab and start the [example](compose/compose.yaml).
+Use an isolated Linux host with Docker Compose v2. Load the [image archive](../CONTRIBUTING.md#verification-and-delivery) for the host architecture. From the repository root, set the local image tag, create a fresh lab and start the [example](compose/compose.yaml).
 
 ```sh
 export EXPORTER_IMAGE="localhost/ai-exporter:$(git rev-parse --short=12 HEAD)"

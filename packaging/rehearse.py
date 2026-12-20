@@ -2,10 +2,12 @@
 import json
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from urllib.request import urlopen
 
 import prerelease as rc
 
@@ -23,14 +25,14 @@ def trust(public, expected, signers):
     signers.write_text(f"{rc.IDENTITY} {keys[0]}\n")
 
 
-def rehearse(builds, work):
+def rehearse(builds, work, channel=rc.Channel.PRIVATE):
     signing = rc.requires_signature()
     revision = rc.output("git", "rev-parse", "HEAD").decode().strip()
     rc.require(not rc.output("git", "status", "--porcelain", "--untracked-files=no"),
                "tracked files differ from the build revision")
     assembly = work / "assembly"
     assembly.mkdir()
-    digest = rc.assemble(builds, assembly, revision, None)
+    digest = rc.assemble(builds, assembly, revision, None, channel=channel)
     with tempfile.TemporaryDirectory() as directory:
         consumer = Path(directory)
         expected = ""
@@ -54,7 +56,8 @@ def rehearse(builds, work):
         shutil.copytree(assembly / "assets", consumer / "assets")
         # Simulate the independently delivered pin on stdin. No private
         # key, signer-generated allowlist or signer workspace is an input.
-        subprocess.run([sys.executable, "-B", Path(__file__).resolve(), "--consume", revision, digest],
+        subprocess.run([sys.executable, "-B", Path(__file__).resolve(), "--consume", revision, digest,
+                        channel.value],
                        cwd=consumer, input=expected, text=True, check=True)
 
 
@@ -71,14 +74,14 @@ def check_signature(work, expected, manifest):
         print("Rejected", reason)
 
 
-def consume(work, revision, digest, expected):
+def consume(work, revision, digest, expected, channel=rc.Channel.PRIVATE):
     assets = work / "assets"
     manifest = (assets / "SHA256SUMS").read_bytes()
     if rc.requires_signature():
         check_signature(work, expected, manifest)
     rc.verify_inventory(assets, manifest)
     for name, expected in {"VERSION": rc.VERSION, "REVISION": revision,
-                           "IMAGE": f"{rc.REGISTRY}@{digest}"}.items():
+                           "IMAGE": f"{channel.registry}@{digest}"}.items():
         rc.require((assets / name).read_text().strip() == expected, "unexpected release metadata")
     for arch, machine in rc.ARCHES.items():
         folder = work / arch
@@ -96,15 +99,42 @@ def consume(work, revision, digest, expected):
     print(f"Local rehearsal passed. {policy}. No tag or upload.")
 
 
+def download_public(work, revision, manifest_sha):
+    """Download a public prerelease without credentials. Never execute a downloaded file."""
+    rc.require(not rc.requires_signature(), "signed candidates require signature verification")
+    rc.require(re.fullmatch(r"[0-9a-f]{40}", revision)
+               and re.fullmatch(r"[0-9a-f]{64}", manifest_sha), "expected revision and manifest pins")
+    rc.require(not any(work.iterdir()), "use an empty download directory")
+    base = f"https://github.com/{rc.REPO}/releases/download/{rc.TAG}"
+    with urlopen(f"{base}/SHA256SUMS", timeout=60) as response:
+        manifest = response.read(8192)
+    rc.require(rc.sha(manifest) == manifest_sha, "unexpected manifest checksum")
+    (work / "SHA256SUMS").write_bytes(manifest)
+    # The program defines the allowlist. No URL or path comes from the manifest.
+    for name in sorted(rc.inventory_names()):
+        with urlopen(f"{base}/{name}", timeout=120) as response, (work / name).open("xb") as target:
+            shutil.copyfileobj(response, target)
+    rc.verify_inventory(work, manifest)
+    rc.require((work / "REVISION").read_text().strip() == revision
+               and (work / "VERSION").read_text().strip() == rc.VERSION, "unexpected release metadata")
+    registry = re.escape(rc.Channel.PUBLIC.registry)
+    rc.require(re.fullmatch(registry + r"@sha256:[0-9a-f]{64}", (work / "IMAGE").read_text().strip()),
+               "unexpected public image")
+    print(f"Verified {rc.TAG} at {revision}. Both Linux downloads are ready.")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "--consume":
-        consume(Path.cwd(), sys.argv[2], sys.argv[3], sys.stdin.read().strip())
+    if len(sys.argv) == 5 and sys.argv[1] == "--consume":
+        consume(Path.cwd(), sys.argv[2], sys.argv[3], sys.stdin.read().strip(), rc.Channel(sys.argv[4]))
+    elif len(sys.argv) == 4 and sys.argv[1] == "--download-public":
+        download_public(Path.cwd(), sys.argv[2], sys.argv[3])
     elif sys.argv[1:] == ["--check-download"]:
         rc.require(not rc.requires_signature(), "expected an unsigned candidate")
         rc.verify_inventory(Path.cwd(), Path("SHA256SUMS").read_bytes())
         rc.require(Path("VERSION").read_text().strip() == rc.VERSION, "unexpected version")
-    elif len(sys.argv) == 1:
+    elif sys.argv[1:] in ([], ["--public"]):
+        channel = rc.Channel.PUBLIC if "--public" in sys.argv else rc.Channel.PRIVATE
         with tempfile.TemporaryDirectory() as directory:
-            rehearse(rc.ROOT / "target/delivery", Path(directory))
+            rehearse(rc.ROOT / "target/delivery", Path(directory), channel)
     else:
         raise SystemExit("Run without arguments for the offline rehearsal.")

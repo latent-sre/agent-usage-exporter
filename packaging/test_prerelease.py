@@ -1,4 +1,4 @@
-"""Private release guards. No provider credentials, signing identity or remote writes."""
+"""Release guards. No provider credentials, signing identity or remote writes."""
 import contextlib
 import io
 import json
@@ -41,6 +41,46 @@ def inventory(assets, version):
 
 @patch.multiple(rc, VERSION="0.2.0-rc.3", TAG="v0.2.0-rc.3")
 class PublicRelease(unittest.TestCase):
+    def test_public_download_pins_source_and_manifest_before_installation(self):
+        revision = "a" * 40
+        source = "https://github.com/latent-sre/agent-usage-exporter/releases/download/v0.2.0-rc.3/"
+        with tempfile.TemporaryDirectory() as tmp:
+            files = Path(tmp) / "server"
+            inventory(files, rc.VERSION)
+            (files / "REVISION").write_text(revision + "\n")
+
+            def download(url, timeout):
+                self.assertTrue(url.startswith(source))
+                return (files / url.removeprefix(source)).open("rb")
+
+            for fault in ("pin", "revision", "registry", "archive", None):
+                target = Path(tmp) / str(fault)
+                target.mkdir()
+                registry = rc.REGISTRY if fault == "registry" else rc.Channel.PUBLIC.registry
+                (files / "IMAGE").write_text(registry + "@sha256:" + "b" * 64 + "\n")
+                archive = files / "ai-exporter-linux-arm64.docker.tar"
+                archive.write_bytes(b"synthetic")
+                manifest = files / "SHA256SUMS"
+                manifest.write_text("".join(f"{rc.sha(f.read_bytes())}  {f.name}\n"
+                                            for f in sorted(files.iterdir()) if f != manifest))
+                pin = "0" * 64 if fault == "pin" else rc.sha(manifest.read_bytes())
+                if fault == "archive":
+                    archive.write_bytes(b"modified")
+                expected = "c" * 40 if fault == "revision" else revision
+                with self.subTest(fault=fault), patch.object(rehearse, "urlopen", side_effect=download) as get:
+                    if fault:
+                        with self.assertRaises(ValueError):
+                            rehearse.download_public(target, expected, pin)
+                        if fault == "pin":
+                            get.assert_called_once()
+                            self.assertEqual(list(target.iterdir()), [])
+                    else:
+                        rehearse.download_public(target, expected, pin)
+                        self.assertEqual(get.call_count, 12)
+                        self.assertEqual(archive.read_bytes(), (target / archive.name).read_bytes())
+                        with self.assertRaisesRegex(ValueError, "empty"):
+                            rehearse.download_public(target, expected, pin)
+
     def test_public_candidates_require_an_exact_opt_in_and_matching_visibility(self):
         fixture = tag_build(rc.TAG)
         run = fixture["/actions/runs/17"]
