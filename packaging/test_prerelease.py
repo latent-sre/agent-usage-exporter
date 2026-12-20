@@ -18,7 +18,10 @@ def tag_build(tag):
     run = dict(event="push", head_branch=tag, path=rc.WORKFLOW, head_sha=rev,
                head_repository={"full_name": rc.REPO}, status="completed", conclusion="success",
                id=17, run_attempt=1)
+    jobs = [dict(name=name, head_sha=rev, run_attempt=1, conclusion="success")
+            for name in ("Verify and package", "Native Linux arm64 package")]
     return {"": {"full_name": rc.REPO, "visibility": "private"},
+            "/actions/runs/17/attempts/1/jobs": {"jobs": jobs},
             "/commits/main": {"sha": rev}, f"/commits/tags/{tag}": {"sha": rev},
             "/actions/runs/17": run, "/actions/runs/17/artifacts": {"artifacts": []}}
 
@@ -37,6 +40,19 @@ def inventory(assets, version):
 
 
 class ActionsRelease(unittest.TestCase):
+    def test_successful_run_with_skipped_or_unrelated_packages_cannot_ship(self):
+        fixture = tag_build(rc.TAG)
+        run = fixture["/actions/runs/17"]
+        attempt = fixture["/actions/runs/17/attempts/1/jobs"]
+        amd, arm = attempt["jobs"]
+        with patch.object(rc, "repo", side_effect=lambda path="": fixture[path]):
+            rc.check_source(run["head_sha"], run)
+            for jobs in [[amd], [arm], [amd, amd], [amd, dict(arm, conclusion="skipped")],
+                         [amd, dict(arm, head_sha="b" * 40)], [dict(amd, run_attempt=2), arm]]:
+                attempt["jobs"] = jobs
+                with self.subTest(jobs=jobs), self.assertRaisesRegex(ValueError, "packaging jobs"):
+                    rc.check_source(run["head_sha"], run)
+
     def test_promotion_is_owner_dispatched_from_main_for_private_unsigned_candidates(self):
         env = dict(GITHUB_REPOSITORY=rc.REPO, GITHUB_REF="refs/heads/main",
                    GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_ACTOR="latent-sre",

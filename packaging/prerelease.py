@@ -78,6 +78,15 @@ def check_source(revision, run, *, current_main=None):
             and run["head_repository"]["full_name"] == REPO
             and run["status"] == "completed" and run["conclusion"] == "success",
             "expected a successful tag push from the release workflow")
+    # A skipped job can leave the run green. Both archives must have been
+    # tested in the same attempt that supplied their provenance records.
+    jobs = repo(f"/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs")["jobs"]
+    expected = {"Verify and package", "Native Linux arm64 package"}
+    packages = [job for job in jobs if job["name"] in expected]
+    require(len(packages) == len(expected) and {job["name"] for job in packages} == expected
+            and all(job["conclusion"] == "success" and job["head_sha"] == revision
+                    and job["run_attempt"] == run["run_attempt"] for job in packages),
+            "both native packaging jobs must pass on this revision and attempt")
 
 
 def verify_files(directory, arch, revision, run):
