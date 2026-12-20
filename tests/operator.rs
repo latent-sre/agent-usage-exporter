@@ -949,3 +949,111 @@ fn report_preserves_actionable_diagnostics_without_echoing_private_input() {
         );
     }
 }
+
+#[test]
+fn terminal_formats_keep_unavailable_distinct_from_real_zero_and_return_offline() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("transcript"), "").unwrap();
+    let token = "PRIVATE".repeat(6);
+    fs::write(root.join("auth"), &token).unwrap();
+    fs::set_permissions(root.join("auth"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::create_dir(root.join("quota")).unwrap();
+    fs::set_permissions(root.join("quota"), fs::Permissions::from_mode(0o700)).unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let saved = serde_json::json!({
+      "five_hour":{"observed_ns":now*1_000_000_000,"used_percentage":100.0,"resets_at":now+3600},
+      "seven_day":{"observed_ns":(now-600)*1_000_000_000,"used_percentage":65.0,"resets_at":now+36000}
+    });
+    let file = root.join("quota/claude-quota.json");
+    fs::write(&file, saved.to_string()).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let (server, url) = listener(
+        root,
+        &[
+            "serve",
+            "--dashboard",
+            "--port",
+            "0",
+            "--scrape-token-file",
+            "auth",
+            "--claude",
+            "transcript",
+            "--claude-quota-dir",
+            "quota",
+            "--poll-ms",
+            "50",
+        ],
+    );
+    let port = url.split(':').nth(2).unwrap().split('/').next().unwrap();
+    let status = |format| {
+        let out = run(
+            root,
+            &[
+                "status",
+                "--port",
+                port,
+                "--scrape-token-file",
+                "auth",
+                "--format",
+                format,
+            ],
+        );
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let start = std::time::Instant::now();
+    let text = loop {
+        let body = status("compact");
+        if body.contains("0.0% left 100.0% used") {
+            break body;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "{body}");
+        std::thread::sleep(Duration::from_millis(35));
+    };
+    assert!(text.contains("weekly unavailable") && text.contains("reset "));
+    for fmt in ["starship", "tmux"] {
+        assert!(status(fmt).contains("100.0% used"));
+    }
+    let json = |fmt| serde_json::from_str::<serde_json::Value>(&status(fmt)).unwrap();
+    let data = json("json");
+    assert_eq!(data["snapshot"]["meters"][0]["ratio"], 0.0);
+    assert!(data["snapshot"]["meters"][1]["ratio"].is_null());
+    assert_eq!(json("waybar")["class"], "online");
+    assert_eq!(fs::read_to_string(&file).unwrap(), saved.to_string());
+    drop(server);
+    assert_eq!(status("compact"), "");
+    assert_eq!(json("json")["online"], false);
+    assert_eq!(json("waybar")["class"], "offline");
+}
+
+#[test]
+fn status_bounds_a_stalled_dashboard_and_rejects_public_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port().to_string();
+    let path = root.join("auth");
+    fs::write(&path, "PRIVATE".repeat(6)).unwrap();
+    let invoke = || {
+        run(
+            root,
+            &[
+                "status",
+                "--port",
+                &port,
+                "--scrape-token-file",
+                "auth",
+                "--timeout-ms",
+                "50",
+            ],
+        )
+    };
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!invoke().status.success());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let now = std::time::Instant::now();
+    let out = invoke();
+    assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
+    assert!(now.elapsed() < Duration::from_secs(2));
+}
