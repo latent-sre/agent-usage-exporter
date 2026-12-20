@@ -592,6 +592,7 @@ fn reset_limit(agent: Agent, bucket: &str, window: &str) -> Option<u64> {
         (slot == bucket && period == window).then_some(duration)
     };
     match agent {
+        Agent::Gemini => None,
         Agent::Agy => super::agy::SLOTS.into_iter().find_map(matches),
         Agent::Claude => super::claude::SLOTS.into_iter().find_map(matches),
         Agent::Codex => {

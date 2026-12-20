@@ -28,6 +28,7 @@ Use this matrix to choose a reader. Each row covers the named entry point on Lin
 | Codex 0.179.0 [materialized thread spawn](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/agent/control_tests.rs#L2765-L2802), synthetic rollout | Verified copied parent header, inclusive child boundary, provider accounting, restart and history replay in the source build after RC2 | Copied quota ignored. Child quota tested separately. Nested and contradictory forks remain unqualified |
 | [Antigravity CLI 1.5.29](qualification.md#antigravity-cli-provider-check), print mode | Planner step and final result agreed on inclusive output. Replayed headless JSON counted once. Use only one representation per turn | No quota evidence from the [headless result](https://antigravity.google/docs/cli/headless/) |
 | [Antigravity CLI 1.5.30](qualification.md#installed-cli-checks), interactive | Completed planner output observed. Input breakdown checked by [replay and synthetic fixtures](#implemented-coverage-with-synthetic-fixtures) | [Passive status line](qualification.md#passive-quota-checks) observed four fractions and three resets. Absolute amounts, disabled pools and reset transitions tested synthetically |
+| [Gemini CLI native OTLP](gemini.md), upstream 84cf74b1 | Synthetic cumulative counters over HTTP and gRPC | Live metrics only. No account or file evidence |
 | [OpenCode 2.5.1 and 2.6.3](../trials/parser-comparison/README.md#opencode-settlement-and-price-coverage), `stats --standalone` and local SQLite | CLI-created databases with synthetic WAL commits, five token classes, pre-fork copies, provider grouping, in-place completion and history replay. See [live operating limits](preview.md#opencode-live-input) | No account, quota or payer proof from SQLite. [Go capture](#opencode-go) tested synthetically across three windows, expiry and renewal. [Signed-in checks](preview.md#qualifying-opencode-account-evidence) remain open |
 | Generic GenAI revision 203e363, synthetic OTLP | Explicit inference counters with inclusive parents | No quota mapping or automatic fallback to legacy histograms |
 
@@ -38,6 +39,7 @@ The following sources are candidates for further qualification. A signal listed 
 | `claude` | Recursive usage records and native OTLP | Optional status line snapshots | Native active time, code changes, commits, pull requests and permission decisions |
 | `codex` | Current and archived sessions, turn deltas and native OTLP | Rate-limit snapshots and supported app-server interfaces | Request and turn durations, retries, errors and model changes |
 | `agy` | Interactive step records or headless usage for the same run | Quota command and optional status line snapshots | Agent state and subagent observations |
+| `gemini` | [Native token sums](gemini.md) | None | No history or quota source |
 | `opencode` | Completed assistant messages from one SQLite file | [Go usage response](#opencode-go) | Other plans and context remain unverified |
 | `generic` | Versioned OTel mappings with declared units | Only explicit mapped readings | Approved structured instruments |
 

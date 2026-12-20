@@ -223,6 +223,7 @@ otelcol.exporter.otlp "input_grpc" {{
             start("sender.log", "otelcol", "--config=sender.yml", DEMO_TOKEN=token)
 
     codex_native = args.native == "codex"
+    gemini_native = args.native == "gemini"
 
     def native(live):
         points = []
@@ -234,6 +235,16 @@ otelcol.exporter.otlp "input_grpc" {{
                                startTimeUnixNano=str(origin), timeUnixNano=end))
         metric = dict(name="claude_code.token.usage", unit="tokens",
                       sum=dict(isMonotonic=True, aggregationTemporality=2, dataPoints=points))
+        if gemini_native:
+            points.clear()
+            for kind, delta in [("input", 1000), ("cache", 600), ("output", 50), ("thought", 30), ("tool", 7)]:
+                attrs = [dict(key=k, value=dict(stringValue=v)) for k, v in
+                         [("session.id", "synthetic"), ("installation.id", "synthetic"),
+                          ("model", "gemini-2.5-pro"), ("type", kind)]]
+                points.append(dict(attributes=attrs, asInt=str(120 + (delta if live else 0)),
+                                   startTimeUnixNano=str(origin), timeUnixNano=end))
+            metric = dict(name="gemini_cli.token.usage",
+                          sum=dict(isMonotonic=True, aggregationTemporality=2, dataPoints=points))
         if codex_native:
             points = []
             for kind, delta in [("input", 1000), ("output", 80), ("total", 1080),
@@ -360,10 +371,19 @@ from = 0
 until = 4102444800
 nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, reasoning = 10000 }
 """)
+    if gemini_native:
+        config.write_text(f"""version = 1
+port = {scrape}
+scrape_token_file = "scrape-token"
+otlp_http = {http}
+otlp_grpc = {grpc}
+export_ms = 500
+{receiver}
+""")
     initial = (args.upgrade_from or args.binary).resolve()
     start("exporter.log", str(initial), "serve", "--config", "exporter.toml")
     wait(lambda: sum(line.startswith("ai_collector_up{") and line.endswith(" 1")
-                     for line in read(metrics, token=scrape_token).splitlines()) == (2 if args.opencode else 3), "sources")
+                     for line in read(metrics, token=scrape_token).splitlines()) == (0 if gemini_native else 2 if args.opencode else 3), "sources")
     origin = time.time_ns()
     if args.native:
         native(False)
@@ -464,6 +484,17 @@ nano_usd = { input = 2500, cache_read = 500, cache_write = 0, output = 20000, re
                          ("HTTP", lambda: collector("http")), ("gRPC", lambda: collector("grpc"))]:
             wait(fn, family + " at " + name)
             print(family, name, "matched", round(time.monotonic() - start_time, 2), "s", flush=True)
+
+    if gemini_native:
+        start_time = time.monotonic()
+        key = ("gemini", "gemini-2.5-pro")
+        expected = {"input_inclusive": 1000, "output": 50, "reasoning": 30, "tool_input": 7}
+        check(1, "ai_tokens", {(*key, k): 0 for k in expected})
+        native(True)
+        check(1, "ai_tokens", {(*key, k): n for k, n in expected.items()})
+        check(11, "ai_included_tokens", {(*key, "cache_read"): 600})
+        print("Verified Gemini +1087 once across two transports. Cache 600 is included in input.")
+        return
 
     if args.opencode:
         # The routes come from the recorded model, independent of the model ID.
@@ -1029,7 +1060,7 @@ if __name__ == "__main__":
     parser.add_argument("--forecast", action="store_true",
                         help="verify forecast recorder health before and after reaching the file cap")
     parser.add_argument("--headless", action="store_true")
-    parser.add_argument("--native", nargs="?", const="claude", choices=["claude", "codex"])
+    parser.add_argument("--native", nargs="?", const="claude", choices=["claude", "codex", "gemini"])
     parser.add_argument("--hold", action="store_true")
     parser.add_argument("--shared-history", action="store_true",
                         help="also replay the OpenCode fixture into disposable PostgreSQL and hybrid stores")

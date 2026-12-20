@@ -76,7 +76,7 @@ pub struct Metrics {
     up: Gauge<u64>,
     success: Gauge<u64>,
     event: Gauge<u64>,
-    latest: std::sync::Mutex<[u64; 4]>,
+    latest: std::sync::Mutex<[u64; 5]>,
     rows: Counter<u64>,
     invalid: Counter<u64>,
     duplicates: Counter<u64>,
@@ -326,6 +326,7 @@ impl Metrics {
                 Agent::Codex => &mut latest[1],
                 Agent::Agy => &mut latest[2],
                 Agent::Opencode => &mut latest[3],
+                Agent::Gemini => &mut latest[4],
             };
             *last = (*last).max(time);
             self.event.record(*last, std::slice::from_ref(&label));

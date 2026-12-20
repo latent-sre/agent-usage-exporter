@@ -11,6 +11,8 @@ pub enum Agent {
     Agy,
     #[value(skip)] // Only --opencode-db, never a file alias or watch root.
     Opencode,
+    #[value(skip)] // Explicit native OTLP mapping only.
+    Gemini,
 }
 impl Agent {
     pub fn name(self) -> &'static str {
@@ -19,6 +21,7 @@ impl Agent {
             Self::Codex => "codex",
             Self::Agy => "agy",
             Self::Opencode => "opencode",
+            Self::Gemini => "gemini",
         }
     }
 }
@@ -43,6 +46,11 @@ pub enum Model {
     Gemini4NeonMedium,
     Gemini4NeonXhigh,
     Gemini4CarbonMedium,
+    Flash25,
+    Pro25,
+    Pro3Preview,
+    Flash3Preview,
+    Pro31Preview,
     Flash,
     #[default]
     Unknown,
@@ -68,6 +76,11 @@ impl Model {
             Some("gemini-4-neon-medium") => Self::Gemini4NeonMedium,
             Some("gemini-4-neon-xhigh") => Self::Gemini4NeonXhigh,
             Some("gemini-4-carbon-medium") => Self::Gemini4CarbonMedium,
+            Some("gemini-2.5-flash") => Self::Flash25,
+            Some("gemini-2.5-pro") => Self::Pro25,
+            Some("gemini-3-pro-preview") => Self::Pro3Preview,
+            Some("gemini-3-flash-preview") => Self::Flash3Preview,
+            Some("gemini-3.1-pro-preview") => Self::Pro31Preview,
             Some("gemini-3-flash") => Self::Flash,
             _ => Self::Unknown,
         }
@@ -92,6 +105,11 @@ impl Model {
             Self::Gemini4NeonMedium => "gemini-4-neon-medium",
             Self::Gemini4NeonXhigh => "gemini-4-neon-xhigh",
             Self::Gemini4CarbonMedium => "gemini-4-carbon-medium",
+            Self::Flash25 => "gemini-2.5-flash",
+            Self::Pro25 => "gemini-2.5-pro",
+            Self::Pro3Preview => "gemini-3-pro-preview",
+            Self::Flash3Preview => "gemini-3-flash-preview",
+            Self::Pro31Preview => "gemini-3.1-pro-preview",
             Self::Flash => "gemini-3-flash",
             Self::Unknown => "unknown",
         }

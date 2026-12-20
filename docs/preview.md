@@ -229,6 +229,10 @@ Each attempt times out after two seconds. Transient failures get up to two more 
 
 On SIGTERM or Ctrl-C the exporter stops the listeners and asks the SDK for a final cumulative snapshot. If the queue is full, the destinations share a two-second window to obtain space within their point limits. A snapshot larger than its entire queue fails immediately. Delivery and acknowledgment can take longer than this wait for space. Check the exit status. `Final export failed.` means at least one destination did not confirm the full final snapshot. Keep the original files for [historical reconciliation](history.md). There is no durable OTLP queue.
 
+## Native Gemini CLI opt-in
+
+Use the [Gemini CLI setup and counting rules](gemini.md) for a separate metrics-only profile.
+
 ## Native Claude opt-in
 
 For total point rejections, query `sum without (reason) (ai_exporter_metrics_rejected_total{source="otlp"})` within a single scrape target. Older builds included unrelated instruments under `invalid`. The [two reasons](metrics.md#exporter-and-transport-health) now distinguish these cases. A nonzero `unmapped` count can accompany healthy token collection. Check the selected mapping before changing the sender. A rejected mapped point can degrade token health. Both reasons still contribute to OTLP partial success. No incoming metric names or attribute values are added to diagnostics.

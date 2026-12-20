@@ -16,6 +16,10 @@ pub struct Tokens {
     pub output: Option<u64>,
     pub output_inclusive: Option<u64>,
     pub reasoning: Option<u64>,
+    // Gemini tool-use prompts are live OTLP points only. Historical
+    // payloads and their fingerprints retain the existing wire format.
+    #[serde(skip)]
+    pub tool_input: Option<u64>,
     pub reported: Option<u64>,
     pub unclassified: Option<u64>,
 }
@@ -27,7 +31,7 @@ impl Tokens {
                 || (self.output.is_some() && self.reasoning.is_some()))
     }
 
-    pub fn classified(&self) -> [(&'static str, Option<u64>); 7] {
+    pub fn classified(&self) -> [(&'static str, Option<u64>); 8] {
         [
             ("input", self.input),
             ("input_inclusive", self.input_inclusive),
@@ -36,6 +40,7 @@ impl Tokens {
             ("output", self.output),
             ("output_inclusive", self.output_inclusive),
             ("reasoning", self.reasoning),
+            ("tool_input", self.tool_input),
         ]
     }
 

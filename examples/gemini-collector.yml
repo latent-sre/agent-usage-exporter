@@ -1,0 +1,32 @@
+# Optional single-user loopback relay. Run separately from the outbound collector.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:14318
+processors:
+  filter/gemini:
+    error_mode: propagate
+    metric_conditions:
+      - 'metric.name != "gemini_cli.token.usage"'
+  transform/private:
+    error_mode: propagate
+    metric_statements:
+      - 'keep_keys(resource.attributes, [])'
+      - 'keep_keys(scope.attributes, [])'
+      - 'keep_keys(datapoint.attributes, ["session.id", "installation.id", "model", "type"])'
+exporters:
+  otlp_http:
+    endpoint: http://127.0.0.1:24318
+    compression: none
+    headers:
+      authorization: "Bearer ${env:AUE_RECEIVER_TOKEN}"
+service:
+  telemetry:
+    metrics:
+      level: none
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [filter/gemini, transform/private]
+      exporters: [otlp_http]
