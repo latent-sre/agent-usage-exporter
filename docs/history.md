@@ -62,7 +62,7 @@ The new counter checks use the existing schema, delivery protocol and event iden
 
 ## Compare a fresh import
 
-Use the RC3 source build when an older reader may have skipped usable observations. `verify` checks stored evidence. `recheck-history` also reads the selected originals from the beginning, reconciles copies and verifies the result in private temporary SQLite storage. It opens the original history read-only. Live counters, checkpoints and delivery queues stay unchanged.
+Use [RC3](release.md#public-v02-rc3-download) when an older reader may have skipped usable observations. `verify` checks stored evidence. `recheck-history` also reads the selected originals from the beginning, reconciles copies and verifies the result in private temporary SQLite storage. It opens the original history read-only. Live counters, checkpoints and delivery queues stay unchanged.
 
 Stop writers and preserve a [backup](#recovery-commands). Allow space for a full replay under `TMPDIR`. Use the same paths, account or profile, installation, key, project, task and import bounds as before. The comparison covers the **whole selected scope**. `--since` and `--until` apply only to the input observations, just as for `import`. Different time windows can select different sources even at the same path.
 

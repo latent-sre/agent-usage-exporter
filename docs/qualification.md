@@ -2,6 +2,22 @@
 
 Unless dated separately, the synthetic benchmarks below ran on a Linux x86-64 VM on 2026-12-12. The VM reported Ubuntu 26.04.1, 10 vCPUs and 18.96 GiB of memory. The [installed CLI checks](#installed-cli-checks) and [earlier Antigravity check](#antigravity-cli-provider-check) used real clients. The release build used Rust 1.100.1. Database and source files were on the same virtual disk. The tests did not evict the OS page cache.
 
+## Public v0.2.0 RC3 release
+
+The [public prerelease](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.2.0-rc.3) was published on 2026-12-22 UTC. Both Linux packages passed on the first attempt of the [tag build](https://github.com/latent-sre/agent-usage-exporter/actions/runs/51063784860). The [registry preflight](https://github.com/latent-sre/agent-usage-exporter/actions/runs/51062330813) and [staging run](https://github.com/latent-sre/agent-usage-exporter/actions/runs/51065263867) passed on the same revision.
+
+Use an independently trusted copy of these values for the [public download checks](release.md#public-v02-rc3-download). The unsigned manifest covers eleven files including the image reference.
+
+| Item | Verified value |
+| --- | --- |
+| Git revision (`REVISION`) | `4c67b47b6e843662792393210f14a23a664f3611` |
+| SHA-256 of `SHA256SUMS` (`MANIFEST`) | `b472cb77b02d0f1e0ae8de97fe21e4b401099245988607490cc182144de3e375` |
+| [Multi-platform image](https://github.com/latent-sre/agent-usage-exporter/pkgs/container/agent-usage-exporter-public) | `ghcr.io/latent-sre/agent-usage-exporter-public@sha256:0fd1d0b177371d3af7cb59da2ff461fd96e7f8e499561b74dd4907dfd9b5ba58` |
+
+The [publication and download jobs](https://github.com/latent-sre/agent-usage-exporter/actions/runs/51065884817) verified both Linux architectures on native runners. Each downloaded all twelve files and pulled the image by digest without credentials. The native and container demos each returned 32 synthetic events and 33,511 tokens on both amd64 and arm64.
+
+A separate anonymous download matched the local assembly of the tagged artifacts with Skopeo 1.13.3 byte for byte. Both platform manifests matched the public registry. Each dependency inventory covered all 264 locked packages. Both native archives matched the [tested main build](https://github.com/latent-sre/agent-usage-exporter/actions/runs/51061288049), including the executables and third-party notices.
+
 ## RC3 release and rollback trial
 
 On 2026-12-20 UTC, the [main build at b89b4f3](https://github.com/latent-sre/agent-usage-exporter/actions/runs/50582311724) supplied both native Linux packages for an offline trial. These were development artifacts. No RC3 tag, upload, registry operation or deployment was part of this trial.
@@ -11,7 +27,7 @@ On 2026-12-20 UTC, the [main build at b89b4f3](https://github.com/latent-sre/age
 - The amd64 and emulated arm64 binaries each reported 32 synthetic events and 33,511 tokens. The corresponding binaries unpacked from the image layers matched byte for byte and produced the same totals. The [hosted verification](../.github/workflows/verify.yml) runs Docker natively on both architectures.
 - In the [RC2 upgrade and rollback exercise](../examples/systemd/README.md#rehearse-an-upgrade-and-rollback) both architectures recovered 80 tokens without live credit. A new burst added 20,480 live tokens. Restoring the RC2 checkpoint recovered 20,560 with zero live credit. The next 80 appeared once. These overlapping recovery totals cannot be added.
 
-The [owner checklist](release.md#public-rc3-checklist) still requires the actual tag artifacts, an independent manifest pin and anonymous downloads after publication. Repeat the rehearsal on the final revision.
+The [public release record](#public-v020-rc3-release) covers the subsequent tag build and anonymous downloads.
 
 ## RC3 preflight at e52dd6c
 
@@ -26,8 +42,8 @@ tokens. The RC2 checkpoint upgrade and rollback repeated the results
 GitHub reported private vulnerability reporting enabled to both the owner
 and a contributor. The [read-only registry preflight](https://github.com/latent-sre/agent-usage-exporter/actions/runs/50983153250)
 passed on the same main revision with no tag run supplied. The download
-job was skipped. Registry write access, a tag build, public image access
-and anonymous downloads remain separate [release checks](release.md#public-rc3-checklist).
+job was skipped. The [subsequent release checks](#public-v020-rc3-release)
+covered the tag build, registry write, public image access and anonymous downloads.
 
 ## Antigravity CLI 1.6.1
 

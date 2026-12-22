@@ -10,7 +10,7 @@ Use a new directory and stop on any failure. The public helper performs its own 
 
 ### Public v0.2 RC3 download
 
-Use this procedure **after the owner announces the prerelease**. For an earlier build use the [RC2 procedure](#unsigned-private-candidates). Obtain the approved 40-character Git revision and 64-character SHA-256 digest of `SHA256SUMS` from an independent maintainer record. A digest from the download alone cannot establish its origin.
+The [RC3 prerelease](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.2.0-rc.3) is available without credentials. For an earlier build use the [RC2 procedure](#unsigned-private-candidates). Obtain the approved 40-character Git revision and 64-character SHA-256 digest of `SHA256SUMS` from an independently trusted copy of the [RC3 release record](qualification.md#public-v020-rc3-release). A digest from the download alone cannot establish its origin.
 
 Use a trusted checkout at the approved revision with Python 3.11+ and GNU coreutils. Set `REVISION` and `MANIFEST` to those two pins. From the checkout root, run the following commands.
 

@@ -1,10 +1,10 @@
 # Agent Usage Exporter
 
-Run one Rust binary on Linux to monitor Claude Code, Codex, Antigravity CLI (`agy`) and OpenCode. The RC3 source build also accepts live Gemini CLI metrics. Use live counters for new activity and a separate historical ledger for imports, corrections and cost reports. The exporter runs locally and does not require a provider login.
+Run one Rust binary on Linux to monitor Claude Code, Codex, Antigravity CLI (`agy`) and OpenCode. RC3 also accepts live Gemini CLI metrics. Use live counters for new activity and a separate historical ledger for imports, corrections and cost reports. The exporter runs locally and does not require a provider login.
 
 ## Start with the latest prerelease
 
-[Download v0.2.0-rc.2](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.2.0-rc.2) for Linux amd64 or arm64. [Verify the manifest and release revision](docs/release.md#unsigned-private-candidates) before extraction. The v0.2 candidates use unsigned SHA-256 checksums. Dedicated signing starts with v0.3. Keep the included notices and the `ai-exporter` compatibility link with the executable.
+[Download v0.2.0-rc.3](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.2.0-rc.3) for Linux amd64 or arm64. No GitHub or registry login is required. [Verify the manifest and release revision](docs/release.md#public-v02-rc3-download) before extraction. The v0.2 candidates use unsigned SHA-256 checksums. Dedicated signing starts with v0.3. Keep the included notices and the `ai-exporter` compatibility link with the executable.
 
 With the verified executable on your PATH, try the [synthetic month](examples/README.md#try-the-synthetic-month) without accessing your sessions.
 
@@ -15,11 +15,11 @@ agent-usage-exporter demo
 
 Check the version and compare the [expected demo totals](examples/README.md#try-the-synthetic-month). Alternatively, build from the repository root with `cargo build --locked --release` and use `target/release/agent-usage-exporter`.
 
-**Upgrading an existing installation?** [Rehearse a checkpoint upgrade and rollback](examples/systemd/README.md#rehearse-an-upgrade-and-rollback) first. Historical stores require a separate [schema and protocol upgrade](docs/history.md#upgrading-history). Back up each ledger before changing it. See the [changes since RC1](CHANGELOG.md) and [published build checks](docs/qualification.md#private-v020-rc2-release).
+**Upgrading an existing installation?** [Rehearse a checkpoint upgrade and rollback](examples/systemd/README.md#rehearse-an-upgrade-and-rollback) first. Historical stores require a separate [schema and protocol upgrade](docs/history.md#upgrading-history). Back up each ledger before changing it. See the [changes since RC2](CHANGELOG.md) and [published build checks](docs/qualification.md#public-v020-rc3-release).
 
-## Try the RC3 source build
+## Try RC3
 
-RC3 is awaiting publication. Use the source build for the following workflows. See the [upgrade rehearsal](docs/qualification.md#rc3-release-and-rollback-trial) and [public download procedure](docs/release.md#public-v02-rc3-download) before switching. An older ledger can pass verification even when its reader skipped usage. [Compare it with a fresh import](docs/history.md#compare-a-fresh-import) first.
+An older ledger can pass verification even when its reader skipped usage. [Compare it with a fresh import](docs/history.md#compare-a-fresh-import) before switching.
 
 | Goal | Where to start |
 | --- | --- |
