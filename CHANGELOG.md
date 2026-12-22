@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0-rc.3 (release candidate)
+## [0.2.0-rc.3](https://github.com/latent-sre/agent-usage-exporter/releases/tag/v0.2.0-rc.3) (public prerelease, 2026-12-22)
 
 ### Changes since v0.2 RC2
 
