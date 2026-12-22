@@ -38,7 +38,7 @@ pub struct Report {
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
-enum Workload {
+pub(crate) enum Workload {
     Coding,
     Review,
     Tests,
