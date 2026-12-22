@@ -14,7 +14,6 @@ mod access;
 mod cli;
 mod config;
 mod dashboard;
-mod energy;
 mod history;
 mod mapping;
 mod metrics;
@@ -134,7 +133,7 @@ enum Command {
     /// Print quota and process usage from the authenticated loopback dashboard.
     Status(terminal::Status),
     /// Compare local inference throughput, measured energy and cost scenarios offline.
-    Energy(energy::Report),
+    Energy(prices::energy::Report),
     /// Read Claude Code status line JSON from stdin. Save only subscription quota.
     ClaudeQuota {
         /// Dedicated private directory shared with serve --claude-quota-dir.
