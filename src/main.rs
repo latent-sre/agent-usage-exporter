@@ -14,6 +14,7 @@ mod access;
 mod cli;
 mod config;
 mod dashboard;
+mod energy;
 mod history;
 mod mapping;
 mod metrics;
@@ -132,6 +133,8 @@ enum Command {
     },
     /// Print quota and process usage from the authenticated loopback dashboard.
     Status(terminal::Status),
+    /// Compare local inference throughput, measured energy and cost scenarios offline.
+    Energy(energy::Report),
     /// Read Claude Code status line JSON from stdin. Save only subscription quota.
     ClaudeQuota {
         /// Dedicated private directory shared with serve --claude-quota-dir.
@@ -193,6 +196,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     const REPORT: &str = "Check history access, schema, time zone and interval.";
     match command {
         Command::Status(args) => finish(args.run().await, "Check the local dashboard and private scrape token."),
+        Command::Energy(args) => finish(args.run(), "Check the private measurement file, units, coverage and price bounds."),
         Command::Forecast(args) => finish(
             args.run(),
             "Check private forecast history and observation fields.",
