@@ -1509,3 +1509,96 @@ mod reconciliation;
 
 #[path = "append.rs"]
 mod append;
+
+#[test]
+fn project_tasks_merge_agents_and_move_sessions_without_recrediting() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let aliases = ["--project", "PRIVATE-project", "--task", "PRIVATE-job"];
+    run(root, &aliases, &["import", "--claude-root", "PRIVATE"]);
+    segment(
+        root,
+        "session",
+        &[point(1, 100), point(2, 150), point(3, 180)],
+    );
+    run(root, &aliases, &["import", "--codex", "session"]);
+    let verify = run(root, &[], &["verify"]);
+    let original = run(root, &[], &["report", "--workloads", "--daily"]);
+    assert_eq!(original["total"]["tokens"], 1160);
+    assert_eq!(original["work"][0]["usage"]["tokens"], 1160);
+    assert_eq!(original["work"][0]["usage"]["events"], 3);
+    assert_eq!(original["work"].as_array().unwrap().len(), 1);
+    let explain = run(root, &[], &["explain"]);
+    let session = explain["sample"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["agent"] == "codex")
+        .unwrap()["session"]
+        .as_str()
+        .unwrap();
+    let list = "projects=['PRIVATE-project']\ntasks=['PRIVATE-job','PRIVATE-review']\n";
+    private(
+        root,
+        "work.toml",
+        &format!("{list}[sessions.{session}]\nproject='PRIVATE-project'\ntask='PRIVATE-review'\n"),
+    );
+    let report = || {
+        command(
+            root,
+            &[],
+            &[
+                "report",
+                "--workloads",
+                "--daily",
+                "--work-map",
+                "work.toml",
+            ],
+        )
+    };
+    let output = report();
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(session));
+    let moved: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(moved["total"], original["total"]);
+    assert_eq!(moved["work"][0]["usage"]["tokens"], 1080);
+    assert_eq!(moved["work"][1]["usage"]["tokens"], 80);
+    assert_eq!(moved["work"][1]["task"], 2);
+    assert_eq!(moved["work_override_events"], 2);
+    assert_eq!(moved["work_unmatched"], 0);
+    assert_eq!(run(root, &[], &["verify"]), verify);
+    assert_eq!(
+        run(root, &[], &["report", "--workloads", "--daily"])["work"],
+        original["work"]
+    );
+    let event = explain["sample"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|sample| sample["agent"] == "codex")
+        .unwrap()["event"]
+        .as_str()
+        .unwrap();
+    let missing = "0".repeat(64);
+    let amended = format!(
+        "{list}[sessions.{session}]\nproject='PRIVATE-project'\ntask='PRIVATE-review'\n[events.{event}]\nproject='PRIVATE-project'\ntask='PRIVATE-job'\n[events.{missing}]\nproject='PRIVATE-project'\ntask='PRIVATE-job'\n"
+    );
+    private(root, "work.toml", &amended);
+    let amended: Value = serde_json::from_slice(&report().stdout).unwrap();
+    assert_eq!(amended["work_unmatched"], 1);
+    assert_eq!(amended["total"], original["total"]);
+    // One override moves 30 or 50 tokens back, depending on keyed event order.
+    assert!(matches!(
+        amended["work"][1]["usage"]["tokens"].as_u64(),
+        Some(30 | 50)
+    ));
+    fs::set_permissions(root.join("work.toml"), fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!report().status.success());
+    private(
+        root,
+        "work.toml",
+        &format!("{list}[sessions.{session}]\nproject='PRIVATE-project'\ntask='typo'\n"),
+    );
+    assert!(!report().status.success());
+}

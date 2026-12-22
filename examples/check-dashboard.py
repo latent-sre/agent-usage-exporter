@@ -174,12 +174,18 @@ def verify(page, binary, root, live):
                      "message": {"id": "new", "model": model, "usage": {"output_tokens": 42}}}
             (root / "extra").write_text(json.dumps(event) + "\n")
             subprocess.run([binary, "import", "--account", "demo", "--key-file", "demo.key",
-                            "--claude", "extra", "--project", "PRIVATE-project"], cwd=root, check=True, stdout=subprocess.DEVNULL)
+                            "--claude", "extra", "--project", "PRIVATE-project", "--task", "PRIVATE-task"], cwd=root, check=True, stdout=subprocess.DEVNULL)
             with page.expect_response("**/api/v1/usage/daily"):
                 page.locator("#refresh").click()
             page.get_by_text("32,442", exact=True).wait_for(timeout=3000)
             assert page.locator("#agent").input_value() == "claude"
             assert model in page.locator("#model option").all_text_contents()
+            page.locator("#task").select_option("1")
+            assert page.locator(".stat b").first.text_content() == "42"
+            with page.expect_response("**/api/v1/usage/daily"):
+                page.locator("#refresh").click()
+            page.get_by_text("32,442", exact=True).wait_for(timeout=3000)
+            assert page.locator("#task").input_value() == ""
             page.locator("#project").select_option("1")
             assert page.locator(".stat b").first.text_content() == "42"
             assert "PRIVATE" not in page.locator("#content").text_content()

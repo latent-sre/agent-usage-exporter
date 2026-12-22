@@ -76,8 +76,8 @@ function render() {
   if (live) return renderLive()
   const detailAvailable = Array.isArray(data.detail) && !data.detail_truncated
   const detail = (active === 'workloads' || active === 'models') && detailAvailable
-  $('workloadFilter').hidden = $('projectFilter').hidden = !detail
-  const fields = detail ? ['agent', 'model', 'workload', 'project'] : ['agent', 'model']
+  $('taskFilter').hidden = $('workloadFilter').hidden = $('projectFilter').hidden = !detail
+  const fields = detail ? ['agent', 'model', 'workload', 'project', 'task'] : ['agent', 'model']
   const rows = (detail ? data.detail : data.groups).filter(r => selected(r, fields))
   const fullScope = $('from').value === data.since && $('through').value === nextDay(data.until, -1) &&
     fields.every(key => !$(key).value)
@@ -157,8 +157,10 @@ function render() {
     return
   }
   if (active === 'workloads') {
-    table('Projects and sessions', ['Date','Agent','Model','Project','Session','Workload','Corrected','Tokens'],
-      rows.map(r => [r.date, r.agent, r.model, r.project ?? 'Unknown', r.session ?? 'Unknown',
+    if (data.work_unmatched) section('Unmatched work rules',
+      number(data.work_unmatched) + ' rules had no matching credit in the full reporting period.')
+    table('Projects and sessions', ['Date','Agent','Model','Project','Task','Session','Workload','Corrected','Tokens'],
+      rows.map(r => [r.date, r.agent, r.model, r.project ?? 'Unknown', r.task ?? 'Unknown', r.session ?? 'Unknown',
                          r.workload ?? 'Unknown', number(r.corrected), number(r.usage.tokens)]),
       'Numbers are local to this response. Only credited events appear here.')
     return
@@ -452,14 +454,14 @@ function resetFilters() {
   refreshChoices(false)
 }
 function refreshChoices(preserve) {
-  for (const id of ['agent', 'model', 'workload', 'project']) {
+  for (const id of ['agent', 'model', 'workload', 'project', 'task']) {
     const prior = $(id).value
     const source = id === 'agent' || id === 'model' ? data.groups : data.detail ?? []
     const choices = new Set(source.map(g => String(g[id] ?? 'unknown')))
     $(id).replaceChildren(new Option('All', ''))
     for (const value of choices) $(id).add(new Option(value === 'unknown' ? 'Unknown' : value, value))
     // Ordinals have meaning inside a single response only.
-    if (preserve && id !== 'project' && choices.has(prior)) $(id).value = prior
+    if (preserve && id !== 'project' && id !== 'task' && choices.has(prior)) $(id).value = prior
   }
 }
 function lock() {
@@ -470,7 +472,7 @@ function lock() {
   data = reportText = null
   $('content').replaceChildren()
   $('scope').textContent = $('secret').value = $('status').textContent = ''
-  for (const id of ['agent', 'model', 'workload', 'project']) $(id).replaceChildren()
+  for (const id of ['agent', 'model', 'workload', 'project', 'task']) $(id).replaceChildren()
   for (const id of ['from', 'through']) $(id).value = $(id).min = $(id).max = ''
   $('workspace').hidden = $('lock').hidden = true
   $('login').hidden = false

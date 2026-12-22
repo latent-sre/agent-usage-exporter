@@ -1,3 +1,4 @@
+mod work;
 use super::{
     Agent, Checkpoint, Connection, Exclusions, Fact, PathBuf, Result, ScanState, Serialize,
     Storage, attribution, statement,
@@ -28,9 +29,12 @@ pub struct Report {
     /// Optional private offline price file.
     #[arg(long)]
     prices: Option<PathBuf>,
-    /// Include bounded workload groups with report-local project and session numbers.
+    /// Include bounded workload groups with report-local project, task and session numbers.
     #[arg(long)]
     workloads: bool,
+    /// Private report-only event and session mapping. Never rewrites history.
+    #[arg(long, requires = "workloads")]
+    work_map: Option<PathBuf>,
     /// Calendar date in the selected zone, inclusive.
     #[arg(long)]
     since: Option<Date>,
@@ -122,6 +126,7 @@ struct DetailKey {
     agent: &'static str,
     model: &'static str,
     project: Option<usize>,
+    task: Option<usize>,
     session: Option<usize>,
     workload: Option<crate::provider::Workload>,
 }
@@ -164,7 +169,7 @@ type GroupKey = (String, &'static str, &'static str);
 #[derive(Default)]
 struct Usage {
     groups: BTreeMap<GroupKey, Group>,
-    projects: BTreeMap<String, usize>,
+    work: work::Work,
     sessions: BTreeMap<super::Key, usize>,
     detail: BTreeMap<DetailKey, Detail>,
     corrected_events: u64,
@@ -307,6 +312,10 @@ impl Report {
         };
         let storage_scope = self.storage_scope();
         let mut store = self.storage.connect(self.fleet, false).await?;
+        if let Some(file) = &self.work_map {
+            view.usage.work = work::Work::load(file, &store.secret)
+                .map_err(|_| Diagnostic::Report("Check the private work map and its aliases."))?;
+        }
         let mut tx = store.db.begin().await?;
         if storage_scope == statement::Scope::Shared {
             sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -314,7 +323,7 @@ impl Report {
                 .await?;
         }
         let scope = &store.scope;
-        view.events(&mut tx, scope).await?;
+        view.events(&mut tx, scope, &store.secret).await?;
         let mut lifetime = Lifetime::load(&mut tx, scope).await?;
         let evidence = view.evidence(&mut tx, scope, &mut lifetime).await?;
         tx.commit().await?;
@@ -401,6 +410,7 @@ impl Usage {
         corrected: bool,
         request: &Report,
         zone: &TimeZone,
+        pair: work::Pair,
     ) -> Result<()> {
         let day = match fact.at {
             Some(t) if request.daily => Timestamp::from_second(t)?
@@ -419,10 +429,8 @@ impl Usage {
                 date: day,
                 agent: fact.agent.name(),
                 model: fact.model.name(),
-                project: fact
-                    .project
-                    .as_ref()
-                    .map(|id| ordinal(&mut self.projects, id.clone())),
+                project: pair.project,
+                task: pair.task,
                 session: fact
                     .span
                     .as_ref()
@@ -476,7 +484,12 @@ impl Lifetime {
 }
 
 impl View<'_> {
-    async fn events(&mut self, tx: &mut sqlx::AnyConnection, scope: &str) -> Result<()> {
+    async fn events(
+        &mut self,
+        tx: &mut sqlx::AnyConnection,
+        scope: &str,
+        secret: &super::Key,
+    ) -> Result<()> {
         let Period { since, until, .. } = self.period;
         let mut after = String::new();
         // A cumulative increment ending later can overlap the report.
@@ -524,8 +537,13 @@ impl View<'_> {
                     self.usage.deleted += 1;
                     continue;
                 }
+                let session = if self.explain || self.request.work_map.is_some() {
+                    work::session_ref(&fact, secret, scope)
+                } else {
+                    None
+                };
                 if self.explain && self.usage.sample.len() < 50 {
-                    self.usage.sample.push(serde_json::json!({"event":after,"agent":fact.agent,"revision":rev,"at":fact.at,"conflict":conflict!=0,"parser":fact.parser,"project":fact.project,"task":fact.task,"workload":fact.workload,"provider":fact.provider}));
+                    self.usage.sample.push(serde_json::json!({"event":after,"agent":fact.agent,"revision":rev,"at":fact.at,"conflict":conflict!=0,"parser":fact.parser,"project":fact.project,"task":fact.task,"session":session,"workload":fact.workload,"provider":fact.provider}));
                 }
                 if conflict != 0 {
                     self.usage.conflicts += 1;
@@ -534,8 +552,15 @@ impl View<'_> {
                 if fact.at.is_none() {
                     self.usage.unknown_time += 1;
                 }
+                let pair = if self.request.workloads {
+                    self.usage
+                        .work
+                        .add(&after, session.as_deref(), &fact, rate)?
+                } else {
+                    work::Pair::default()
+                };
                 self.usage
-                    .add(&fact, rate, rev > 1, self.request, &self.period.zone)?;
+                    .add(&fact, rate, rev > 1, self.request, &self.period.zone, pair)?;
                 self.breakdown.add(&after, &fact)?;
             }
         }
@@ -689,6 +714,7 @@ impl View<'_> {
             deleted,
             total,
             detail,
+            work,
             truncated,
             sample,
             ..
@@ -750,6 +776,7 @@ impl View<'_> {
                     report["sample"] = serde_json::Value::Array(sample);
                 }
                 if self.request.workloads {
+                    work.encode(&mut report);
                     report["detail_truncated"] = truncated.into();
                     let items: Vec<_> = detail
                         .into_iter()
@@ -827,6 +854,9 @@ impl Api {
         let report = Arc::new(self.report);
         // Fail before binding for unknown accounts, invalid prices or bad zones.
         let mut store = report.storage.connect(report.fleet, false).await?;
+        if let Some(path) = &report.work_map {
+            work::Work::load(path, &store.secret)?;
+        }
         TimeZone::get(&report.zone)
             .map_err(|_| Diagnostic::Report("Use a recognized IANA time zone."))?;
         crate::prices::Book::load(report.prices.as_deref()).map_err(Diagnostic::Report)?;
