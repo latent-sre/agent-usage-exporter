@@ -13,6 +13,58 @@ On 2026-12-20 UTC, the [main build at b89b4f3](https://github.com/latent-sre/age
 
 The [owner checklist](release.md#public-rc3-checklist) still requires the actual tag artifacts, an independent manifest pin and anonymous downloads after publication. Repeat the rehearsal on the final revision.
 
+## RC3 preflight at e52dd6c
+
+On 2026-12-22 UTC, both Linux archives from [main build
+`e52dd6c`](https://github.com/latent-sre/agent-usage-exporter/actions/runs/50589565510)
+passed the offline rehearsal. Each SBOM matched all 264 locked packages.
+The notices were reproducible and the image executables matched the
+native downloads byte for byte. Both demos reported 32 events and 33,511
+tokens. The RC2 checkpoint upgrade and rollback repeated the results
+[above](#rc3-release-and-rollback-trial) on amd64 and emulated arm64.
+
+GitHub reported private vulnerability reporting enabled to both the owner
+and a contributor. The [read-only registry preflight](https://github.com/latent-sre/agent-usage-exporter/actions/runs/50983153250)
+passed on the same main revision with no tag run supplied. The download
+job was skipped. Registry write access, a tag build, public image access
+and anonymous downloads remain separate [release checks](release.md#public-rc3-checklist).
+
+## Antigravity CLI 1.6.1
+
+On 2026-12-22 UTC the [RC3 amd64 archive](#rc3-preflight-at-e52dd6c)
+observed two authorized turns in fresh, isolated workspaces on Linux.
+The signed-in CLI used synthetic prompts. Each exporter started with an
+empty source. The measurement stack ran on an isolated network with
+Alloy 1.23.0, Prometheus 3.17.0, Grafana 13.4.0 and Collector 0.167.0.
+Each row matched the authenticated scrape, Prometheus, provisioned Grafana
+panel queries and separately decoded OTLP HTTP and gRPC points.
+
+| Turn and input | Input | Cache read | Output | Accounted tokens |
+| --- | ---: | ---: | --- | ---: |
+| Print, watched planner step | 11,375 | 0 | 32 inclusive | 11,407 |
+| Same print turn, final JSON in a separate profile | 11,375 | 0 | 2 output and 30 reasoning | 11,407 |
+| Interactive, watched planner step | 11,519 | 0 | 35 inclusive | 11,554 |
+
+Use one representation per turn. The print-mode result already includes
+thinking in output. The transcript does not justify splitting that value.
+Feeding the final result twice produced one suppressed duplicate across
+all five checks. Restarting each profile with its own checkpoint added
+zero live and zero recovered tokens at the scrape.
+
+Separate SQLite imports accepted one event for each input above. Repeating
+each import read zero rows. A fresh [history comparison](history.md#compare-a-fresh-import)
+found zero token difference and no changes to the credited events.
+
+At interactive startup, a temporary [status line](preview.md#antigravity-cli-quota)
+captured four fractions and two reset times without a model request.
+The other two reset times stayed absent. All five destinations matched
+balances, availability, disabled and exhausted flags, window durations
+and resets. After 300 seconds without a fresh observation, all four
+availability gauges read zero and the balance and reset series disappeared.
+These turns exercised explicit zero cache reads. Nonzero cache reads,
+disabled pools and absolute balances still have synthetic coverage only
+for this version.
+
 ## History recheck after RC2
 
 On 2026-12-19 the [published RC2](#private-v020-rc2-release) Linux amd64 binary wrote synthetic SQLite ledgers. The RC3 source build used Rust 1.100.1 and static musl. The [recheck](history.md#compare-a-fresh-import) verified the original and a separate replay. The original databases stayed byte-identical. These measurements do not estimate omissions in a particular installation.
