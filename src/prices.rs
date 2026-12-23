@@ -1,4 +1,6 @@
 //! Operator-provided offline estimates. Exact nanodollars until metric export.
+pub(crate) mod energy;
+
 use crate::{
     access::private_text,
     provider::{Agent, Model, Service},

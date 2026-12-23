@@ -135,6 +135,8 @@ enum Command {
     },
     /// Print quota and process usage from the authenticated loopback dashboard.
     Status(terminal::Status),
+    /// Compare local inference throughput, measured energy and cost scenarios offline.
+    Energy(prices::energy::Report),
     /// Read Claude Code status line JSON from stdin. Save only subscription quota.
     ClaudeQuota {
         /// Dedicated private directory shared with serve --claude-quota-dir.
@@ -197,6 +199,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     match command {
         Command::Executions(args) => finish(args.run(), "Check execution format, measurement bounds and input permissions."),
         Command::Status(args) => finish(args.run().await, "Check the local dashboard and private scrape token."),
+        Command::Energy(args) => finish(args.run(), "Check the private measurement file, units, coverage and price bounds."),
         Command::Forecast(args) => finish(
             args.run(),
             "Check private forecast history and observation fields.",
