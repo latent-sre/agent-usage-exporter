@@ -142,6 +142,8 @@ agent-usage-exporter correct --event "$EVENT" --revision 1 --output 90 --apply
 
 For this example the original time bucket now holds 1,090. A stale revision cannot replace the correction. A compatible copy can widen the possible Codex usage interval without replacing a corrected quantity. For OpenCode, distinct creation milliseconds prevent a restarted step from supplying the previous step’s provider. Correcting a quantity keeps the provider when the competing copies agree and reports `unknown` when their routes disagree, regardless of import order. The output field means the recorded output class, preserving a separate reasoning component if present. A `--delete` revision permanently suppresses the event on replay. Earlier normalized evidence remains in the private revision log. This is logical suppression. It does not securely erase history or backups.
 
+See [project and task reports](projects.md) for private grouping, report-only reassignment and weekly summaries.
+
 ## Report-time assignments
 
 JSON reports group the same tokens by model, [service](metrics.md#token-consumption), billing method and account. Absent route evidence appears under `by_provider.missing`. For accounts and billing, missing evidence stays unknown. A scoped account is labeled configured. Use a 64-character reference from a private `explain` sample to assign one event in an owner-only TOML file.

@@ -348,12 +348,23 @@
         "properties": {
           "corrected_events": {"type": "integer", "minimum": 0},
           "oldest_pending_seconds": {"type": ["integer","null"], "minimum": 0, "description": "Age of the oldest outbox entry in this scope. Null when there is no pending entry or its time is unavailable."},
+          "work_truncated": {"type":"boolean","description":"Over 256 project and task pairs. No partial totals returned."},
+          "work_unmatched": {"type":"integer","minimum":0},
+          "work_override_events": {"type":"integer","minimum":0},
+          "work": {"type":"array","maxItems":256,"description":"Full-period project and task groups, separate from session detail.", "items":{
+            "type":"object","required":["project","task","usage"],"properties":{
+              "project":{"type":["integer","null"],"minimum":1},
+              "task":{"type":["integer","null"],"minimum":1},
+              "usage":{"$ref":"#/components/schemas/Usage"}
+            }
+          }},
           "detail_truncated": {"type": "boolean", "description": "Only with --workloads. True with an empty detail array if the detail limit was exceeded."},
-          "detail": {"type": "array", "maxItems": 256, "description": "Only with --workloads. Project and session numbers are local to this report.", "items": {
-            "type": "object", "required": ["date","agent","model","project","session","workload","corrected","usage"],
+          "detail": {"type": "array", "maxItems": 256, "description": "Only with --workloads. Project, task and session numbers are local to this report.", "items": {
+            "type": "object", "required": ["date","agent","model","project","task","session","workload","corrected","usage"],
             "properties": {
               "date": {"type": "string", "format": "date"}, "agent": {"type": "string"}, "model": {"type": "string"},
               "project": {"type": ["integer","null"], "minimum": 1},
+              "task": {"type": ["integer","null"], "minimum": 1},
               "session": {"type": ["integer","null"], "minimum": 1},
               "workload": {"enum": ["fork","sidechain","interactive","headless",null]},
               "corrected": {"type": "integer", "minimum": 0},

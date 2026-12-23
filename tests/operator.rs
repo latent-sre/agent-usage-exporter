@@ -711,6 +711,8 @@ fn private_workload_ordinals_corrections_and_truncation() {
     let oversized = report();
     assert_eq!(oversized["detail_truncated"], true);
     assert_eq!(oversized["detail"], json!([]));
+    assert_eq!(oversized["work_truncated"], false);
+    assert_eq!(oversized["work"].as_array().unwrap().len(), 2);
     assert_eq!(oversized["corrected_events"], 1);
     assert_eq!(oversized["total"]["tokens"], 257 * 80 + 10);
 }
