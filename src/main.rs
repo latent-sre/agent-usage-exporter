@@ -14,6 +14,7 @@ mod access;
 mod cli;
 mod config;
 mod dashboard;
+mod executions;
 mod history;
 mod mapping;
 mod metrics;
@@ -62,6 +63,8 @@ enum Command {
     ClaudeSession(sessions::Capture),
     /// Compare session samples by workload, model and CLI version.
     Sessions(sessions::Report),
+    /// Summarize measured turn latency, outcomes and tool activity offline.
+    Executions(executions::Report),
     /// Exercise a synthetic month with two offline replicas. Requires no provider login.
     Demo {
         /// Keep the fixture, report store and live configuration in an empty private directory.
@@ -192,6 +195,7 @@ async fn run(command: Command) -> std::result::Result<(), &'static str> {
     use quota::status::capture;
     const REPORT: &str = "Check history access, schema, time zone and interval.";
     match command {
+        Command::Executions(args) => finish(args.run(), "Check execution format, measurement bounds and input permissions."),
         Command::Status(args) => finish(args.run().await, "Check the local dashboard and private scrape token."),
         Command::Forecast(args) => finish(
             args.run(),
